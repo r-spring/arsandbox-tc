@@ -37,14 +37,16 @@ pub fn grid_positions(w: usize, h: usize) -> Vec<f32> {
     v
 }
 
-/// One triangle strip per pair of rows. The C++ program draws quad strips; Mesa splits each quad along the
-/// diagonal from (x, y) to (x+1, y-1), and this vertex order gives triangles with that same diagonal.
-pub fn grid_strip_indices(w: usize, h: usize) -> Vec<u32> {
-    let mut ix = Vec::with_capacity((h - 1) * w * 2);
+/// The grid as a triangle list, in exactly the triangles Mesa makes of the C++ program's quad strips (index order
+/// (x, y), (x, y-1) per column; draw_decompose_tmp.h emits (i+2, i, i+3) and (i, i+1, i+3)). The vertex order
+/// inside each triangle changes llvmpipe's interpolation rounding, so strips with the same diagonal are not
+/// enough: they left the water up to 0.044 cm off the C++ dumps, this order matches them bit for bit.
+pub fn grid_indices(w: usize, h: usize) -> Vec<u32> {
+    let mut ix = Vec::with_capacity((h - 1) * (w - 1) * 6);
     for y in 1..h {
-        for x in 0..w {
-            ix.push(((y - 1) * w + x) as u32);
-            ix.push((y * w + x) as u32);
+        for x in 0..w - 1 {
+            let (i0, i1, i2, i3) = (y * w + x, (y - 1) * w + x, y * w + x + 1, (y - 1) * w + x + 1);
+            ix.extend([i2, i0, i3, i0, i1, i3].map(|i| i as u32));
         }
     }
     ix
@@ -77,7 +79,7 @@ impl Terrain {
     pub fn new(gl: &glow::Context, shaders: &Path, size: (usize, usize), depth_projection: Mat4, base_plane: &Plane) -> Result<Terrain, String> {
         let (w, h) = size;
         let depth_tex = gl::rect_texture(gl, glow::R32F, w, h, glow::RED, glow::FLOAT, Some(gl::bytes_of(&vec![0.0f32; w * h])))?;
-        let mesh = Mesh::new(gl, &grid_positions(w, h), Some(&grid_strip_indices(w, h)))?;
+        let mesh = Mesh::new(gl, &grid_positions(w, h), Some(&grid_indices(w, h)))?;
         let vs = gl::shader_source(shaders, "SurfaceElevationShader.vs")?;
         let fs = gl::shader_source(shaders, "SurfaceElevationShader.fs")?;
         let elevation = Program::new(gl, "SurfaceElevationShader", &[gl::GLSL_VERSION, &vs], &[gl::GLSL_VERSION, &fs])?;
@@ -138,9 +140,7 @@ impl Terrain {
         let (w, h) = self.size;
         unsafe {
             gl.bind_vertex_array(Some(self.mesh.vao));
-            for y in 1..h {
-                gl.draw_elements(glow::TRIANGLE_STRIP, (w * 2) as i32, glow::UNSIGNED_INT, ((y - 1) * w * 2 * 4) as i32);
-            }
+            gl.draw_elements(glow::TRIANGLES, ((w - 1) * (h - 1) * 6) as i32, glow::UNSIGNED_INT, 0);
             gl.bind_vertex_array(None);
         }
     }
@@ -173,18 +173,24 @@ impl Terrain {
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
         }
-        let p = &self.elevation;
-        p.bind(gl);
-        p.texture(gl, "depthSampler", 0, glow::TEXTURE_RECTANGLE, self.depth_tex);
-        p.vec4(gl, "basePlaneDic", self.base_plane_dic);
-        p.vec4(gl, "weightDic", self.weight_dic);
-        p.mat4(gl, "projectionModelviewDepthProjection", &geom::mul(&shifted, &self.depth_projection));
-        self.draw_grid(gl);
+        self.draw_elevation(gl, &shifted);
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.viewport(0, 0, viewport.0 as i32, viewport.1 as i32);
         }
         Ok(())
+    }
+
+    /// Draws the elevation above the base plane into the current frame buffer with the combined projection and
+    /// modelview `pmv` (DepthImageRenderer::renderElevation): for the contour lines and the water's bathymetry.
+    pub fn draw_elevation(&self, gl: &glow::Context, pmv: &Mat4) {
+        let p = &self.elevation;
+        p.bind(gl);
+        p.texture(gl, "depthSampler", 0, glow::TEXTURE_RECTANGLE, self.depth_tex);
+        p.vec4(gl, "basePlaneDic", self.base_plane_dic);
+        p.vec4(gl, "weightDic", self.weight_dic);
+        p.mat4(gl, "projectionModelviewDepthProjection", &geom::mul(pmv, &self.depth_projection));
+        self.draw_grid(gl);
     }
 
     fn surface_program(&mut self, gl: &glow::Context, contour: bool, water: bool) -> Result<usize, String> {
@@ -234,8 +240,9 @@ impl Terrain {
         if let Some(wl) = water {
             p.mat4(gl, "waterTransform", &wl.transform);
             for (unit, name, t) in [(3, "bathymetrySampler", wl.bathymetry), (4, "snowSampler", wl.snow), (5, "quantitySampler", wl.quantity)] {
-                gl::set_linear(gl, t, true);
+                // set_linear binds on the active unit, so the texture must be on its own unit first.
                 p.texture(gl, name, unit, glow::TEXTURE_RECTANGLE, t);
+                gl::set_linear(gl, t, true);
             }
             p.vec2(gl, "waterCellSize", wl.cell_size);
             p.float(gl, "waterOpacity", wl.opacity);
@@ -271,9 +278,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn grid_strips_cover_each_row_pair() {
-        let ix = grid_strip_indices(3, 2);
-        assert_eq!(ix, vec![0, 3, 1, 4, 2, 5]);
+    fn grid_triangles_follow_mesa_quad_strip_split() {
+        assert_eq!(grid_indices(3, 2), vec![4, 3, 1, 3, 0, 1, 5, 4, 2, 4, 1, 2]);
         assert_eq!(grid_positions(2, 1), vec![0.5, 0.5, 1.5, 0.5]);
     }
 }
