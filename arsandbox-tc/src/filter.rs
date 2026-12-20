@@ -6,7 +6,7 @@
 // Public License as published by the Free Software Foundation; either version 2 of the License, or (at your
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
-use crate::depth::PixelCorrection;
+use crate::depth::{PixelCorrection, NO_READING};
 use crate::geom::{mag, transpose_multiply, Mat4, Plane};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -180,7 +180,8 @@ impl FrameFilter {
                 let min_d = minp[0] * px + minp[1] * py + minp[2] * cval + minp[3];
                 let max_d = maxp[0] * px + maxp[1] * py + maxp[2] * cval + maxp[3];
                 let s = &mut self.stats[i * 3..i * 3 + 3];
-                if min_d >= 0.0 && max_d <= 0.0 {
+                // NO_READING is the source's "nothing seen" (`depth::mark_no_reading`), whatever the planes say.
+                if min_d >= 0.0 && max_d <= 0.0 && new != u32::from(NO_READING) {
                     self.averaging[ab_base + i] = new as u16;
                     s[0] = s[0].wrapping_add(1);
                     s[1] = s[1].wrapping_add(new);
@@ -365,6 +366,16 @@ mod tests {
         let mut f = filter(2, 2);
         // Raw 2047 is outside the valid range, so nothing is stable yet: the output is the base plane (raw 1000).
         assert_eq!(f.process(&[2047; 4]), &[1000.0; 4]);
+    }
+
+    #[test]
+    fn no_reading_is_never_a_sample() {
+        let mut f = filter(1, 1);
+        f.set_valid_depth_interval(0, u32::from(u16::MAX));
+        for _ in 0..30 {
+            f.process(&[NO_READING]);
+        }
+        assert_eq!(f.process(&[NO_READING]), &[1000.0]);
     }
 
     #[test]
