@@ -1,1 +1,652 @@
-// AR Sandbox TC: placeholder, to be written (part 6, program shell).
+// AR Sandbox TC: the settings (part 6, program shell). Every setting is declared once, in TABLE; the file
+// sandbox.toml, `get`, `set` and the range checks all come from it.
+// Copyright (C) 2026 the AR Sandbox TC authors. Names, defaults and scaling follow Sandbox.cpp and etc/SARndbox.cfg
+// of the AR Sandbox (Oliver Kreylos, GPL 2 or later) and its fork; where the two disagree, the shipped file wins.
+//
+// This program is free software; you can redistribute it and/or modify it under the terms of the GNU General
+// Public License as published by the Free Software Foundation; either version 2 of the License, or (at your
+// option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
+
+use serde::{Deserialize, Serialize};
+use std::io::{self, Write};
+use std::path::Path;
+use toml::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Bool,
+    Int,
+    Float,
+    /// Two numbers, low then high.
+    Interval,
+    /// Two whole numbers, width then height.
+    Size,
+    /// A plane `nx ny nz offset` in camera space, as `-hmp` takes it.
+    Plane,
+    Text,
+    /// One of the words; a word ending in `:` stands for itself followed by any text.
+    Choice(&'static [&'static str]),
+}
+
+/// How a setting follows `scaleFactor` at start (`Sandbox.cpp:1600-1642`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scale {
+    No,
+    /// Multiplied by scaleFactor/100: lengths and rates in cm.
+    Box,
+    /// Divided by it: `waterOpacity` is per cm (`Sandbox.cpp:1628`).
+    Inverse,
+}
+
+#[derive(Debug)]
+pub struct Def {
+    pub name: &'static str,
+    pub kind: Kind,
+    /// The range of each number.
+    pub min: f64,
+    pub max: f64,
+    /// In the form `set` takes; empty for a setting that is not set unless given.
+    pub default: &'static str,
+    pub unit: &'static str,
+    pub scale: Scale,
+    pub help: &'static str,
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn d(
+    name: &'static str,
+    kind: Kind,
+    min: f64,
+    max: f64,
+    default: &'static str,
+    unit: &'static str,
+    scale: Scale,
+    help: &'static str,
+) -> Def {
+    Def { name, kind, min, max, default, unit, scale, help }
+}
+
+const INF: f64 = f64::INFINITY;
+use Kind::*;
+use Scale::{Box as Scaled, Inverse, No};
+
+/// Every setting of this version: name, kind, range, default, unit, scaling, help.
+pub const TABLE: &[Def] = &[
+    // The depth filter (part 2); the defaults are Sandbox.cpp's, not the filter class's own.
+    d("numAveragingSlots", Int, 1.0, 100.0, "30", "frames", No, "Depth frames averaged per pixel."),
+    d("minNumSamples", Int, 1.0, 100.0, "10", "frames", No, "Valid samples a pixel needs to count as stable."),
+    d("maxVariance", Int, 0.0, 100.0, "2", "raw depth units squared", No, "Largest variance of a stable pixel."),
+    d("hysteresis", Float, 0.0, 10.0, "0.1", "raw depth units", No, "Smallest change that moves a stable pixel."),
+    d("elevationRange", Interval, -1000.0, 1000.0, "-1000 1000", "cm", Scaled, "Elevations that count as sand; cut to the colour map's range."),
+    d("scaleFactor", Float, 1.0, 10000.0, "100", "percent", No, "Size of the box's units; 100 means centimetres."),
+    // The water (part 4).
+    d("waterTableSize", Size, 16.0, 4096.0, "640 480", "cells", No, "Width and height of the water grid."),
+    d("waterSpeed", Float, 0.001, 10.0, "1", "simulated seconds per second", No, "Speed of the water."),
+    d("waterMaxSteps", Int, 0.0, 200.0, "30", "steps", No, "Most simulation sub-steps per frame."),
+    d("waterMinTimeStep", Float, 0.0, 1.0, "0", "s", No, "Smallest sub-step; 0 lets the simulation choose."),
+    d("waterAmortizeCfl", Bool, 0.0, 0.0, "true", "", No, "Measure the safe step once per frame and use 0.8 of it after (faster)."),
+    d("waterEdgeWalls", Bool, 0.0, 0.0, "true", "", No, "Walls at the box edges, so water pools instead of running off."),
+    // WaterTable2's attenuation 127/128 is the C++ default; the command and this setting give 1 minus it.
+    d("waterAttenuation", Float, 0.001, 1.0, "0.0078125", "", No, "Damping of the water's flow."),
+    d("evaporationRate", Float, -10.0, 10.0, "0", "cm/s", Scaled, "Water added everywhere per second; negative takes it away."),
+    d("snowLine", Float, -1000.0, 1000.0, "1000", "cm", Scaled, "Elevation above which water turns to snow."),
+    d("snowMelt", Float, 0.0, 10.0, "0.0625", "cm/s", Scaled, "How fast snow melts."),
+    d("rainStrength", Float, 0.0, 10.0, "0.25", "cm/s", Scaled, "Rain and drying under the pointer (keys R and F)."),
+    d("globalWaterAddRate", Float, 0.0, 10.0, "0.25", "cm/s", No, "Rain everywhere while key 1 is held."),
+    d("globalWaterDrainRate", Float, 0.0, 10.0, "2", "cm/s", No, "Drain everywhere while key 2 is held."),
+    d("rainElevationRange", Interval, -1000.0, 1000.0, "-1000 1000", "cm", Scaled, "Elevations where rain falls."),
+    d("waterOpacity", Float, 0.0, 100.0, "2", "per cm", Inverse, "How fast deeper water hides the sand."),
+    // Today 3 x Vrui's pick distance: 2 x 0.5 x uiFontTextHeight 0.6 inches, times boxSize/displaySize
+    // (78.62 cm / 13.75 in for etc/BoxLayout.txt), so 3 x 0.6 x 5.718 = 10.29 cm on the exhibit.
+    d("rainRadius", Float, 0.5, 100.0, "10.3", "cm", Scaled, "Radius of the rain disc under the pointer."),
+    // The terrain picture (part 3).
+    d("heightColorMap", Text, 0.0, 0.0, "HeightColorMap.cpt", "", No, "Colour map: a file in the colour map folders, or a full path."),
+    d("heightMapPlane", Plane, -INF, INF, "", "", No, "Plane nx ny nz offset to colour heights from instead of the base plane; not set by default."),
+    d("useContourLines", Bool, 0.0, 0.0, "true", "", No, "Draw contour lines."),
+    d("contourLineSpacing", Float, 0.1, 100.0, "2", "cm", Scaled, "Height between contour lines."),
+    d("colorMode", Choice(&["auto", "srgb", "plain"]), 0.0, 0.0, "auto", "", No, "Gamma-corrected (srgb) or plain colours; auto is srgb when the screen offers it."),
+    // Files, by name in the settings folder or as a full path.
+    d("boxLayoutFile", Text, 0.0, 0.0, "BoxLayout.txt", "", No, "The box layout."),
+    d("projectorMatrixFile", Text, 0.0, 0.0, "ProjectorMatrix.dat", "", No, "The projector calibration."),
+    // The camera (part 1).
+    d("source", Choice(&["kinect", "synthetic:", "file:"]), 0.0, 0.0, "kinect", "", No, "Depth source: kinect, synthetic:<scene> or file:<stream prefix>."),
+    d("smoothDepth", Bool, 0.0, 0.0, "true", "", No, "The camera's own depth smoothing; on is how the C++ program runs."),
+    d("cameraIndex", Int, 0.0, 15.0, "0", "", No, "Which Kinect, counting from 0."),
+    // The program shell (part 6). 7263 spells SAND on a phone keypad.
+    d("controlPort", Int, 1024.0, 65535.0, "7263", "", No, "Port on 127.0.0.1 for commands; it also stops a second sandbox from starting."),
+    d("projectorScreen", Text, 0.0, 0.0, "", "", No, "Name of the projector's screen; not set until the set-up chooses one."),
+    d("pointerHideSeconds", Float, 0.5, 3600.0, "5", "s", No, "Time without movement before the mouse pointer hides."),
+    d("keyRain", Text, 0.0, 0.0, "1", "", No, "Key held for rain everywhere."),
+    d("keyDrain", Text, 0.0, 0.0, "2", "", No, "Key held to drain everywhere."),
+    d("keyRainAtPointer", Text, 0.0, 0.0, "R", "", No, "Key held for rain under the pointer."),
+    d("keyDryAtPointer", Text, 0.0, 0.0, "F", "", No, "Key held to dry under the pointer."),
+    d("keyQuit", Text, 0.0, 0.0, "Escape", "", No, "Key that quits."),
+    d("keyPreviousColorMap", Text, 0.0, 0.0, "3", "", No, "Key for the previous colour map."),
+    d("keyNextColorMap", Text, 0.0, 0.0, "4", "", No, "Key for the next colour map."),
+    // The set-up (part 5).
+    d("discRadius", Float, 1.0, 50.0, "6", "cm", Scaled, "Radius of the disc held up in the projector calibration."),
+    d("gridSize", Size, 2.0, 16.0, "4 3", "points", No, "Crosshair positions across and down in the projector calibration."),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorMode {
+    Auto,
+    Srgb,
+    Plain,
+}
+
+/// The settings as typed values. Field names are TABLE's names in snake case; TABLE holds everything else.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Settings {
+    pub num_averaging_slots: u32,
+    pub min_num_samples: u32,
+    pub max_variance: u32,
+    pub hysteresis: f64,
+    pub elevation_range: [f64; 2],
+    pub scale_factor: f64,
+    pub water_table_size: [u32; 2],
+    pub water_speed: f64,
+    pub water_max_steps: u32,
+    pub water_min_time_step: f64,
+    pub water_amortize_cfl: bool,
+    pub water_edge_walls: bool,
+    pub water_attenuation: f64,
+    pub evaporation_rate: f64,
+    pub snow_line: f64,
+    pub snow_melt: f64,
+    pub rain_strength: f64,
+    pub global_water_add_rate: f64,
+    pub global_water_drain_rate: f64,
+    pub rain_elevation_range: [f64; 2],
+    pub water_opacity: f64,
+    pub rain_radius: f64,
+    pub height_color_map: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height_map_plane: Option<[f64; 4]>,
+    pub use_contour_lines: bool,
+    pub contour_line_spacing: f64,
+    pub color_mode: ColorMode,
+    pub box_layout_file: String,
+    pub projector_matrix_file: String,
+    pub source: String,
+    pub smooth_depth: bool,
+    pub camera_index: u32,
+    pub control_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projector_screen: Option<String>,
+    pub pointer_hide_seconds: f64,
+    pub key_rain: String,
+    pub key_drain: String,
+    pub key_rain_at_pointer: String,
+    pub key_dry_at_pointer: String,
+    pub key_quit: String,
+    pub key_previous_color_map: String,
+    pub key_next_color_map: String,
+    pub disc_radius: f64,
+    pub grid_size: [u32; 2],
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        let mut t = toml::Table::new();
+        for d in TABLE {
+            if let Some(v) = parse(d, d.default).expect("every default is valid") {
+                t.insert(d.name.into(), v);
+            }
+        }
+        from_table(t).expect("TABLE matches the struct")
+    }
+}
+
+impl Settings {
+    fn table(&self) -> toml::Table {
+        toml::Table::try_from(self).expect("settings always serialize")
+    }
+
+    /// The value in the form `set` takes, `none` for a setting that is not set.
+    pub fn get(&self, name: &str) -> Result<String, String> {
+        let d = find(name).ok_or_else(|| format!("unknown setting {name}"))?;
+        Ok(self.table().get(d.name).map_or("none".into(), show))
+    }
+
+    /// Sets one setting by name; an unknown name, a wrong value or one out of range is an error and changes nothing.
+    pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+        let d = find(name).ok_or_else(|| format!("unknown setting {name}"))?;
+        let mut t = self.table();
+        match parse(d, value)? {
+            Some(v) => t.insert(d.name.into(), v),
+            None => t.remove(d.name),
+        };
+        *self = from_table(t)?;
+        Ok(())
+    }
+
+    /// A copy with the box-scaled settings multiplied by scaleFactor/100 (divided, for Scale::Inverse), as Sandbox.cpp
+    /// does once at start.
+    pub fn scaled(&self) -> Settings {
+        fn mul(v: &mut Value, f: f64) {
+            match v {
+                Value::Float(x) => *x *= f,
+                Value::Array(a) => a.iter_mut().for_each(|x| mul(x, f)),
+                _ => {}
+            }
+        }
+        let sf = self.scale_factor / 100.0;
+        let mut t = self.table();
+        for d in TABLE {
+            let f = match d.scale {
+                No => continue,
+                Scaled => sf,
+                Inverse => 1.0 / sf,
+            };
+            if let Some(v) = t.get_mut(d.name) {
+                mul(v, f);
+            }
+        }
+        from_table(t).expect("scaling keeps the types")
+    }
+}
+
+/// The setting of this name, ignoring case as the control port does.
+pub fn find(name: &str) -> Option<&'static Def> {
+    TABLE.iter().find(|d| d.name.eq_ignore_ascii_case(name))
+}
+
+/// Checks a `set` without applying it: the setting's own name, or the error.
+pub fn check(name: &str, value: &str) -> Result<&'static str, String> {
+    let d = find(name).ok_or_else(|| format!("unknown setting {name}"))?;
+    parse(d, value).map(|_| d.name)
+}
+
+/// Reads the settings file. A missing file gives the defaults. An unknown key, a wrong value or one out of range
+/// is a warning, in the log and in the list returned, and the default or the clamped value is used.
+pub fn load(path: &Path) -> (Settings, Vec<String>) {
+    let file = path.display();
+    let (settings, warnings) = match std::fs::read_to_string(path) {
+        Ok(text) => from_toml(&text, &file.to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Settings::default(), vec![]),
+        Err(e) => (Settings::default(), vec![format!("{file} cannot be read ({e}); the default settings are used.")]),
+    };
+    for w in &warnings {
+        crate::log::warn(w);
+    }
+    (settings, warnings)
+}
+
+/// The settings file with every setting at its default, each under its help as a comment.
+pub fn default_file() -> String {
+    let defaults = Settings::default().table();
+    let mut out = String::from("# AR Sandbox TC settings. Every setting is optional: one left out takes its default.\n");
+    for d in TABLE {
+        let mut notes = Vec::new();
+        if !d.unit.is_empty() {
+            notes.push(d.unit.to_string());
+        }
+        if d.min.is_finite() && d.min < d.max {
+            notes.push(format!("{} to {}", d.min, d.max));
+        }
+        match d.scale {
+            No => {}
+            Scaled => notes.push("multiplied by scaleFactor/100".into()),
+            Inverse => notes.push("divided by scaleFactor/100".into()),
+        }
+        let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
+        out += &format!("\n# {}{notes}\n", d.help);
+        out += &match defaults.get(d.name) {
+            Some(v) => format!("{} = {v}\n", d.name),
+            None => format!("# {} = (not set)\n", d.name),
+        };
+    }
+    out
+}
+
+/// Writes the default file, never over an existing one.
+pub fn write_default_file(path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(default_file().as_bytes())
+}
+
+fn from_table(t: toml::Table) -> Result<Settings, String> {
+    t.try_into().map_err(|e: toml::de::Error| e.to_string())
+}
+
+fn from_toml(text: &str, file: &str) -> (Settings, Vec<String>) {
+    let given: toml::Table = match toml::from_str(text) {
+        Ok(t) => t,
+        Err(e) => return (Settings::default(), vec![format!("{file} is not valid TOML, so the default settings are used: {e}")]),
+    };
+    let mut t = Settings::default().table();
+    let mut warnings = Vec::new();
+    for (key, v) in given {
+        let Some(d) = find(&key) else {
+            warnings.push(format!("{file}: there is no setting {key}; it is ignored."));
+            continue;
+        };
+        match raw_from_toml(&v).ok_or_else(|| wrong(d)).and_then(|raw| fit(d, raw, true)) {
+            Ok((v, clamped)) => {
+                if let Some(range) = clamped {
+                    warnings.push(format!("{file}: {range}; {} is used.", show(&v)));
+                }
+                t.insert(d.name.into(), v);
+            }
+            Err(e) => warnings.push(format!("{file}: {e}; the default {} is used.", d.default)),
+        }
+    }
+    match from_table(t) {
+        Ok(s) => (s, warnings),
+        Err(e) => {
+            warnings.push(format!("{file}: {e}; the default settings are used."));
+            (Settings::default(), warnings)
+        }
+    }
+}
+
+/// A value before it is checked against its setting, from the file or from the text of `set`.
+enum Raw {
+    Bool(bool),
+    Nums(Vec<f64>),
+    Text(String),
+}
+
+fn raw_from_toml(v: &Value) -> Option<Raw> {
+    let num = |v: &Value| match v {
+        Value::Integer(i) => Some(*i as f64),
+        Value::Float(f) => Some(*f),
+        _ => None,
+    };
+    match v {
+        Value::Boolean(b) => Some(Raw::Bool(*b)),
+        Value::String(s) => Some(Raw::Text(s.clone())),
+        Value::Array(a) => a.iter().map(num).collect::<Option<_>>().map(Raw::Nums),
+        v => num(v).map(|x| Raw::Nums(vec![x])),
+    }
+}
+
+/// Parses `text`, the form `set` takes, into setting `d`'s value; `None` for an optional setting given as `none`.
+fn parse(d: &Def, text: &str) -> Result<Option<Value>, String> {
+    let text = text.trim();
+    if d.default.is_empty() && (text.is_empty() || text.eq_ignore_ascii_case("none")) {
+        return Ok(None);
+    }
+    let raw = match d.kind {
+        Bool => match text.to_ascii_lowercase().as_str() {
+            "true" | "on" => Raw::Bool(true),
+            "false" | "off" => Raw::Bool(false),
+            _ => return Err(wrong(d)),
+        },
+        Text | Choice(_) => Raw::Text(text.to_string()),
+        _ => Raw::Nums(text.split_whitespace().map(str::parse).collect::<Result<_, _>>().map_err(|_| wrong(d))?),
+    };
+    fit(d, raw, false).map(|(v, _)| Some(v))
+}
+
+/// Checks a value against its setting. A number out of range is an error, or with `clamp` is clamped and the range
+/// returned as a note.
+fn fit(d: &Def, raw: Raw, clamp: bool) -> Result<(Value, Option<String>), String> {
+    match (d.kind, raw) {
+        (Bool, Raw::Bool(b)) => Ok((Value::Boolean(b), None)),
+        (Text, Raw::Text(s)) if !s.is_empty() => Ok((Value::String(s), None)),
+        (Choice(words), Raw::Text(s))
+            if words.iter().any(|w| if w.ends_with(':') { s.len() > w.len() && s.starts_with(w) } else { s == *w }) =>
+        {
+            Ok((Value::String(s), None))
+        }
+        (Int | Float | Interval | Size | Plane, Raw::Nums(mut n)) => {
+            let count = match d.kind {
+                Interval | Size => 2,
+                Plane => 4,
+                _ => 1,
+            };
+            let whole = matches!(d.kind, Int | Size);
+            if n.len() != count || n.iter().any(|x| !x.is_finite() || (whole && x.fract() != 0.0)) {
+                return Err(wrong(d));
+            }
+            let mut clamped = None;
+            if n.iter().any(|x| *x < d.min || *x > d.max) {
+                let range = format!("{} must be between {} and {}", d.name, d.min, d.max);
+                if !clamp {
+                    return Err(range);
+                }
+                n.iter_mut().for_each(|x| *x = x.clamp(d.min, d.max));
+                clamped = Some(range);
+            }
+            if d.kind == Interval && n[0] >= n[1] {
+                return Err(format!("{} needs the low value first", d.name));
+            }
+            if d.kind == Plane && n[..3] == [0.0; 3] {
+                return Err(format!("{} needs a normal: its first three numbers cannot all be 0", d.name));
+            }
+            let v = |x: f64| if whole { Value::Integer(x as i64) } else { Value::Float(x) };
+            let value = if count == 1 { v(n[0]) } else { Value::Array(n.into_iter().map(v).collect()) };
+            Ok((value, clamped))
+        }
+        _ => Err(wrong(d)),
+    }
+}
+
+fn wrong(d: &Def) -> String {
+    let takes = match d.kind {
+        Bool => "on or off".to_string(),
+        Int => "a whole number".into(),
+        Float => "a number".into(),
+        Interval => "two numbers, low then high".into(),
+        Size => "two whole numbers".into(),
+        Plane => "four numbers".into(),
+        Text => "a name".into(),
+        Choice(words) => {
+            let words: Vec<String> = words.iter().map(|w| if w.ends_with(':') { format!("{w}<...>") } else { w.to_string() }).collect();
+            format!("one of {}", words.join(", "))
+        }
+    };
+    format!("{} takes {takes}", d.name)
+}
+
+/// A value in the form `set` takes: text without quotes, numbers separated by spaces.
+fn show(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(show).collect::<Vec<_>>().join(" "),
+        v => v.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_and_struct_agree() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.table().len(), TABLE.iter().filter(|d| !d.default.is_empty()).count());
+        for (i, a) in TABLE.iter().enumerate() {
+            assert!(TABLE[..i].iter().all(|b| !b.name.eq_ignore_ascii_case(a.name)), "{} twice", a.name);
+        }
+        assert!(defaults.water_edge_walls, "etc/SARndbox.cfg turns the walls on, against the code's default");
+        assert_eq!((defaults.water_table_size, defaults.color_mode, defaults.height_map_plane), ([640, 480], ColorMode::Auto, None));
+    }
+
+    #[test]
+    fn default_file_loads_back_as_the_defaults() {
+        let text = default_file();
+        for line in ["waterSpeed = 1.0\n", "waterTableSize = [640, 480]\n", "# heightMapPlane = (not set)\n", "source = \"kinect\"\n"] {
+            assert!(text.contains(line), "{line}");
+        }
+        assert!(text.contains("# Height between contour lines. (cm, 0.1 to 100, multiplied by scaleFactor/100)\n"));
+        assert_eq!(from_toml(&text, "default"), (Settings::default(), vec![]));
+    }
+
+    // Scope 06, check 5.
+    #[test]
+    fn file_with_every_setting_one_out_of_range_and_one_unknown() {
+        let text = r#"
+            numAveragingSlots = 20
+            minNumSamples = 8
+            maxVariance = 3
+            hysteresis = 0.2
+            elevationRange = [-10.0, 25.0]
+            scaleFactor = 100
+            waterTableSize = [320, 240]
+            waterSpeed = 50.0
+            waterMaxSteps = 40
+            waterMinTimeStep = 0.001
+            waterAmortizeCfl = false
+            waterEdgeWalls = false
+            waterAttenuation = 0.01
+            evaporationRate = -0.01
+            snowLine = 20.0
+            snowMelt = 0.1
+            rainStrength = 0.5
+            globalWaterAddRate = 0.5
+            globalWaterDrainRate = 1.5
+            rainElevationRange = [-5, 15]
+            waterOpacity = 1.5
+            rainRadius = 8.0
+            heightColorMap = "VanillaTopo.cpt"
+            heightMapPlane = [0.0, 0.0, 1.0, -120.0]
+            useContourLines = false
+            contourLineSpacing = 1.5
+            colorMode = "plain"
+            boxLayoutFile = "/srv/sandbox/BoxLayout.txt"
+            projectorMatrixFile = 'C:\Sandbox\ProjectorMatrix.dat'
+            source = "synthetic:islands"
+            smoothDepth = false
+            cameraIndex = 1
+            controlPort = 9000
+            projectorScreen = "HDMI-1"
+            pointerHideSeconds = 3
+            keyRain = "Q"
+            keyDrain = "W"
+            keyRainAtPointer = "E"
+            keyDryAtPointer = "D"
+            keyQuit = "F10"
+            keyPreviousColorMap = "PageUp"
+            keyNextColorMap = "PageDown"
+            discRadius = 7.5
+            gridSize = [5, 4]
+            waterColour = [0.1, 0.2, 0.9]
+        "#;
+        for d in TABLE {
+            assert!(text.contains(&format!(" {} = ", d.name)), "the test file lacks {}", d.name);
+        }
+        let (s, warnings) = from_toml(text, "sandbox.toml");
+        let expected = Settings {
+            num_averaging_slots: 20,
+            min_num_samples: 8,
+            max_variance: 3,
+            hysteresis: 0.2,
+            elevation_range: [-10.0, 25.0],
+            scale_factor: 100.0,
+            water_table_size: [320, 240],
+            water_speed: 10.0,
+            water_max_steps: 40,
+            water_min_time_step: 0.001,
+            water_amortize_cfl: false,
+            water_edge_walls: false,
+            water_attenuation: 0.01,
+            evaporation_rate: -0.01,
+            snow_line: 20.0,
+            snow_melt: 0.1,
+            rain_strength: 0.5,
+            global_water_add_rate: 0.5,
+            global_water_drain_rate: 1.5,
+            rain_elevation_range: [-5.0, 15.0],
+            water_opacity: 1.5,
+            rain_radius: 8.0,
+            height_color_map: "VanillaTopo.cpt".into(),
+            height_map_plane: Some([0.0, 0.0, 1.0, -120.0]),
+            use_contour_lines: false,
+            contour_line_spacing: 1.5,
+            color_mode: ColorMode::Plain,
+            box_layout_file: "/srv/sandbox/BoxLayout.txt".into(),
+            projector_matrix_file: r"C:\Sandbox\ProjectorMatrix.dat".into(),
+            source: "synthetic:islands".into(),
+            smooth_depth: false,
+            camera_index: 1,
+            control_port: 9000,
+            projector_screen: Some("HDMI-1".into()),
+            pointer_hide_seconds: 3.0,
+            key_rain: "Q".into(),
+            key_drain: "W".into(),
+            key_rain_at_pointer: "E".into(),
+            key_dry_at_pointer: "D".into(),
+            key_quit: "F10".into(),
+            key_previous_color_map: "PageUp".into(),
+            key_next_color_map: "PageDown".into(),
+            disc_radius: 7.5,
+            grid_size: [5, 4],
+        };
+        assert_eq!(s, expected);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.contains(&"sandbox.toml: waterSpeed must be between 0.001 and 10; 10.0 is used.".to_string()), "{warnings:?}");
+        assert!(warnings.contains(&"sandbox.toml: there is no setting waterColour; it is ignored.".to_string()), "{warnings:?}");
+    }
+
+    #[test]
+    fn wrong_values_in_the_file_fall_back_to_the_default() {
+        let text = "waterEdgeWalls = \"yes\"\ncolorMode = \"vivid\"\nelevationRange = [25, -10]\nwaterMaxSteps = 2.5\nsource = \"synthetic:\"";
+        let (s, warnings) = from_toml(text, "f");
+        assert_eq!(s, Settings::default());
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
+        assert!(warnings.contains(&"f: colorMode takes one of auto, srgb, plain; the default auto is used.".to_string()), "{warnings:?}");
+        let (s, warnings) = from_toml("waterSpeed = ", "f");
+        assert_eq!(s, Settings::default());
+        assert!(warnings[0].starts_with("f is not valid TOML"), "{warnings:?}");
+    }
+
+    #[test]
+    fn get_and_set_by_name() {
+        let mut s = Settings::default();
+        assert_eq!(s.get("waterSpeed").as_deref(), Ok("1.0"));
+        s.set("WATERSPEED", "2.5").unwrap();
+        assert_eq!((s.water_speed, s.get("waterSpeed").unwrap()), (2.5, "2.5".to_string()));
+        assert_eq!(s.set("waterSpeed", "50"), Err("waterSpeed must be between 0.001 and 10".into()));
+        assert_eq!(s.set("waterSpeed", "fast"), Err("waterSpeed takes a number".into()));
+        assert_eq!(s.set("waterSpeed", "NaN"), Err("waterSpeed takes a number".into()));
+        assert_eq!(s.set("waterSped", "1"), Err("unknown setting waterSped".into()));
+        assert_eq!(s.water_speed, 2.5);
+        s.set("useContourLines", "off").unwrap();
+        s.set("elevationRange", "-10 25").unwrap();
+        s.set("heightMapPlane", "0 0 1 -120").unwrap();
+        s.set("source", "file:/data/rec 1").unwrap();
+        s.set("colorMode", "srgb").unwrap();
+        s.set("projectorScreen", "DP-2").unwrap();
+        assert_eq!(s.get("heightMapPlane").unwrap(), "0.0 0.0 1.0 -120.0");
+        assert_eq!(s.get("elevationRange").unwrap(), "-10.0 25.0");
+        assert_eq!(s.get("waterTableSize").unwrap(), "640 480");
+        assert_eq!((s.use_contour_lines, s.source.as_str(), s.color_mode), (false, "file:/data/rec 1", ColorMode::Srgb));
+        assert_eq!(s.set("elevationRange", "25 -10"), Err("elevationRange needs the low value first".into()));
+        assert_eq!(s.set("heightMapPlane", "0 0 0 5"), Err("heightMapPlane needs a normal: its first three numbers cannot all be 0".into()));
+        assert_eq!(s.set("waterMaxSteps", "2.5"), Err("waterMaxSteps takes a whole number".into()));
+        assert!(s.set("source", "synthetic:").is_err());
+        s.set("heightMapPlane", "none").unwrap();
+        s.set("projectorScreen", "none").unwrap();
+        assert_eq!((s.get("heightMapPlane").unwrap(), s.projector_screen), ("none".to_string(), None));
+        assert_eq!(check("contourlinespacing", "0"), Err("contourLineSpacing must be between 0.1 and 100".into()));
+        assert_eq!(check("contourlinespacing", "1"), Ok("contourLineSpacing"));
+    }
+
+    #[test]
+    fn scaled_follows_the_box() {
+        let mut s = Settings::default();
+        s.set("scaleFactor", "200").unwrap();
+        let t = s.scaled();
+        assert_eq!((t.rain_strength, t.rain_radius, t.contour_line_spacing), (0.5, 20.6, 4.0));
+        assert_eq!((t.elevation_range, t.water_opacity), ([-2000.0, 2000.0], 1.0));
+        assert_eq!((t.global_water_add_rate, t.water_speed, t.scale_factor), (0.25, 1.0, 200.0));
+    }
+
+    #[test]
+    fn missing_file_gives_defaults_and_the_default_file_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("tc-settings-{}", std::process::id()));
+        let path = dir.join("sandbox.toml");
+        assert_eq!(load(&path), (Settings::default(), vec![]));
+        write_default_file(&path).unwrap();
+        assert_eq!(load(&path), (Settings::default(), vec![]));
+        assert_eq!(write_default_file(&path).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
