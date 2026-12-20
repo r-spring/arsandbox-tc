@@ -5,9 +5,9 @@
 // Public License as published by the Free Software Foundation; either version 2 of the License, or (at your
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
-use arsandbox_tc::app::{self, Options, Source};
+use arsandbox_tc::app::{self, Options};
 use arsandbox_tc::picture::{self, Picture};
-use arsandbox_tc::{boxlayout::BoxLayout, depth::file::DepthFile, dump, filter, setup};
+use arsandbox_tc::{boxlayout::BoxLayout, control, depth::file::DepthFile, dump, filter, log, platform, settings, setup};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -43,28 +43,33 @@ fn filter_dump(args: &[String]) -> Result<(), String> {
 }
 
 const USAGE: &str = "Usage:
-  arsandbox-tc [--source file:<prefix>] [--box-layout <file>] [--projector-matrix <file>]
+  arsandbox-tc [--source <source>] [--settings <sandbox.toml>] [--box-layout <file>] [--projector-matrix <file>]
                [--window <w>x<h>] [--display <name>] [--frames <n>] [--fixed-step <seconds>]
                [--script <file>] [--screenshot <frame>:<file.png>]...
-  arsandbox-tc --setup [--source synthetic:<scene>|file:<prefix>] [--window <w>x<h>] [--display <name>]
-               [--settings-dir <folder>]
+  arsandbox-tc --setup [--source <source>] [--window <w>x<h>] [--display <name>] [--settings-dir <folder>]
+  arsandbox-tc --send '<command>' [--settings <sandbox.toml>]
   arsandbox-tc camera [--seconds <n>, default 10] [--out <folder for the pictures>]
   arsandbox-tc filter-dump <stream prefix> <BoxLayout.txt> <frames> <out prefix>
   arsandbox-tc compare-pictures <a> <b> [tolerance per channel, default 2] [percent needed, default 99.5]
   arsandbox-tc compare-dumps <a.dump> <b.dump> [largest difference allowed, default 0.001]
-  arsandbox-tc --version";
+  arsandbox-tc --version
+Sources: kinect (kinect:1 for the second), synthetic:<scene>, file:<recording prefix>.";
 
-/// The folder with `shaders/` and `etc/`: next to the program when installed, the source tree when built.
+/// The folder with `shaders/` and `etc/`: the first of `platform::share_dirs` that has them.
 fn share_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("ARSANDBOX_TC_SHARE") {
-        return d.into();
-    }
-    let exe = std::env::current_exe().ok();
-    let installed = exe.as_ref().and_then(|e| e.parent()?.parent()).map(|p| p.join("share/arsandbox-tc"));
-    match installed {
-        Some(d) if d.join("shaders").is_dir() => d,
-        _ => Path::new(env!("CARGO_MANIFEST_DIR")).join("share"),
-    }
+    platform::find_share("shaders").and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("share"))
+}
+
+/// `--send "<command>"`: one command to the running sandbox; prints its answer.
+fn send(args: &[String]) -> Result<(), String> {
+    let (line, file) = match args {
+        [line] => (line, platform::settings_file()),
+        [line, flag, file] if flag == "--settings" => (line, PathBuf::from(file)),
+        _ => return Err(USAGE.into()),
+    };
+    // An "error ..." answer comes back as Err: printed on stderr, with a failing exit code.
+    println!("{}", control::send(settings::load(&file).0.control_port, line)?);
+    Ok(())
 }
 
 fn parse_run(args: &[String]) -> Result<Options, String> {
@@ -77,13 +82,11 @@ fn parse_run(args: &[String]) -> Result<Options, String> {
         match a.as_str() {
             "--source" => {
                 let v = val()?;
-                o.source = Some(match v.split_once(':') {
-                    Some(("file", p)) => Source::File(p.to_string()),
-                    _ => return Err(bad(&v)),
-                });
+                o.source = Some(v);
             }
             "--box-layout" => o.box_layout = Some(val()?.into()),
             "--projector-matrix" => o.projector_matrix = Some(val()?.into()),
+            "--settings" => o.settings = Some(val()?.into()),
             "--window" => {
                 let v = val()?;
                 let (w, h) = v.split_once('x').ok_or_else(|| bad(&v))?;
@@ -194,9 +197,13 @@ fn camera(args: &[String]) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // shortcut: the log goes to the temporary folder until the platform folders are wired in.
-    if let Err(e) = arsandbox_tc::log::init(&std::env::temp_dir().join("arsandbox-tc.log")) {
-        eprintln!("Cannot write the log: {e}");
+    if let Err(e) = log::init(&platform::log_file()) {
+        eprintln!("Cannot write the log {}: {e}", platform::log_file().display());
+    }
+    // The sandbox, the set-up and the camera check say in the log what started; the quick tools stay quiet.
+    let tool = matches!(args.first().map(String::as_str), Some("filter-dump" | "compare-pictures" | "compare-dumps" | "--send" | "--version" | "--help" | "-h"));
+    if !tool {
+        log::info(&format!("arsandbox-tc {} on {} {}: {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, args.join(" ")));
     }
     if args.first().map(String::as_str) == Some("camera") {
         return camera(&args[1..]);
@@ -205,6 +212,7 @@ fn main() -> ExitCode {
         Some("filter-dump") => filter_dump(&args[1..]),
         Some("compare-pictures") => compare_pictures(&args[1..]),
         Some("compare-dumps") => compare_dumps(&args[1..]),
+        Some("--send") => send(&args[1..]),
         Some("--version") => {
             println!("arsandbox-tc {}", env!("CARGO_PKG_VERSION"));
             Ok(())

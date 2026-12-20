@@ -2,7 +2,7 @@
 SurfaceElevationShader - Shader to render the elevation of a surface
 relative to a plane.
 Copyright (c) 2012-2025 Oliver Kreylos
-Upgraded to GLSL 3.30 core for AR Sandbox TC, 2026.
+Upgraded to GLSL 3.30 core for AR Sandbox TC, 2026; reads each vertex's depth at its own camera pixel.
 
 This file is part of the Augmented Reality Sandbox (SARndbox).
 
@@ -30,7 +30,9 @@ void main()
 	{
 	/* Get the vertex' depth image-space z coordinate from the texture: */
 	vec4 vertexDic=vec4(position,0.0,1.0);
-	vertexDic.z=texture(depthSampler,vertexDic.xy).r;
+	/* TC: the depth of the vertex' own camera pixel; the position may have been moved by lens correction: */
+	ivec2 depthSize=textureSize(depthSampler);
+	vertexDic.z=texture(depthSampler,vec2(gl_VertexID%depthSize.x,gl_VertexID/depthSize.x)+vec2(0.5)).r;
 	
 	/* Plug depth image-space vertex into the depth image-space base plane equation: */
 	elevation=dot(basePlaneDic,vertexDic)/dot(weightDic,vertexDic);

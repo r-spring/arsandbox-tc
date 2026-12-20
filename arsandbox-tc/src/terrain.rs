@@ -7,6 +7,7 @@
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
 use crate::colormap::ColorMap;
+use crate::depth::{lens, Intrinsics};
 use crate::geom::{self, Mat4, Plane};
 use crate::gl::{self, glow, Framebuffer, Mesh, Program};
 use glow::HasContext;
@@ -23,18 +24,6 @@ pub struct WaterLook {
     pub animation_time: f32,
     pub color: [f32; 3],
     pub reflection_color: [f32; 3],
-}
-
-/// The grid of template vertices, one per camera pixel, at pixel centres.
-pub fn grid_positions(w: usize, h: usize) -> Vec<f32> {
-    let mut v = Vec::with_capacity(w * h * 2);
-    for y in 0..h {
-        for x in 0..w {
-            v.push(x as f32 + 0.5);
-            v.push(y as f32 + 0.5);
-        }
-    }
-    v
 }
 
 /// The grid as a triangle list, in exactly the triangles Mesa makes of the C++ program's quad strips (index order
@@ -76,10 +65,13 @@ pub struct Terrain {
 }
 
 impl Terrain {
-    pub fn new(gl: &glow::Context, shaders: &Path, size: (usize, usize), depth_projection: Mat4, base_plane: &Plane) -> Result<Terrain, String> {
+    /// One vertex per camera pixel, moved to where the lens put it when the camera reports a distortion; the
+    /// shaders still read each vertex's depth at its own camera pixel.
+    pub fn new(gl: &glow::Context, shaders: &Path, size: (usize, usize), intrinsics: &Intrinsics, base_plane: &Plane) -> Result<Terrain, String> {
         let (w, h) = size;
+        let depth_projection = intrinsics.depth_projection;
         let depth_tex = gl::rect_texture(gl, glow::R32F, w, h, glow::RED, glow::FLOAT, Some(gl::bytes_of(&vec![0.0f32; w * h])))?;
-        let mesh = Mesh::new(gl, &grid_positions(w, h), Some(&grid_indices(w, h)))?;
+        let mesh = Mesh::new(gl, &lens::grid_positions(intrinsics, w, h), Some(&grid_indices(w, h)))?;
         let vs = gl::shader_source(shaders, "SurfaceElevationShader.vs")?;
         let fs = gl::shader_source(shaders, "SurfaceElevationShader.fs")?;
         let elevation = Program::new(gl, "SurfaceElevationShader", &[gl::GLSL_VERSION, &vs], &[gl::GLSL_VERSION, &fs])?;
@@ -280,6 +272,5 @@ mod tests {
     #[test]
     fn grid_triangles_follow_mesa_quad_strip_split() {
         assert_eq!(grid_indices(3, 2), vec![4, 3, 1, 3, 0, 1, 5, 4, 2, 4, 1, 2]);
-        assert_eq!(grid_positions(2, 1), vec![0.5, 0.5, 1.5, 0.5]);
     }
 }

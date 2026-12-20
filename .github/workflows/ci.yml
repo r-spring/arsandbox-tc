@@ -31,10 +31,23 @@ jobs:
       - name: Run gl-check under Xvfb
         run: xvfb-run -a cargo run --release -p gl-check
 
-      # The picture test (docs/scopes/07-packaging.md, "Automatic builds"): once the program can draw the synthetic
-      # sand by itself and exit, run it here on Mesa's software renderer and keep its picture. It cannot do that yet.
-      # - name: Picture run under Xvfb
-      #   run: xvfb-run -a -s "-screen 0 1280x1024x24" target/release/arsandbox-tc <synthetic source, write a picture, exit>
+      # The picture test (docs/scopes/07-packaging.md, "Automatic builds"): the synthetic sand on Mesa's software
+      # renderer, kept as an artifact. The settings file is not there, so the run uses the defaults.
+      - name: Picture run under Xvfb
+        run: >
+          xvfb-run -a -s "-screen 0 1280x1024x24" target/release/arsandbox-tc --source synthetic:maui
+          --settings ci-none/sandbox.toml --window 1280x1024 --frames 120 --screenshot 120:picture.png
+
+      - name: Upload the picture
+        uses: actions/upload-artifact@v4
+        with:
+          name: picture-synthetic-maui
+          path: picture.png
+          if-no-files-found: error
+
+      # The tests that open a window: the set-up's, the control port's (every command once) and the shell's.
+      - name: Window tests under Xvfb
+        run: ARSANDBOX_TC_GL_TESTS=1 xvfb-run -a -s "-screen 0 1920x1440x24" cargo test --release --workspace
 
       - name: Upload usb-depth
         uses: actions/upload-artifact@v4

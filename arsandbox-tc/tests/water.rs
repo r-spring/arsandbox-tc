@@ -27,7 +27,10 @@ fn closed_box_keeps_its_water() {
     if std::env::var("ARSANDBOX_TC_GL_TESTS").as_deref() != Ok("1") {
         return;
     }
-    let streams = std::env::var("ARSANDBOX_TC_STREAMS").expect("ARSANDBOX_TC_STREAMS must name the folder with maui.depth");
+    let Ok(streams) = std::env::var("ARSANDBOX_TC_STREAMS") else {
+        eprintln!("skipped: set ARSANDBOX_TC_STREAMS to the folder with maui.depth (the G0 streams)");
+        return;
+    };
     let streams = Path::new(&streams);
     let dir = std::env::temp_dir().join(format!("arsandbox-tc-water-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -47,6 +50,8 @@ fn closed_box_keeps_its_water() {
         .arg(format!("file:{}", streams.join("maui").display()))
         .arg("--box-layout")
         .arg(streams.join("maui-boxlayout.txt"))
+        .arg("--settings")
+        .arg(dir.join("sandbox.toml")) // not there: the defaults, never the user's own settings
         .args(["--window", "640x480", "--fixed-step", "0.0333333", "--frames", "250", "--script"])
         .arg(dir.join("script.txt"))
         .output()

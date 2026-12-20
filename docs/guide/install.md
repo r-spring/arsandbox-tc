@@ -165,8 +165,15 @@ already plugged in while you installed and AR Sandbox TC cannot find it, unplug 
 To set up the box and the projector, start **AR Sandbox TC - set up** (Windows) or **AR Sandbox TC: set up** (Linux)
 the same way.
 
-<!-- VERIFY and write once the program draws: what the person sees with no camera (the synthetic sand), with a Kinect,
-and how to close it. Today the program opens no window. -->
+Do the set-up once before the first start. The sandbox then fills the projector's screen. To close it, press **Esc**.
+
+- **No Kinect plugged in:** the sandbox shows a made-up landscape, with a line at the top that says no camera was
+  found. Plug the Kinect in, close the sandbox and start it again.
+- **Not set up yet:** a message says so. Press **Esc**, then start **AR Sandbox TC - set up** (Windows) or **AR
+  Sandbox TC: set up** (Linux).
+- **Already running:** a window says so. Only one sandbox runs at a time.
+
+<!-- VERIFY on real hardware (Kinect, projector, Windows and Linux): what the person sees in each case above. -->
 
 ## Updating
 

@@ -13,9 +13,8 @@ use crate::terrain::{Terrain, WaterLook};
 use glow::HasContext;
 use std::path::Path;
 
-/// The water settings: today's names, the C++ defaults, and the G0 configuration file where it sets a value
-/// (`waterAmortizeCfl true`, `waterEdgeWalls true`). Lengths are in cm: the C++ program multiplies `rainStrength`,
-/// `snowLine`, `snowMelt` and `evaporationRate` by scaleFactor/100, which TC does not have yet (scale 100).
+/// The water's share of the settings (`settings::Settings`, names and defaults there), taken at start after
+/// `scaleFactor` was applied. Lengths are in cm.
 #[derive(Clone, Debug)]
 pub struct WaterSettings {
     pub water_table_size: (usize, usize),
@@ -36,74 +35,9 @@ pub struct WaterSettings {
     pub snow_melt: f64,
     /// Added to every cell per second; despite the name a positive value adds water (WaterTable2's waterDeposit).
     pub evaporation_rate: f64,
-    /// TC only: radius of the rain disc under the pointer, in cm. Vrui used 3 x its point pick distance; on the
-    /// exhibit's desktop set-up (uiFontTextHeight 0.6 inch, display radius 13.75 inch, a 101.6 x 76.2 cm box) that
-    /// is 3 x 0.6 x 63.5 / 13.75 = 8.3 cm.
+    /// TC only: radius of the rain disc under the pointer, in cm (the `rainRadius` setting; Vrui used 3 x its point
+    /// pick distance).
     pub rain_radius: f64,
-}
-
-impl Default for WaterSettings {
-    fn default() -> WaterSettings {
-        WaterSettings {
-            water_table_size: (640, 480),
-            water_speed: 1.0,
-            water_max_steps: 30,
-            water_min_time_step: 0.0,
-            water_amortize_cfl: true,
-            water_edge_walls: true,
-            rain_elevation_range: (-1000.0, 1000.0),
-            rain_strength: 0.25,
-            global_water_add_rate: 0.25,
-            global_water_drain_rate: 2.0,
-            snow_line: 1000.0,
-            snow_melt: 0.0625,
-            evaporation_rate: 0.0,
-            rain_radius: 8.3,
-        }
-    }
-}
-
-/// A water control command (script or control port), as Sandbox.cpp's control pipe reads it.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Command {
-    /// `addWater <rate>` and `addWaterGentle <rate>` (half): change the full-area source's rate, in cm/s.
-    AddWater(f32),
-    Clear,
-    Speed(f64),
-    MaxSteps(u32),
-    Attenuation(f64),
-    RainStrength(f32),
-    EvaporationRate(f32),
-    SnowLine(f64),
-    SnowMelt(f64),
-}
-
-/// Parses a water command; `None` if the line is not one.
-pub fn parse_command(line: &str) -> Option<Result<Command, String>> {
-    let words: Vec<&str> = line.split_whitespace().collect();
-    let (name, args) = words.split_first()?;
-    let num = |n: usize| -> Result<f64, String> {
-        // addWater takes extra words, as in the C++ program; the others need exactly one number.
-        let ok = if n == 0 { !args.is_empty() } else { args.len() == n };
-        let v = args.first().filter(|_| ok).and_then(|a| a.parse::<f64>().ok()).filter(|v| v.is_finite());
-        v.ok_or_else(|| format!("error {name} needs one number"))
-    };
-    Some(match *name {
-        "addWater" => num(0).map(|v| Command::AddWater(v as f32)),
-        "addWaterGentle" => num(0).map(|v| Command::AddWater(v as f32 * 0.5)),
-        "waterClear" => Ok(Command::Clear),
-        "waterSpeed" => num(1).map(Command::Speed),
-        "waterMaxSteps" => match args {
-            [n] => n.parse().map(Command::MaxSteps).map_err(|_| "error waterMaxSteps needs a whole number from 0".into()),
-            _ => Err("error waterMaxSteps needs a whole number from 0".into()),
-        },
-        "waterAttenuation" => num(1).map(Command::Attenuation),
-        "rainStrength" => num(1).map(|v| Command::RainStrength(v as f32)),
-        "evaporationRate" => num(1).map(|v| Command::EvaporationRate(v as f32)),
-        "snowLine" => num(1).map(Command::SnowLine),
-        "snowMelt" => num(1).map(Command::SnowMelt),
-        _ => return None,
-    })
 }
 
 /// Math::clamp: never panics, unlike f64::clamp with a reversed range.
@@ -785,22 +719,6 @@ impl Water {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn commands_parse() {
-        assert_eq!(parse_command("addWater 0.8"), Some(Ok(Command::AddWater(0.8))));
-        assert_eq!(parse_command("addWater -0.8 extra"), Some(Ok(Command::AddWater(-0.8))));
-        assert_eq!(parse_command("addWaterGentle 1"), Some(Ok(Command::AddWater(0.5))));
-        assert_eq!(parse_command("waterClear"), Some(Ok(Command::Clear)));
-        assert_eq!(parse_command("waterMaxSteps 12"), Some(Ok(Command::MaxSteps(12))));
-        assert_eq!(parse_command("waterAttenuation 0.01"), Some(Ok(Command::Attenuation(0.01))));
-        assert_eq!(parse_command("evaporationRate -0.5"), Some(Ok(Command::EvaporationRate(-0.5))));
-        assert!(parse_command("addWater").unwrap().is_err());
-        assert!(parse_command("waterSpeed 1 2").unwrap().is_err());
-        assert!(parse_command("waterMaxSteps -1").unwrap().is_err());
-        assert!(parse_command("snowLine nan").unwrap().is_err());
-        assert_eq!(parse_command("useContourLines on"), None);
-    }
 
     #[test]
     fn add_rate_is_held_within_3() {

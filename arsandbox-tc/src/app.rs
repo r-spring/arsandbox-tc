@@ -7,41 +7,40 @@
 
 use crate::boxlayout::BoxLayout;
 use crate::colormap::ColorMap;
-use crate::depth::{file::DepthFile, file::FileSource, DepthSource, Intrinsics};
+use crate::control::{self, Command, ControlPort, Request};
+use crate::depth::{self, file::DepthFile, file::FileSource, mark_no_reading, DepthSource, RawFrame};
 use crate::filter::{FilterSettings, FilterThread, FrameFilter};
-use crate::geom::{self, Mat4, Vec3};
+use crate::geom::{self, Mat4, Plane, Vec3};
 use crate::gl::glow;
 use crate::picture::Picture;
+use crate::settings::{self, ColorMode, Settings};
+use crate::setup::{projector, ui::SCREEN_FILE, ui::WINDOW_FILE};
 use crate::terrain::Terrain;
 use crate::water::{self, Adders, Rain, Water, WaterSettings};
-use crate::{dump, log};
+use crate::{dump, log, platform};
 use glow::HasContext;
 use glutin::config::{ConfigTemplateBuilder, GlConfig};
 use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, NotCurrentGlContext, PossiblyCurrentContext, Version};
 use glutin::display::{GetGlDisplay, GlDisplay};
-use glutin::surface::{GlSurface, Surface, SwapInterval, WindowSurface};
+use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use glutin_winit::{DisplayBuilder, GlWindow};
 use raw_window_handle::HasWindowHandle;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::Key;
 use winit::window::{Fullscreen, Window, WindowId};
 
-/// Where depth frames come from.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Source {
-    File(String),
-}
-
-/// How the program was started (command line), after the settings file.
+/// How the program was started (command line); everything else comes from the settings file.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    pub source: Option<Source>,
+    /// A depth source as `depth::open` takes it; the `source` setting when not given.
+    pub source: Option<String>,
     pub box_layout: Option<PathBuf>,
     pub projector_matrix: Option<PathBuf>,
     pub window: Option<(u32, u32)>,
@@ -50,37 +49,26 @@ pub struct Options {
     pub fixed_step: Option<f64>,
     pub script: Option<PathBuf>,
     pub screenshots: Vec<(u64, PathBuf)>,
+    /// The settings file; `platform::settings_file()` when not given. A missing file means the defaults.
+    pub settings: Option<PathBuf>,
     pub shaders: PathBuf,
     pub etc: PathBuf,
 }
 
-/// The surface settings of this version (today's names and defaults, `Sandbox.cpp` RenderSettings).
-#[derive(Clone, Debug)]
-pub struct Look {
-    pub use_contour_lines: bool,
-    pub contour_line_spacing: f32,
-    pub color_map: String,
-    pub water_opacity: f32,
-    pub elevation_range: (f64, f64),
-}
+impl Options {
+    pub fn settings_file(&self) -> PathBuf {
+        self.settings.clone().unwrap_or_else(platform::settings_file)
+    }
 
-impl Default for Look {
-    fn default() -> Look {
-        Look { use_contour_lines: true, contour_line_spacing: 2.0, color_map: "HeightColorMap.cpt".into(), water_opacity: 2.0, elevation_range: (-1000.0, 1000.0) }
+    /// The folder relative file names in the settings are taken from.
+    fn settings_dir(&self) -> PathBuf {
+        self.settings_file().parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf)
     }
-}
 
-/// Reads `ProjectorMatrix.dat`: 16 little-endian doubles, row by row.
-pub fn read_projector_matrix(path: &Path) -> Result<Mat4, String> {
-    let b = std::fs::read(path).map_err(|e| format!("Cannot read the projector matrix {}: {e}", path.display()))?;
-    if b.len() != 128 {
-        return Err(format!("The projector matrix {} has {} bytes; it should have 128.", path.display(), b.len()));
+    /// A run that ends by itself (tests): errors end it at once instead of waiting on screen.
+    fn test_run(&self) -> bool {
+        self.frames.is_some() || self.fixed_step.is_some()
     }
-    let mut m = [[0.0; 4]; 4];
-    for (k, c) in b.chunks(8).enumerate() {
-        m[k / 4][k % 4] = f64::from_le_bytes(c.try_into().unwrap());
-    }
-    Ok(m)
 }
 
 /// The box seen from straight above, filling a window of the given aspect (width / height): for a sandbox
@@ -117,16 +105,93 @@ pub fn top_down_view(layout: &BoxLayout, elevation: (f64, f64), aspect: f64) -> 
     ]
 }
 
+/// A source that is a camera, not a recording or the built-in landscapes: one that can be missing at start.
+fn is_camera(spec: &str) -> bool {
+    !matches!(spec.split(':').next().unwrap_or("").to_ascii_lowercase().as_str(), "synthetic" | "file")
+}
+
+/// The warning when the window differs from the one the projector was set up in (`projector-window.txt`).
+fn window_mismatch(text: &str, viewport: (usize, usize)) -> Option<String> {
+    let line = text.lines().find_map(|l| l.strip_prefix("window "))?;
+    let (w, h) = line.trim().split_once(' ')?;
+    let set_up = (w.parse::<usize>().ok()?, h.trim().parse::<usize>().ok()?);
+    (set_up != viewport).then(|| {
+        format!(
+            "The projector was set up in a {}x{} window, but this one is {}x{}: the picture will not line up with \
+             the sand. Run the set-up again.",
+            set_up.0, set_up.1, viewport.0, viewport.1
+        )
+    })
+}
+
+/// What a key does, by the settings' key names (`keyQuit` and the others).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeyAction {
+    Quit,
+    ColorMap(isize),
+    /// Rain everywhere, drain everywhere, rain at the pointer, dry at the pointer: held.
+    Water(usize),
+}
+
+fn key_action(s: &Settings, name: &str) -> Option<KeyAction> {
+    let is = |k: &str| k.eq_ignore_ascii_case(name);
+    let water = [&s.key_rain, &s.key_drain, &s.key_rain_at_pointer, &s.key_dry_at_pointer];
+    if is(&s.key_quit) {
+        Some(KeyAction::Quit)
+    } else if is(&s.key_previous_color_map) {
+        Some(KeyAction::ColorMap(-1))
+    } else if is(&s.key_next_color_map) {
+        Some(KeyAction::ColorMap(1))
+    } else {
+        water.iter().position(|k| is(k)).map(KeyAction::Water)
+    }
+}
+
+/// The name of a key as the settings write it: the character, or the named key (`Escape`, `F1`, `Space`).
+fn key_name(key: &Key) -> Option<String> {
+    match key.as_ref() {
+        Key::Character(c) => Some(c.to_string()),
+        Key::Named(n) => Some(format!("{n:?}")),
+        _ => None,
+    }
+}
+
+/// The plane to colour heights from: `heightMapPlane` when set, the base plane otherwise.
+fn color_plane(s: &Settings, layout: &BoxLayout) -> Plane {
+    s.height_map_plane.map_or(layout.base_plane, |p| Plane { normal: [p[0], p[1], p[2]], offset: p[3] })
+}
+
+fn water_settings(s: &Settings) -> WaterSettings {
+    WaterSettings {
+        water_table_size: (s.water_table_size[0] as usize, s.water_table_size[1] as usize),
+        water_speed: s.water_speed,
+        water_max_steps: s.water_max_steps,
+        water_min_time_step: s.water_min_time_step as f32,
+        water_amortize_cfl: s.water_amortize_cfl,
+        water_edge_walls: s.water_edge_walls,
+        rain_elevation_range: (s.rain_elevation_range[0], s.rain_elevation_range[1]),
+        rain_strength: s.rain_strength as f32,
+        global_water_add_rate: s.global_water_add_rate as f32,
+        global_water_drain_rate: s.global_water_drain_rate as f32,
+        snow_line: s.snow_line,
+        snow_melt: s.snow_melt,
+        evaporation_rate: s.evaporation_rate,
+        rain_radius: s.rain_radius,
+    }
+}
+
 enum Feed {
     /// One depth frame read and filtered per drawn frame (`--fixed-step` with a recorded stream).
-    Lockstep { file: DepthFile, filter: Box<FrameFilter> },
+    Lockstep { file: DepthFile, filter: Box<FrameFilter>, valid: (u16, u16) },
     Live { filter: FilterThread, source: Box<dyn DepthSource> },
 }
 
 struct Sandbox {
-    gl: glow::Context,
+    gl: Arc<glow::Context>,
     terrain: Terrain,
-    look: Look,
+    /// The settings in use: the file's, scaled by `scaleFactor` at start, then changed by commands.
+    settings: Settings,
+    settings_dir: PathBuf,
     layout: BoxLayout,
     color_maps: Vec<String>,
     color_map_index: usize,
@@ -143,14 +208,17 @@ struct Sandbox {
     fixed_step: Option<f64>,
     etc: PathBuf,
     pending_dumps: Vec<(String, PathBuf)>,
+    /// Lines shown on screen over the sand, such as "no camera".
+    notices: Vec<String>,
+    quit: bool,
     /// `None` when `waterSpeed` was 0 or less at start, as in the C++ program.
     water: Option<Water>,
     water_settings: WaterSettings,
     /// The full-area water source in cm/s (`addWater`); only commands change it.
     global_water_rate: f32,
-    /// The amounts the 1 and 2 keys added to the water deposit when pressed, taken back on release.
+    /// The amounts the rain and drain keys added to the water deposit when pressed, taken back on release.
     deposit_keys: [Option<f32>; 2],
-    /// R (rain) and F (dry) held.
+    /// Rain and dry at the pointer held.
     rain_keys: [bool; 2],
     /// The mouse pointer in window pixels, top row 0.
     pointer: Option<(f64, f64)>,
@@ -178,50 +246,125 @@ fn load_script(path: &Path) -> Result<BTreeMap<u64, Vec<String>>, String> {
     Ok(script)
 }
 
+/// A file named in the settings: a full path, or a name in the settings folder.
+fn in_dir(dir: &Path, name: &str) -> PathBuf {
+    let p = Path::new(name);
+    if p.is_absolute() { p.to_path_buf() } else { dir.join(p) }
+}
+
+/// A colour map by name: a full path, the user's own in the settings folder, or one of the program's.
+fn find_color_map(dir: &Path, etc: &Path, name: &str) -> PathBuf {
+    let own = in_dir(dir, name);
+    if own.is_file() { own } else { etc.join(name) }
+}
+
 impl Sandbox {
-    fn new(gl: glow::Context, opts: &Options, viewport: (usize, usize)) -> Result<Sandbox, String> {
-        let look = Look::default();
-        let layout_path = opts.box_layout.clone().ok_or("No box layout: run the set-up first (arsandbox-tc --setup).")?;
-        let layout = BoxLayout::read(&layout_path).map_err(|e| format!("Cannot read the box layout {}: {e}", layout_path.display()))?;
-        let map = ColorMap::load(&opts.etc.join(&look.color_map))?;
-        // The valid elevations are those the colour map covers (Sandbox.cpp intersects the two ranges).
-        let elevation = (look.elevation_range.0.max(map.min), look.elevation_range.1.min(map.max));
-        let lockstep = opts.fixed_step.is_some();
-        let (feed, intrinsics, depth_size): (Feed, Intrinsics, (usize, usize)) = match &opts.source {
-            Some(Source::File(prefix)) => {
-                let mut src = FileSource::open(prefix).map_err(|e| format!("Cannot play the recording: {e}"))?;
-                let size = src.size();
-                let intrinsics = src.intrinsics();
-                let correction = src.pixel_correction().unwrap_or_default();
-                let filter = FrameFilter::for_sandbox(size.0, size.1, &FilterSettings::default(), correction, &intrinsics.depth_projection, &layout.base_plane, elevation);
-                let feed = if lockstep {
-                    Feed::Lockstep { file: src.take_reader().expect("fresh source"), filter: Box::new(filter) }
-                } else {
-                    let thread = FilterThread::start(filter);
-                    src.start(Box::new(thread.sink()));
-                    log::info(&format!("Depth source: {}", src.describe()));
-                    Feed::Live { filter: thread, source: Box::new(src) }
-                };
-                (feed, intrinsics, size)
-            }
-            None => return Err("No depth source given (--source file:<prefix>).".into()),
-        };
-        if !intrinsics.depth_lens_distortion.is_identity() {
-            // shortcut: lens distortion is not corrected; Kinect v1 and the synthetic and recorded test streams carry none.
-            log::warn("The camera reports lens distortion; this version does not correct it.");
+    fn new(gl: Arc<glow::Context>, opts: &Options, settings: Settings, viewport: (usize, usize)) -> Result<Sandbox, String> {
+        let s = settings;
+        let dir = opts.settings_dir();
+        let mut notices = Vec::new();
+        let spec = opts.source.clone().unwrap_or_else(|| s.source.clone());
+        let lockstep_file = spec.strip_prefix("file:").filter(|_| opts.fixed_step.is_some());
+        let mut file_source = None;
+        let mut live_source: Option<Box<dyn DepthSource>> = None;
+        if let Some(prefix) = lockstep_file {
+            file_source = Some(FileSource::open(prefix).map_err(|e| format!("Cannot play the recording: {e}"))?);
+        } else {
+            live_source = Some(match depth::open(&spec, s.smooth_depth) {
+                Ok(src) => src,
+                Err(e) if is_camera(&spec) && !opts.test_run() => {
+                    let note = format!("{e} Showing a built-in landscape instead.");
+                    log::warn(&note);
+                    notices.push(note);
+                    depth::open(&format!("synthetic:{}", depth::synth::DEFAULT_SCENE), false)?
+                }
+                Err(e) => return Err(e),
+            });
         }
-        let mut terrain = Terrain::new(&gl, &opts.shaders, depth_size, intrinsics.depth_projection, &layout.base_plane)?;
-        terrain.set_color_map(&gl, &map, &layout.base_plane);
-        let water_settings = WaterSettings::default();
-        let water = if water_settings.water_speed > 0.0 { Some(Water::new(&gl, &opts.shaders, &water_settings, &layout, elevation)?) } else { None };
-        let snow_melt_max = 10f64.powf((water_settings.snow_melt as f32 as f64).log10().ceil() + 1.0);
-        let projection = match &opts.projector_matrix {
-            Some(p) => read_projector_matrix(p)?,
+        let src: &dyn DepthSource = match (&file_source, &live_source) {
+            (Some(f), _) => f,
+            (_, Some(l)) => l.as_ref(),
+            _ => unreachable!("one of the two is opened"),
+        };
+        let (depth_size, intrinsics, valid) = (src.size(), src.intrinsics(), src.valid_depth());
+        log::info(&format!("Depth source: {}", src.describe()));
+
+        // A source that knows its own box (the built-in landscapes) is shown from above: the settings folder's box
+        // layout and projector calibration belong to the camera.
+        let own_layout = if opts.box_layout.is_none() { src.box_layout() } else { None };
+        let layout = match own_layout.clone() {
+            Some(l) => l,
             None => {
-                log::warn("No projector calibration: showing the box from above. Run the set-up to line the picture up with the sand.");
+                let path = opts.box_layout.clone().unwrap_or_else(|| in_dir(&dir, &s.box_layout_file));
+                BoxLayout::read(&path).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound if opts.box_layout.is_none() => {
+                        "The sandbox is not set up yet: there is no box layout. Start the set-up first (arsandbox-tc --setup).".to_string()
+                    }
+                    _ => format!("Cannot read the box layout {}: {e}", path.display()),
+                })?
+            }
+        };
+        let map = ColorMap::load(&find_color_map(&dir, &opts.etc, &s.height_color_map))?;
+        // The valid elevations are those the colour map covers (Sandbox.cpp intersects the two ranges).
+        let elevation = (s.elevation_range[0].max(map.min), s.elevation_range[1].min(map.max));
+        let filter_settings = FilterSettings {
+            num_averaging_slots: s.num_averaging_slots,
+            min_num_samples: s.min_num_samples,
+            max_variance: s.max_variance,
+            hysteresis: s.hysteresis as f32,
+            ..FilterSettings::default()
+        };
+        let correction = src.pixel_correction().unwrap_or_default();
+        let filter = FrameFilter::for_sandbox(depth_size.0, depth_size.1, &filter_settings, correction, &intrinsics.depth_projection, &layout.base_plane, elevation);
+        let feed = match (file_source, live_source) {
+            (Some(mut f), _) => Feed::Lockstep { file: f.take_reader().expect("fresh source"), filter: Box::new(filter), valid },
+            (_, Some(mut source)) => {
+                let thread = FilterThread::start(filter);
+                let mut sink = thread.sink();
+                source.start(Box::new(move |mut f: RawFrame| {
+                    mark_no_reading(&mut f.data, valid);
+                    sink(f)
+                }));
+                Feed::Live { filter: thread, source }
+            }
+            _ => unreachable!("one of the two is opened"),
+        };
+
+        let mut terrain = Terrain::new(&gl, &opts.shaders, depth_size, &intrinsics, &layout.base_plane)?;
+        terrain.set_color_map(&gl, &map, &color_plane(&s, &layout));
+        let water_settings = water_settings(&s);
+        let water = if water_settings.water_speed > 0.0 {
+            let mut w = Water::new(&gl, &opts.shaders, &water_settings, &layout, elevation)?;
+            w.attenuation = (1.0 - s.water_attenuation) as f32;
+            Some(w)
+        } else {
+            None
+        };
+        let snow_melt_max = 10f64.powf((water_settings.snow_melt as f32 as f64).log10().ceil() + 1.0);
+
+        let matrix = opts.projector_matrix.clone().or_else(|| {
+            let p = in_dir(&dir, &s.projector_matrix_file);
+            (own_layout.is_none() && p.exists()).then_some(p)
+        });
+        let projection = match &matrix {
+            Some(p) => {
+                if opts.projector_matrix.is_none() {
+                    let window = std::fs::read_to_string(dir.join(WINDOW_FILE)).unwrap_or_default();
+                    notices.extend(window_mismatch(&window, viewport));
+                }
+                projector::read_matrix(p).map_err(|e| format!("Cannot read the projector calibration {}: {e}", p.display()))?
+            }
+            None => {
+                if own_layout.is_none() && !opts.test_run() {
+                    notices.push("The projector is not set up yet: showing the box from above. Run the set-up to line the picture up with the sand.".into());
+                }
+                log::info("No projector calibration: showing the box from above.");
                 top_down_view(&layout, elevation, viewport.0 as f64 / viewport.1 as f64)
             }
         };
+        for n in &notices {
+            log::warn(n);
+        }
         let script = match &opts.script {
             Some(p) => load_script(p)?,
             None => BTreeMap::new(),
@@ -230,7 +373,7 @@ impl Sandbox {
             .map(|d| d.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| n.to_ascii_lowercase().ends_with(".cpt")).collect())
             .unwrap_or_default();
         color_maps.sort();
-        let color_map_index = color_maps.iter().position(|n| *n == look.color_map).unwrap_or(0);
+        let color_map_index = color_maps.iter().position(|n| *n == s.height_color_map).unwrap_or(0);
         unsafe {
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
@@ -239,7 +382,8 @@ impl Sandbox {
         Ok(Sandbox {
             gl,
             terrain,
-            look,
+            settings: s,
+            settings_dir: dir,
             layout,
             color_maps,
             color_map_index,
@@ -256,6 +400,8 @@ impl Sandbox {
             fixed_step: opts.fixed_step,
             etc: opts.etc.clone(),
             pending_dumps: Vec::new(),
+            notices,
+            quit: false,
             water,
             water_settings,
             global_water_rate: 0.0,
@@ -277,10 +423,10 @@ impl Sandbox {
         }
     }
 
-    fn set_color_map(&mut self, name: &str) -> Result<(), String> {
-        let map = ColorMap::load(&self.etc.join(name))?;
-        self.terrain.set_color_map(&self.gl, &map, &self.layout.base_plane);
-        self.look.color_map = name.to_string();
+    /// Loads `heightColorMap` and colours from `heightMapPlane`, or the base plane.
+    fn load_color_map(&mut self) -> Result<(), String> {
+        let map = ColorMap::load(&find_color_map(&self.settings_dir, &self.etc, &self.settings.height_color_map))?;
+        self.terrain.set_color_map(&self.gl, &map, &color_plane(&self.settings, &self.layout));
         Ok(())
     }
 
@@ -291,63 +437,113 @@ impl Sandbox {
         let n = self.color_maps.len() as isize;
         self.color_map_index = (self.color_map_index as isize + delta).rem_euclid(n) as usize;
         let name = self.color_maps[self.color_map_index].clone();
-        if let Err(e) = self.set_color_map(&name) {
+        if let Err(e) = self.set("heightColorMap", &name) {
             log::warn(&e);
         }
     }
 
-    /// Applies a water command as Sandbox.cpp's control pipe does; table commands do nothing without a water table.
-    fn water_command(&mut self, cmd: water::Command) {
-        let ws = &mut self.water_settings;
-        match cmd {
-            water::Command::AddWater(d) => self.global_water_rate = water::add_rate(self.global_water_rate, d),
-            water::Command::Speed(v) => ws.water_speed = v,
-            water::Command::MaxSteps(n) => ws.water_max_steps = n,
-            water::Command::RainStrength(v) => ws.rain_strength = v,
-            cmd => {
-                let Some(w) = self.water.as_mut() else { return };
-                match cmd {
-                    water::Command::Clear => w.request_clear(),
-                    water::Command::Attenuation(a) => w.attenuation = (1.0 - a) as f32,
-                    water::Command::EvaporationRate(v) => w.water_deposit = v,
-                    water::Command::SnowLine(v) => w.snow_line = water::clamp(v, self.snow_line_range.0, self.snow_line_range.1) as f32,
-                    water::Command::SnowMelt(v) => w.snow_melt = water::clamp(v, 0.0, self.snow_melt_max) as f32,
-                    _ => {}
+    /// Changes one setting while running, as Sandbox.cpp's control pipe does. Settings that only take effect at
+    /// start are refused, so a command never looks as if it worked when it did not; a refused change changes nothing.
+    fn set(&mut self, name: &'static str, value: &str) -> Result<(), String> {
+        let old = self.settings.clone();
+        self.settings.set(name, value)?;
+        let (s, ws) = (&self.settings, &mut self.water_settings);
+        let applied = match name {
+            // Read where they are used, each frame.
+            "useContourLines" | "contourLineSpacing" | "waterOpacity" => Ok(()),
+            "heightColorMap" | "heightMapPlane" => self.load_color_map(),
+            "waterSpeed" => Ok(ws.water_speed = s.water_speed),
+            "waterMaxSteps" => Ok(ws.water_max_steps = s.water_max_steps),
+            "rainStrength" => Ok(ws.rain_strength = s.rain_strength as f32),
+            "rainRadius" => Ok(ws.rain_radius = s.rain_radius),
+            "globalWaterAddRate" => Ok(ws.global_water_add_rate = s.global_water_add_rate as f32),
+            "globalWaterDrainRate" => Ok(ws.global_water_drain_rate = s.global_water_drain_rate as f32),
+            "waterAttenuation" | "evaporationRate" | "snowLine" | "snowMelt" => {
+                // Water-table values; without a water table there is nothing to change, as in the C++ program.
+                if let Some(w) = self.water.as_mut() {
+                    match name {
+                        "waterAttenuation" => w.attenuation = (1.0 - s.water_attenuation) as f32,
+                        "evaporationRate" => w.water_deposit = s.evaporation_rate as f32,
+                        "snowLine" => w.snow_line = water::clamp(s.snow_line, self.snow_line_range.0, self.snow_line_range.1) as f32,
+                        _ => w.snow_melt = water::clamp(s.snow_melt, 0.0, self.snow_melt_max) as f32,
+                    }
                 }
+                Ok(())
+            }
+            _ => Err(format!("{name} is read at start: change it in sandbox.toml and start the sandbox again")),
+        };
+        if applied.is_err() {
+            self.settings = old;
+        } else if name == "heightColorMap" {
+            self.color_map_index = self.color_maps.iter().position(|n| *n == self.settings.height_color_map).unwrap_or(self.color_map_index);
+        }
+        applied
+    }
+
+    /// Runs one command (script or control port) and returns its answer line.
+    fn execute(&mut self, cmd: Command) -> String {
+        let mut queue = |kind: &str, file: String| {
+            self.pending_dumps.push((kind.to_string(), PathBuf::from(file)));
+            "ok".to_string()
+        };
+        match cmd {
+            Command::Screenshot(f) => queue("screenshot", f),
+            Command::DumpFiltered(f) => queue("dumpFiltered", f),
+            Command::DumpWater(f) => queue("dumpWater", f),
+            Command::Set { name, value } => match self.set(name, &value) {
+                Ok(()) => "ok".into(),
+                Err(e) => format!("error {e}"),
+            },
+            Command::Get(name) => self.settings.get(name).unwrap_or_else(|e| format!("error {e}")),
+            Command::AddWater(r) => {
+                self.global_water_rate = water::add_rate(self.global_water_rate, r as f32);
+                "ok".into()
+            }
+            Command::AddWaterGentle(r) => {
+                self.global_water_rate = water::add_rate(self.global_water_rate, r as f32 * 0.5);
+                "ok".into()
+            }
+            Command::WaterClear => {
+                if let Some(w) = self.water.as_mut() {
+                    w.request_clear();
+                }
+                "ok".into()
+            }
+            Command::Ping(word) => word.map_or("pong".into(), |w| format!("pong {w}")),
+            Command::Quit => {
+                self.quit = true;
+                "ok".into()
             }
         }
     }
 
-    /// The 1 and 2 keys (GlobalWaterTool): while held, add `globalWaterAddRate` or remove `globalWaterDrainRate` cm/s
-    /// everywhere. R and F (LocalWaterTool): rain or dry under the pointer.
-    fn water_key(&mut self, key: &str, pressed: bool) {
+    /// The rain and drain keys (GlobalWaterTool): while held, add `globalWaterAddRate` or remove
+    /// `globalWaterDrainRate` cm/s everywhere. Rain and dry at the pointer (LocalWaterTool).
+    fn water_key(&mut self, key: usize, pressed: bool) {
         match key {
-            "1" | "2" => {
-                let i = usize::from(key == "2");
-                let amount = match (pressed, self.deposit_keys[i]) {
-                    (true, None) => [self.water_settings.global_water_add_rate, -self.water_settings.global_water_drain_rate][i],
+            0 | 1 => {
+                let amount = match (pressed, self.deposit_keys[key]) {
+                    (true, None) => [self.water_settings.global_water_add_rate, -self.water_settings.global_water_drain_rate][key],
                     (false, Some(a)) => -a,
                     _ => return,
                 };
-                self.deposit_keys[i] = pressed.then_some(amount);
+                self.deposit_keys[key] = pressed.then_some(amount);
                 if let Some(w) = self.water.as_mut() {
                     w.water_deposit += amount;
                 }
             }
-            "r" | "R" => self.rain_keys[0] = pressed,
-            "f" | "F" => self.rain_keys[1] = pressed,
-            _ => {}
+            _ => self.rain_keys[key - 2] = pressed,
         }
     }
 
     /// Lets go of every held water key, for when the window loses the keyboard.
     fn release_water_keys(&mut self) {
-        for k in ["1", "2", "r", "f"] {
+        for k in 0..4 {
             self.water_key(k, false);
         }
     }
 
-    /// The rain disc under the pointer while R or F is held: `adding / waterSpeed` cm/s (LocalWaterTool::addWater).
+    /// The rain disc under the pointer while a pointer key is held: `adding / waterSpeed` cm/s (LocalWaterTool::addWater).
     fn pointer_rain(&self) -> Option<Rain> {
         if !self.rain_keys.contains(&true) {
             return None;
@@ -358,53 +554,15 @@ impl Sandbox {
         Some(Rain { center, radius: ws.rain_radius, strength: (adding as f64 / ws.water_speed) as f32 })
     }
 
-    /// Runs one command line (script or control port) and returns the answer.
-    fn command(&mut self, line: &str) -> String {
-        if let Some(cmd) = water::parse_command(line) {
-            return match cmd {
-                Ok(c) => {
-                    self.water_command(c);
-                    "ok".into()
-                }
-                Err(e) => e,
-            };
-        }
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let on = |w: Option<&&str>| matches!(w.map(|s| s.to_ascii_lowercase()).as_deref(), Some("on" | "true" | "1"));
-        match words.as_slice() {
-            ["useContourLines", rest @ ..] => {
-                self.look.use_contour_lines = on(rest.first());
-                "ok".into()
-            }
-            ["contourLineSpacing", v] => match v.parse::<f32>() {
-                Ok(s) if s > 0.0 => {
-                    self.look.contour_line_spacing = s;
-                    "ok".into()
-                }
-                _ => "error contourLineSpacing needs a number above 0".into(),
-            },
-            ["colorMap", name] => match self.set_color_map(name) {
-                Ok(()) => "ok".into(),
-                Err(e) => format!("error {e}"),
-            },
-            ["screenshot" | "dumpFiltered" | "dumpWater", _, ..] => {
-                // The file name is the rest of the line, so it may hold spaces.
-                let file = line.trim_start()[words[0].len()..].trim();
-                self.pending_dumps.push((words[0].to_string(), PathBuf::from(file)));
-                "ok".into()
-            }
-            ["ping", ..] => "pong".into(),
-            [] => "error unknown command".into(),
-            _ => "error unknown command".into(),
-        }
-    }
-
     /// One frame, in the fixed order of the shell scope: new depth, commands, water, drawing.
-    fn frame(&mut self, events: &mut Vec<String>) -> Result<bool, String> {
+    fn frame(&mut self, requests: Vec<Request>) -> Result<bool, String> {
         self.frame += 1;
         let new_depth = match &mut self.feed {
-            Feed::Lockstep { file, filter } => match file.reader.next_frame().map_err(|e| e.to_string())? {
-                Some(raw) => Some(filter.process(&raw.data).to_vec()),
+            Feed::Lockstep { file, filter, valid } => match file.reader.next_frame().map_err(|e| e.to_string())? {
+                Some(mut raw) => {
+                    mark_no_reading(&mut raw.data, *valid);
+                    Some(filter.process(&raw.data).to_vec())
+                }
                 None => {
                     log::warn(&format!("Depth stream ended before frame {}; stopping", self.frame));
                     return Ok(false);
@@ -419,14 +577,18 @@ impl Sandbox {
         }
         if let Some(lines) = self.script.remove(&self.frame) {
             for l in lines {
-                let answer = self.command(&l);
+                let answer = match control::parse(&l) {
+                    Ok(cmd) => self.execute(cmd),
+                    Err(answer) => answer,
+                };
                 if answer.starts_with("error") {
                     log::warn(&format!("Script frame {}: {l}: {answer}", self.frame));
                 }
             }
         }
-        for e in events.drain(..) {
-            self.command(&e);
+        for (cmd, reply) in requests {
+            let answer = self.execute(cmd);
+            let _ = reply.send(answer);
         }
         let now = Instant::now();
         let frame_time = self.last_frame.map_or(0.0, |t| now.duration_since(t).as_secs_f64());
@@ -444,15 +606,16 @@ impl Sandbox {
             self.gl.viewport(0, 0, self.viewport.0 as i32, self.viewport.1 as i32);
             self.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
         }
-        let contour = self.look.use_contour_lines.then(|| 1.0 / self.look.contour_line_spacing);
-        let time = self.app_time() as f32;
-        let look = self.water.as_mut().map(|w| w.look(&self.gl, self.look.water_opacity, time));
+        let s = &self.settings;
+        let contour = s.use_contour_lines.then(|| 1.0 / s.contour_line_spacing as f32);
+        let (opacity, time) = (s.water_opacity as f32, self.app_time() as f32);
+        let look = self.water.as_mut().map(|w| w.look(&self.gl, opacity, time));
         self.terrain.draw(&self.gl, self.viewport, &self.projection, contour, look.as_ref())?;
         if let (Some(w), Some(rain)) = (&self.water, self.pointer_rain()) {
             w.draw_marker(&self.gl, &self.projection, rain.center, rain.radius);
         }
         self.write_dumps()?;
-        Ok(self.frames.is_none_or(|n| self.frame < n))
+        Ok(!self.quit && self.frames.is_none_or(|n| self.frame < n))
     }
 
     fn write_dumps(&mut self) -> Result<(), String> {
@@ -481,10 +644,23 @@ impl Sandbox {
         }
         Ok(())
     }
+
+    fn delete(&mut self) {
+        if let Feed::Live { source, .. } = &mut self.feed {
+            source.stop();
+        }
+        self.terrain.delete(&self.gl);
+        if let Some(w) = &self.water {
+            w.delete(&self.gl);
+        }
+    }
 }
 
-struct Running {
-    sandbox: Sandbox,
+/// Dropped in this order: the window goes last, after the GL surface on it.
+struct Win {
+    egui: egui_glow::EguiGlow,
+    gl: Arc<glow::Context>,
+    srgb: bool,
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
     window: Window,
@@ -492,30 +668,54 @@ struct Running {
 
 struct App {
     opts: Options,
-    running: Option<Running>,
+    settings: Settings,
+    port: Option<ControlPort>,
+    win: Option<Win>,
+    sandbox: Option<Sandbox>,
+    /// Something that stopped the start, shown in the window until Esc.
+    message: Option<String>,
+    /// The error `run` returns, for test runs and for failures while running.
     error: Option<String>,
-    events: Vec<String>,
+    last_move: Instant,
+    pointer_hidden: bool,
+    /// The projector's screen was not found; shown with the sandbox's notices.
+    screen_notice: Option<String>,
 }
 
 impl App {
-    fn start(&mut self, el: &ActiveEventLoop) -> Result<Running, String> {
+    fn open_window(&mut self, el: &ActiveEventLoop) -> Result<Win, String> {
         let mut attrs = Window::default_attributes().with_title("AR Sandbox TC");
-        match self.opts.window {
-            Some((w, h)) => attrs = attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h)).with_resizable(false),
-            None => {
-                let monitor = match &self.opts.display {
-                    Some(name) => Some(el.available_monitors().find(|m| m.name().as_deref() == Some(name)).ok_or_else(|| format!("There is no screen called {name}."))?),
-                    None => el.primary_monitor(),
+        match (self.opts.window, &self.message) {
+            (_, Some(_)) => attrs = attrs.with_inner_size(winit::dpi::LogicalSize::new(900.0, 300.0)),
+            (Some((w, h)), _) => attrs = attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h)).with_resizable(false),
+            (None, _) => {
+                // --display, else the projector's screen as the settings or the set-up name it, else the main screen.
+                let saved = || std::fs::read_to_string(self.opts.settings_dir().join(SCREEN_FILE)).ok().map(|s| s.trim().to_string());
+                let name = self.settings.projector_screen.clone().or_else(saved).filter(|n| !n.is_empty());
+                let find = |n: &str| el.available_monitors().find(|m| m.name().as_deref() == Some(n));
+                let monitor = match (&self.opts.display, name) {
+                    (Some(d), _) => Some(find(d).ok_or_else(|| format!("There is no screen called {d}."))?),
+                    (None, Some(n)) => find(&n).or_else(|| {
+                        self.screen_notice = Some(format!("The projector's screen {n} is not connected: showing on the main screen."));
+                        el.primary_monitor()
+                    }),
+                    (None, None) => el.primary_monitor(),
                 };
                 attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor)));
             }
         }
+        // Gamma-corrected colours (Vrui's useGammaCorrection) when the setting and the screen allow them.
+        let want_srgb = self.settings.color_mode != ColorMode::Plain;
         let template = ConfigTemplateBuilder::new().with_depth_size(24).with_alpha_size(0);
         let (window, config) = DisplayBuilder::new()
             .with_window_attributes(Some(attrs))
-            .build(el, template, |configs| configs.reduce(|a, b| if !b.srgb_capable() && a.srgb_capable() { b } else { a }).expect("a GL config"))
+            .build(el, template, |configs| configs.reduce(|a, b| if b.srgb_capable() == want_srgb && a.srgb_capable() != want_srgb { b } else { a }).expect("a GL config"))
             .map_err(|e| format!("This PC's graphics cannot open an OpenGL window: {e}"))?;
         let window = window.ok_or("The window could not be created.")?;
+        let srgb = want_srgb && config.srgb_capable();
+        if self.settings.color_mode == ColorMode::Srgb && !srgb {
+            log::warn("colorMode is srgb, but this screen offers no gamma-corrected colours: plain colours are used.");
+        }
         let raw = window.window_handle().map_err(|e| e.to_string())?.as_raw();
         let ctx_attrs = ContextAttributesBuilder::new()
             .with_profile(GlProfile::Core)
@@ -523,16 +723,17 @@ impl App {
             .build(Some(raw));
         let display = config.display();
         let not_current = unsafe { display.create_context(&config, &ctx_attrs) }.map_err(|e| format!("This PC's graphics do not offer OpenGL 3.3: {e}"))?;
-        let surface_attrs = window.build_surface_attributes(Default::default()).map_err(|e| e.to_string())?;
+        let surface_attrs = window.build_surface_attributes(SurfaceAttributesBuilder::new().with_srgb(Some(srgb))).map_err(|e| e.to_string())?;
         let surface = unsafe { display.create_window_surface(&config, &surface_attrs) }.map_err(|e| e.to_string())?;
         let context = not_current.make_current(&surface).map_err(|e| e.to_string())?;
         let interval = if self.opts.fixed_step.is_some() { SwapInterval::DontWait } else { SwapInterval::Wait(NonZeroU32::MIN) };
         if let Err(e) = surface.set_swap_interval(&context, interval) {
             log::warn(&format!("Cannot set the swap interval: {e}"));
         }
-        let gl = unsafe { glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s)) };
-        let size = window.inner_size();
-        let viewport = (size.width as usize, size.height as usize);
+        let gl = Arc::new(unsafe { glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s)) });
+        if srgb {
+            unsafe { gl.enable(glow::FRAMEBUFFER_SRGB) };
+        }
         let line = unsafe {
             format!(
                 "GLINFO vendor={} renderer={} version={} srgb={}",
@@ -542,80 +743,202 @@ impl App {
                 u8::from(gl.is_enabled(glow::FRAMEBUFFER_SRGB))
             )
         };
-        println!("{line}");
-        log::info(&line);
-        let sandbox = Sandbox::new(gl, &self.opts, viewport)?;
-        Ok(Running { sandbox, surface, context, window })
+        say(&line);
+        let egui = egui_glow::EguiGlow::new(el, gl.clone(), None, Some(window.scale_factor() as f32), false);
+        Ok(Win { egui, gl, srgb, surface, context, window })
     }
-}
 
-impl ApplicationHandler for App {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.running.is_none() {
-            match self.start(el) {
-                Ok(r) => self.running = Some(r),
+    fn start(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+        let win = self.open_window(el)?;
+        if self.message.is_none() {
+            let size = win.window.inner_size();
+            match Sandbox::new(win.gl.clone(), &self.opts, self.settings.clone(), (size.width as usize, size.height as usize)) {
+                Ok(mut s) => {
+                    if let Some(n) = self.screen_notice.take() {
+                        log::warn(&n);
+                        s.notices.push(n);
+                    }
+                    self.sandbox = Some(s);
+                }
+                Err(e) if self.opts.test_run() => return Err(e),
+                Err(e) => {
+                    log::warn(&e);
+                    self.message = Some(e);
+                }
+            }
+        }
+        self.win = Some(win);
+        Ok(())
+    }
+
+    /// The notices over the sand, or the start error filling the window, drawn with egui on top of the frame.
+    fn overlay(&mut self) {
+        let Some(win) = self.win.as_mut() else { return };
+        let notices = self.sandbox.as_ref().map_or(&[][..], |s| &s.notices[..]);
+        if self.message.is_none() && notices.is_empty() {
+            return;
+        }
+        let text = |s: &str, size: f32| egui::RichText::new(s).size(size).color(egui::Color32::WHITE);
+        let message = self.message.as_deref();
+        win.egui.run(&win.window, |ui| {
+            let frame = egui::Frame::new().fill(egui::Color32::from_black_alpha(210)).inner_margin(16.0);
+            frame.show(ui, |ui| match message {
+                Some(m) => {
+                    ui.label(text(m, 22.0));
+                    ui.add_space(12.0);
+                    ui.label(text("Press Esc to close. The log has the details.", 16.0));
+                }
+                None => {
+                    for n in notices {
+                        ui.label(text(n, 20.0));
+                    }
+                }
+            });
+        });
+        // egui paints its own sRGB colours; the sandbox's state is set back for the next frame.
+        unsafe { win.gl.disable(glow::FRAMEBUFFER_SRGB) };
+        win.egui.paint(&win.window);
+        unsafe {
+            if win.srgb {
+                win.gl.enable(glow::FRAMEBUFFER_SRGB);
+            }
+            win.gl.disable(glow::BLEND);
+            win.gl.disable(glow::SCISSOR_TEST);
+            win.gl.enable(glow::DEPTH_TEST);
+        }
+    }
+
+    fn redraw(&mut self, el: &ActiveEventLoop) {
+        let requests: Vec<Request> = self.port.as_ref().map(|p| p.pending().collect()).unwrap_or_default();
+        if let Some(s) = self.sandbox.as_mut() {
+            match s.frame(requests) {
+                Ok(true) => {}
+                Ok(false) => el.exit(),
                 Err(e) => {
                     self.error = Some(e);
                     el.exit();
                 }
             }
-        }
-    }
-
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let Some(r) = self.running.as_mut() else { return };
-        match event {
-            WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::KeyboardInput { event, .. } if !event.repeat => match (event.logical_key.as_ref(), event.state == ElementState::Pressed) {
-                (Key::Named(NamedKey::Escape), true) => el.exit(),
-                (Key::Character("3"), true) => r.sandbox.step_color_map(-1),
-                (Key::Character("4"), true) => r.sandbox.step_color_map(1),
-                (Key::Character(k), pressed) => r.sandbox.water_key(k, pressed),
-                _ => {}
-            },
-            WindowEvent::CursorMoved { position, .. } => r.sandbox.pointer = Some((position.x, position.y)),
-            WindowEvent::CursorLeft { .. } => r.sandbox.pointer = None,
-            WindowEvent::Focused(false) => r.sandbox.release_water_keys(),
-            WindowEvent::RedrawRequested => {
-                match r.sandbox.frame(&mut self.events) {
-                    Ok(true) => {}
-                    Ok(false) => el.exit(),
-                    Err(e) => {
-                        self.error = Some(e);
-                        el.exit();
-                    }
-                }
-                if let Err(e) = r.surface.swap_buffers(&r.context) {
-                    log::warn(&format!("Cannot show the frame: {e}"));
+        } else {
+            for (_, reply) in requests {
+                let _ = reply.send("error the sandbox did not start".into());
+            }
+            if let Some(win) = &self.win {
+                unsafe {
+                    win.gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                    win.gl.clear(glow::COLOR_BUFFER_BIT);
                 }
             }
-            _ => {}
         }
-    }
-
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
-        if let Some(r) = &self.running {
-            r.window.request_redraw();
-        }
-    }
-
-    fn exiting(&mut self, _el: &ActiveEventLoop) {
-        if let Some(mut r) = self.running.take() {
-            if let Feed::Live { source, .. } = &mut r.sandbox.feed {
-                source.stop();
-            }
-            r.sandbox.terrain.delete(&r.sandbox.gl);
-            if let Some(w) = &r.sandbox.water {
-                w.delete(&r.sandbox.gl);
+        self.overlay();
+        if let Some(win) = &self.win {
+            if let Err(e) = win.surface.swap_buffers(&win.context) {
+                log::warn(&format!("Cannot show the frame: {e}"));
             }
         }
     }
 }
 
-/// Runs the sandbox until Esc, the window closing, or the end of `--frames`.
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.win.is_none() {
+            if let Err(e) = self.start(el) {
+                self.error = Some(e);
+                el.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(win) = self.win.as_ref() else { return };
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
+                let pressed = event.state == ElementState::Pressed;
+                let Some(name) = key_name(&event.logical_key) else { return };
+                let Some(s) = self.sandbox.as_mut() else {
+                    if pressed && name == "Escape" {
+                        el.exit();
+                    }
+                    return;
+                };
+                match key_action(&s.settings, &name) {
+                    Some(KeyAction::Quit) if pressed => el.exit(),
+                    Some(KeyAction::ColorMap(d)) if pressed => s.step_color_map(d),
+                    Some(KeyAction::Water(k)) => s.water_key(k, pressed),
+                    _ => {}
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.last_move = Instant::now();
+                if self.pointer_hidden {
+                    win.window.set_cursor_visible(true);
+                    self.pointer_hidden = false;
+                }
+                if let Some(s) = self.sandbox.as_mut() {
+                    s.pointer = Some((position.x, position.y));
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(s) = self.sandbox.as_mut() {
+                    s.pointer = None;
+                }
+            }
+            WindowEvent::Focused(false) => {
+                if let Some(s) = self.sandbox.as_mut() {
+                    s.release_water_keys();
+                }
+            }
+            WindowEvent::RedrawRequested => self.redraw(el),
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        let Some(win) = &self.win else { return };
+        let idle = self.last_move.elapsed().as_secs_f64() > self.settings.pointer_hide_seconds;
+        if idle && !self.pointer_hidden && self.message.is_none() {
+            win.window.set_cursor_visible(false);
+            self.pointer_hidden = true;
+        }
+        win.window.request_redraw();
+    }
+
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        if let Some(mut s) = self.sandbox.take() {
+            s.delete();
+        }
+    }
+}
+
+/// A line on stdout for tests and scripts, and in the log. Not `println!`: that panics when nobody reads stdout.
+fn say(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{line}");
+    log::info(line);
+}
+
+/// Runs the sandbox until the quit key, the window closing, `quit` on the control port, or the end of `--frames`.
 pub fn run(opts: Options) -> Result<(), String> {
+    let (settings, _warnings) = settings::load(&opts.settings_file());
+    let settings = settings.scaled();
+    // The control port is also the lock that keeps a second sandbox from starting. Test runs take any free port,
+    // so they can run beside a sandbox in use; they print it for the test that talks to them.
+    let port = ControlPort::start(if opts.test_run() { 0 } else { settings.control_port });
+    let (port, message) = match port {
+        Ok(p) => {
+            say(&format!("CONTROLPORT {}", p.port()));
+            (Some(p), None)
+        }
+        Err(e) if opts.test_run() => return Err(e),
+        Err(e) => {
+            log::warn(&e);
+            (None, Some(e))
+        }
+    };
+    let _screen = (!opts.test_run() && message.is_none()).then(platform::keep_screen_on);
     let el = EventLoop::new().map_err(|e| format!("Cannot open a window on this display: {e}"))?;
-    let mut app = App { opts, running: None, error: None, events: Vec::new() };
+    let mut app = App { opts, settings, port, win: None, sandbox: None, message, error: None, last_move: Instant::now(), pointer_hidden: false, screen_notice: None };
     el.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.error {
         Some(e) => Err(e),
@@ -649,5 +972,25 @@ mod tests {
         std::fs::write(&p, "0 ping\n").unwrap();
         assert!(load_script(&p).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keys_follow_the_settings() {
+        let mut s = Settings::default();
+        assert_eq!(key_action(&s, "Escape"), Some(KeyAction::Quit));
+        assert_eq!(key_action(&s, "r"), Some(KeyAction::Water(2)));
+        assert_eq!(key_action(&s, "4"), Some(KeyAction::ColorMap(1)));
+        assert_eq!(key_action(&s, "x"), None);
+        s.set("keyRain", "Space").unwrap();
+        assert_eq!((key_action(&s, "Space"), key_action(&s, "1")), (Some(KeyAction::Water(0)), None));
+        assert_eq!(key_name(&Key::Named(winit::keyboard::NamedKey::Space)).as_deref(), Some("Space"));
+    }
+
+    #[test]
+    fn window_size_is_checked_against_the_set_up() {
+        assert_eq!(window_mismatch("window 1600 1200\nscreen DP-2\n", (1600, 1200)), None);
+        assert!(window_mismatch("window 1600 1200\n", (1920, 1080)).unwrap().contains("1600x1200 window, but this one is 1920x1080"));
+        assert_eq!(window_mismatch("", (1920, 1080)), None);
+        assert!(is_camera("kinect:1") && !is_camera("synthetic:maui") && !is_camera("File:x"));
     }
 }
