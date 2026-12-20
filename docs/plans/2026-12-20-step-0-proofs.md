@@ -92,17 +92,17 @@ start as a `main.rs` that prints its name and exits 0.
 - Produces: workspace members `usb-depth` and `gl-check`; CI artifacts `usb-depth-linux`, `usb-depth-windows.exe`,
   `gl-check-linux`, `gl-check-windows.exe`.
 
-- [ ] **Step 1:** `git init` the local folder; `git config user.email 105563502+r-spring@users.noreply.github.com`,
+- [x] **Step 1:** `git init` the local folder; `git config user.email 105563502+r-spring@users.noreply.github.com`,
   `user.name r-spring`. Copy `COPYING` from the fork. Move the scope files with `git mv` semantics: copy
   the fork's `docs/tc/*.md` to `docs/scopes/` here, and in the fork leave `docs/tc/README.md` as one line pointing here.
-- [ ] **Step 2:** Write `Cargo.toml` (workspace, `resolver = "2"`) and the two member crates with
+- [x] **Step 2:** Write `Cargo.toml` (workspace, `resolver = "2"`) and the two member crates with
   `libusb1-sys = { version = "0.7", features = ["vendored"] }` for `usb-depth`, and `winit = "0.30"`,
   `glutin = "0.32"`, `glutin-winit`, `glow = "0.18"`, `raw-window-handle` for `gl-check`.
-- [ ] **Step 3:** Write `.github/workflows/ci.yml`: jobs on `ubuntu-24.04` and `windows-latest`; each runs
+- [x] **Step 3:** Write `.github/workflows/ci.yml`: jobs on `ubuntu-24.04` and `windows-latest`; each runs
   `cargo build --release --workspace` and `cargo test --workspace`; the Linux job also runs the Task 5 check under
   Xvfb; both upload the two programs as artifacts.
 - [ ] **Step 4:** Run `cargo build --workspace && cargo test --workspace` locally. Expected: both succeed.
-- [ ] **Step 5:** Commit. With the owner's word only: `gh repo create r-spring/arsandbox-tc --public --source . --push`,
+- [x] **Step 5:** Commit. With the owner's word only: `gh repo create r-spring/arsandbox-tc --public --source . --push`,
   then check that both CI jobs pass and four artifacts exist.
 
 ### Task 2: Unpacking and frame assembly (kept code)
@@ -275,25 +275,25 @@ Needs the owner: the Kinect connected to the Windows test PC, and one driver cha
   `islands`, twice each, in a container set up as `packaging/test-deb.sh` sets its own up (ordinary user, Xvfb,
   openbox, Mesa software rendering), and exits non-zero on any error line or any difference between the two runs.
 
-- [ ] **Step 1: Write the scripts and the harness first.** `terrain.txt`: `150 dumpFiltered`, `150 screenshot`,
+- [x] **Step 1: Write the scripts and the harness first.** `terrain.txt`: `150 dumpFiltered`, `150 screenshot`,
   `200 useContourLines off`, `210 screenshot`. `water.txt`: `150 addWater 0.8`, `250 addWater -0.8`,
   `260 dumpWater`, `260 screenshot`, `400 dumpWater`, `400 screenshot`. File names are added by the harness. Each
   run: `tools/synth-kinect 20 <prefix> <scene>`, `make-matrix.py`, then
   `SARndbox -f <prefix> -slf <prefix>-boxlayout.txt -fpv <matrix> -uhm -fixedStep 0.0333333 -script <script>
   -exitAfter 420`. The harness also runs a third script holding `10 noSuchCommand` and `20 dumpWater /proc/nope`
   and requires both messages on stderr and a clean end at frame 30.
-- [ ] **Step 2:** Build the package from `main` (`packaging/build-deb.sh debian13`) and run the harness against it.
+- [x] **Step 2:** Build the package from `main` (`packaging/build-deb.sh debian13`) and run the harness against it.
   Expected: FAIL, because `SARndbox` rejects `-fixedStep`.
-- [ ] **Step 3: Implement** the three flags, the three commands, the `GLINFO` line, and the `synth-kinect` build
+- [x] **Step 3: Implement** the three flags, the three commands, the `GLINFO` line, and the `synth-kinect` build
   rule. The dumps and the screenshot
   are requested in `frame()` and written in `display()`, where the OpenGL context is current. Nothing changes when
   none of the new flags or commands is used.
-- [ ] **Step 4:** Build the package from `tc-reference` and run the harness. Expected: exit 0; the two runs of each
+- [x] **Step 4:** Build the package from `tc-reference` and run the harness. Expected: exit 0; the two runs of each
   script give byte-identical dumps and screenshots (`cmp`). If they differ, find which file and from which frame
   on, and stop: an undetermined reference is a finding for the owner, not something to paper over.
-- [ ] **Step 5:** Confirm `main`'s behaviour is untouched: `packaging/test-deb.sh` on the `tc-reference` package
+- [x] **Step 5:** Confirm `main`'s behaviour is untouched: `packaging/test-deb.sh` on the `tc-reference` package
   still reports 39 passes.
-- [ ] **Step 6:** Commit on `tc-reference`. Do not merge, do not push without the owner's word.
+- [x] **Step 6:** Commit on `tc-reference`. Do not merge, do not push without the owner's word.
 
 ### Task 7: The filter dump tool
 
@@ -309,26 +309,26 @@ Needs the owner: the Kinect connected to the Windows test PC, and one driver cha
   waits for the filter's output callback, and writes `<out prefix>-<index>.dump` in the Task 6 dump format with
   `kind filtered`. No window, no Vrui application.
 
-- [ ] **Step 1:** Extend the harness: run `filter-dump` on both streams for 300 frames, twice, and compare the two
+- [x] **Step 1:** Extend the harness: run `filter-dump` on both streams for 300 frames, twice, and compare the two
   runs' files.
-- [ ] **Step 2:** Run the harness. Expected: FAIL, the tool does not exist.
-- [ ] **Step 3: Implement** the tool and the makefile rule.
-- [ ] **Step 4:** Run the harness. Expected: 600 dump files per run, byte-identical between the runs.
-- [ ] **Step 5:** Commit.
+- [x] **Step 2:** Run the harness. Expected: FAIL, the tool does not exist.
+- [x] **Step 3: Implement** the tool and the makefile rule.
+- [x] **Step 4:** Run the harness. Expected: 600 dump files per run, byte-identical between the runs.
+- [x] **Step 5:** Commit.
 
 ### Task 8: Record the reference (gate G0, without timings)
 
-**Files:** Create `docs/results/G0-<date>.md` in the TC repository (in the fork's `docs/tc/` until it exists).
+**Files:** Create `docs/results/G0-<date>.md` in the TC repository.
 
-- [ ] **Step 1:** Run `run-reference.sh` once more into a dated folder under
+- [x] **Step 1:** Run `run-reference.sh` once more into a dated folder under
   `<scratch folder>/tc-reference/`.
-- [ ] **Step 2:** Write the result file: the fork commit of `tc-reference`, the container image, the `GLINFO` line
+- [x] **Step 2:** Write the result file: the fork commit of `tc-reference`, the container image, the `GLINFO` line
   (expected: Mesa software renderer, `srgb=0`), each command, and the SHA-256 of every dump and screenshot. Convert
   the screenshots to PNG and store those in the repository; the dumps are regenerated, not stored.
-- [ ] **Step 3:** State what G0 does not hold yet: timings on a real graphics chip, a recording from the real
+- [x] **Step 3:** State what G0 does not hold yet: timings on a real graphics chip, a recording from the real
   camera with the exhibit's own calibration files, and pictures in the gamma-corrected colour mode. Each needs the
   exhibit's hardware or a real screen session and is its own later task.
-- [ ] **Step 4:** Commit.
+- [x] **Step 4:** Commit.
 
 ---
 
@@ -337,3 +337,18 @@ Needs the owner: the Kinect connected to the Windows test PC, and one driver cha
 - GPU timer queries in the reference and timing runs on the real graphics chip.
 - A recorded stream from the real Kinect.
 - The installer's automatic WinUSB assignment (`07-packaging.md`); Task 4 only gathers what it needs.
+
+## Changes made while carrying it out (2026-12-20)
+
+Tasks 1, 6, 7 and 8 are done. Task 1 Step 4 is left unticked: it was replaced (change 8). Tasks 2 to 5 are not
+started. The result of Task 8 is [`docs/results/G0-2026-12-20.md`](../results/G0-2026-12-20.md).
+
+1. Scenes `maui` and `maui2` (irregular natural terrain) replace `crater` and `islands`; `filter-dump` also runs on the time-varying `islandmorph`, for dumps only, so one run writes 900 filter dumps.
+2. `-fixedStep` with `-f` also locks depth input to drawing: drawn frame N has consumed depth frames 1 to N, and `filter-dump`'s dump N equals `dumpFiltered` at frame N byte for byte (checked at frame 150).
+3. Under `-fixedStep` the C library's random numbers start from seed 1 (Vrui seeds them with the wall clock).
+4. Reference runs use a pinned plain configuration (`tools/reference/sandbox-overrides.txt` in the fork) that switches the fork-only features off; six things that configuration cannot switch off are listed in G0.
+5. Filtered dumps are 512 by 424, the synthetic streams' size; water dumps are 640 by 480, the water grid; no 640 by 480 depth input exists until a real-camera recording does.
+6. Not every time value handed to a shader is `frame index * step`; G0 lists which are `n*s`, which are frame-time differences (0 in frame 1) and which is a running float sum.
+7. One stderr line is exempt from the harness's error rule: the missing session bus in a container.
+8. Task 1's local build step (Step 4) was replaced by the repository's automatic builds, because Rust is not installed on the development PC.
+9. Task 8 stores the program's 8 dumps (xz-compressed) next to the pictures, against Step 2's "regenerated, not stored": the container's Mesa is whatever `debian:trixie` offers on the day, so a later run may not regenerate them.
