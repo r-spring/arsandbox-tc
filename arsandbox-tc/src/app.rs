@@ -13,6 +13,7 @@ use crate::geom::{self, Mat4, Vec3};
 use crate::gl::glow;
 use crate::picture::Picture;
 use crate::terrain::Terrain;
+use crate::water::{self, Adders, Rain, Water, WaterSettings};
 use crate::{dump, log};
 use glow::HasContext;
 use glutin::config::{ConfigTemplateBuilder, GlConfig};
@@ -142,6 +143,22 @@ struct Sandbox {
     fixed_step: Option<f64>,
     etc: PathBuf,
     pending_dumps: Vec<(String, PathBuf)>,
+    /// `None` when `waterSpeed` was 0 or less at start, as in the C++ program.
+    water: Option<Water>,
+    water_settings: WaterSettings,
+    /// The full-area water source in cm/s (`addWater`); only commands change it.
+    global_water_rate: f32,
+    /// The amounts the 1 and 2 keys added to the water deposit when pressed, taken back on release.
+    deposit_keys: [Option<f32>; 2],
+    /// R (rain) and F (dry) held.
+    rain_keys: [bool; 2],
+    /// The mouse pointer in window pixels, top row 0.
+    pointer: Option<(f64, f64)>,
+    /// The ranges the C++ water dialog's sliders hold `snowLine` and `snowMelt` to.
+    snow_line_range: (f64, f64),
+    snow_melt_max: f64,
+    sand_changed: bool,
+    last_frame: Option<Instant>,
 }
 
 fn load_script(path: &Path) -> Result<BTreeMap<u64, Vec<String>>, String> {
@@ -195,6 +212,9 @@ impl Sandbox {
         }
         let mut terrain = Terrain::new(&gl, &opts.shaders, depth_size, intrinsics.depth_projection, &layout.base_plane)?;
         terrain.set_color_map(&gl, &map, &layout.base_plane);
+        let water_settings = WaterSettings::default();
+        let water = if water_settings.water_speed > 0.0 { Some(Water::new(&gl, &opts.shaders, &water_settings, &layout, elevation)?) } else { None };
+        let snow_melt_max = 10f64.powf((water_settings.snow_melt as f32 as f64).log10().ceil() + 1.0);
         let projection = match &opts.projector_matrix {
             Some(p) => read_projector_matrix(p)?,
             None => {
@@ -236,11 +256,20 @@ impl Sandbox {
             fixed_step: opts.fixed_step,
             etc: opts.etc.clone(),
             pending_dumps: Vec::new(),
+            water,
+            water_settings,
+            global_water_rate: 0.0,
+            deposit_keys: [None; 2],
+            rain_keys: [false; 2],
+            pointer: None,
+            snow_line_range: elevation,
+            snow_melt_max,
+            sand_changed: false,
+            last_frame: None,
         })
     }
 
     /// Seconds since start: frame count times the fixed step in test runs, the clock otherwise.
-    #[allow(dead_code)]
     fn app_time(&self) -> f64 {
         match self.fixed_step {
             Some(s) => (self.frame + 1) as f64 * s,
@@ -267,8 +296,79 @@ impl Sandbox {
         }
     }
 
+    /// Applies a water command as Sandbox.cpp's control pipe does; table commands do nothing without a water table.
+    fn water_command(&mut self, cmd: water::Command) {
+        let ws = &mut self.water_settings;
+        match cmd {
+            water::Command::AddWater(d) => self.global_water_rate = water::add_rate(self.global_water_rate, d),
+            water::Command::Speed(v) => ws.water_speed = v,
+            water::Command::MaxSteps(n) => ws.water_max_steps = n,
+            water::Command::RainStrength(v) => ws.rain_strength = v,
+            cmd => {
+                let Some(w) = self.water.as_mut() else { return };
+                match cmd {
+                    water::Command::Clear => w.request_clear(),
+                    water::Command::Attenuation(a) => w.attenuation = (1.0 - a) as f32,
+                    water::Command::EvaporationRate(v) => w.water_deposit = v,
+                    water::Command::SnowLine(v) => w.snow_line = water::clamp(v, self.snow_line_range.0, self.snow_line_range.1) as f32,
+                    water::Command::SnowMelt(v) => w.snow_melt = water::clamp(v, 0.0, self.snow_melt_max) as f32,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The 1 and 2 keys (GlobalWaterTool): while held, add `globalWaterAddRate` or remove `globalWaterDrainRate` cm/s
+    /// everywhere. R and F (LocalWaterTool): rain or dry under the pointer.
+    fn water_key(&mut self, key: &str, pressed: bool) {
+        match key {
+            "1" | "2" => {
+                let i = usize::from(key == "2");
+                let amount = match (pressed, self.deposit_keys[i]) {
+                    (true, None) => [self.water_settings.global_water_add_rate, -self.water_settings.global_water_drain_rate][i],
+                    (false, Some(a)) => -a,
+                    _ => return,
+                };
+                self.deposit_keys[i] = pressed.then_some(amount);
+                if let Some(w) = self.water.as_mut() {
+                    w.water_deposit += amount;
+                }
+            }
+            "r" | "R" => self.rain_keys[0] = pressed,
+            "f" | "F" => self.rain_keys[1] = pressed,
+            _ => {}
+        }
+    }
+
+    /// Lets go of every held water key, for when the window loses the keyboard.
+    fn release_water_keys(&mut self) {
+        for k in ["1", "2", "r", "f"] {
+            self.water_key(k, false);
+        }
+    }
+
+    /// The rain disc under the pointer while R or F is held: `adding / waterSpeed` cm/s (LocalWaterTool::addWater).
+    fn pointer_rain(&self) -> Option<Rain> {
+        if !self.rain_keys.contains(&true) {
+            return None;
+        }
+        let center = water::pointer_on_plane(&self.projection, &self.layout.base_plane, self.viewport, self.pointer?)?;
+        let ws = &self.water_settings;
+        let adding = ws.rain_strength * (f32::from(u8::from(self.rain_keys[0])) - f32::from(u8::from(self.rain_keys[1])));
+        Some(Rain { center, radius: ws.rain_radius, strength: (adding as f64 / ws.water_speed) as f32 })
+    }
+
     /// Runs one command line (script or control port) and returns the answer.
     fn command(&mut self, line: &str) -> String {
+        if let Some(cmd) = water::parse_command(line) {
+            return match cmd {
+                Ok(c) => {
+                    self.water_command(c);
+                    "ok".into()
+                }
+                Err(e) => e,
+            };
+        }
         let words: Vec<&str> = line.split_whitespace().collect();
         let on = |w: Option<&&str>| matches!(w.map(|s| s.to_ascii_lowercase()).as_deref(), Some("on" | "true" | "1"));
         match words.as_slice() {
@@ -287,7 +387,7 @@ impl Sandbox {
                 Ok(()) => "ok".into(),
                 Err(e) => format!("error {e}"),
             },
-            ["screenshot" | "dumpFiltered", _, ..] => {
+            ["screenshot" | "dumpFiltered" | "dumpWater", _, ..] => {
                 // The file name is the rest of the line, so it may hold spaces.
                 let file = line.trim_start()[words[0].len()..].trim();
                 self.pending_dumps.push((words[0].to_string(), PathBuf::from(file)));
@@ -315,6 +415,7 @@ impl Sandbox {
         if let Some(d) = new_depth {
             self.terrain.set_depth_image(&self.gl, &d);
             self.last_depth = d;
+            self.sand_changed = true;
         }
         if let Some(lines) = self.script.remove(&self.frame) {
             for l in lines {
@@ -327,12 +428,29 @@ impl Sandbox {
         for e in events.drain(..) {
             self.command(&e);
         }
+        let now = Instant::now();
+        let frame_time = self.last_frame.map_or(0.0, |t| now.duration_since(t).as_secs_f64());
+        self.last_frame = Some(now);
+        let ws = &self.water_settings;
+        let rain = self.pointer_rain().filter(|r| r.strength.is_finite() && r.strength != 0.0);
+        if let Some(water) = &mut self.water {
+            // Sandbox::addGlobalWater runs only while the simulation does.
+            let global = if ws.water_speed > 0.0 { self.global_water_rate / ws.water_speed as f32 } else { 0.0 };
+            let total = (self.fixed_step.unwrap_or(frame_time) * ws.water_speed) as f32;
+            let sand_changed = std::mem::take(&mut self.sand_changed);
+            water.run_frame(&self.gl, &self.terrain, sand_changed, total, ws.water_max_steps, &Adders { global, rain });
+        }
         unsafe {
             self.gl.viewport(0, 0, self.viewport.0 as i32, self.viewport.1 as i32);
             self.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
         }
         let contour = self.look.use_contour_lines.then(|| 1.0 / self.look.contour_line_spacing);
-        self.terrain.draw(&self.gl, self.viewport, &self.projection, contour, None)?;
+        let time = self.app_time() as f32;
+        let look = self.water.as_mut().map(|w| w.look(&self.gl, self.look.water_opacity, time));
+        self.terrain.draw(&self.gl, self.viewport, &self.projection, contour, look.as_ref())?;
+        if let (Some(w), Some(rain)) = (&self.water, self.pointer_rain()) {
+            w.draw_marker(&self.gl, &self.projection, rain.center, rain.radius);
+        }
         self.write_dumps()?;
         Ok(self.frames.is_none_or(|n| self.frame < n))
     }
@@ -348,6 +466,13 @@ impl Sandbox {
                     let pic = Picture { width: w, height: h, rgb: crate::gl::read_window_rgb(&self.gl, w, h) };
                     pic.write_png(&path)?;
                 }
+                "dumpWater" => match &self.water {
+                    Some(w) => {
+                        let (ww, wh) = w.size();
+                        dump::write(&path, "water", ww, wh, self.frame, &w.read_levels(&self.gl)).map_err(|e| e.to_string())?;
+                    }
+                    None => log::warn(&format!("Cannot write {}: no water in this run", path.display())),
+                },
                 _ => {
                     let (w, h) = self.depth_size;
                     dump::write(&path, "filtered", w, h, self.frame, &self.last_depth).map_err(|e| e.to_string())?;
@@ -441,12 +566,16 @@ impl ApplicationHandler for App {
         let Some(r) = self.running.as_mut() else { return };
         match event {
             WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && !event.repeat => match event.logical_key.as_ref() {
-                Key::Named(NamedKey::Escape) => el.exit(),
-                Key::Character("3") => r.sandbox.step_color_map(-1),
-                Key::Character("4") => r.sandbox.step_color_map(1),
+            WindowEvent::KeyboardInput { event, .. } if !event.repeat => match (event.logical_key.as_ref(), event.state == ElementState::Pressed) {
+                (Key::Named(NamedKey::Escape), true) => el.exit(),
+                (Key::Character("3"), true) => r.sandbox.step_color_map(-1),
+                (Key::Character("4"), true) => r.sandbox.step_color_map(1),
+                (Key::Character(k), pressed) => r.sandbox.water_key(k, pressed),
                 _ => {}
             },
+            WindowEvent::CursorMoved { position, .. } => r.sandbox.pointer = Some((position.x, position.y)),
+            WindowEvent::CursorLeft { .. } => r.sandbox.pointer = None,
+            WindowEvent::Focused(false) => r.sandbox.release_water_keys(),
             WindowEvent::RedrawRequested => {
                 match r.sandbox.frame(&mut self.events) {
                     Ok(true) => {}
@@ -476,6 +605,9 @@ impl ApplicationHandler for App {
                 source.stop();
             }
             r.sandbox.terrain.delete(&r.sandbox.gl);
+            if let Some(w) = &r.sandbox.water {
+                w.delete(&r.sandbox.gl);
+            }
         }
     }
 }
