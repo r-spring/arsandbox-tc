@@ -47,8 +47,8 @@ const USAGE: &str = "Usage:
                [--window <w>x<h>] [--display <name>] [--frames <n>] [--fixed-step <seconds>]
                [--script <file>] [--screenshot <frame>:<file.png>]...
   arsandbox-tc filter-dump <stream prefix> <BoxLayout.txt> <frames> <out prefix>
-  arsandbox-tc compare-pictures <a> <b> [tolerance, default 2]
-  arsandbox-tc compare-dumps <a.dump> <b.dump>
+  arsandbox-tc compare-pictures <a> <b> [tolerance per channel, default 2] [percent needed, default 99.5]
+  arsandbox-tc compare-dumps <a.dump> <b.dump> [largest difference allowed, default 0.001]
   arsandbox-tc --version";
 
 /// The folder with `shaders/` and `etc/`: next to the program when installed, the source tree when built.
@@ -108,33 +108,47 @@ fn parse_run(args: &[String]) -> Result<Options, String> {
 }
 
 fn compare_pictures(args: &[String]) -> Result<(), String> {
-    let (a, b, tol) = match args {
-        [a, b] => (a, b, 2),
-        [a, b, t] => (a, b, t.parse().map_err(|_| format!("{t} is not a tolerance from 0 to 255"))?),
+    let num = |s: &String| s.parse::<f64>().map_err(|_| format!("{s} is not a number.\n{USAGE}"));
+    let (a, b, tol, need) = match args {
+        [a, b] => (a, b, 2.0, 99.5),
+        [a, b, t] => (a, b, num(t)?, 99.5),
+        [a, b, t, n] => (a, b, num(t)?, num(n)?),
         _ => return Err(USAGE.into()),
     };
-    let c = picture::compare(&Picture::read(Path::new(a))?, &Picture::read(Path::new(b))?, tol)?;
-    println!("within {tol}: {:.4}% of pixels; largest difference {}", c.within * 100.0, c.max_diff);
-    Ok(())
+    let c = picture::compare(&Picture::read(Path::new(a))?, &Picture::read(Path::new(b))?, tol.clamp(0.0, 255.0) as u8)?;
+    let pct = c.within * 100.0;
+    println!("{} within {tol}: {pct:.4}% of pixels (need {need}%); largest difference {}", if pct >= need { "PASS" } else { "FAIL" }, c.max_diff);
+    if pct >= need { Ok(()) } else { Err(format!("{a} and {b} differ")) }
 }
 
 fn compare_dumps(args: &[String]) -> Result<(), String> {
-    let [a, b] = args else { return Err(USAGE.into()) };
-    let (a, b) = (dump::read(Path::new(a)).map_err(|e| e.to_string())?, dump::read(Path::new(b)).map_err(|e| e.to_string())?);
-    if (a.width, a.height) != (b.width, b.height) {
-        return Err(format!("The dumps differ in size: {}x{} and {}x{}", a.width, a.height, b.width, b.height));
+    let (a, b, limit) = match args {
+        [a, b] => (a, b, 0.001f32),
+        [a, b, l] => (a, b, l.parse().map_err(|_| format!("{l} is not a number.\n{USAGE}"))?),
+        _ => return Err(USAGE.into()),
+    };
+    let (da, db) = (dump::read(Path::new(a)).map_err(|e| e.to_string())?, dump::read(Path::new(b)).map_err(|e| e.to_string())?);
+    if (da.width, da.height) != (db.width, db.height) {
+        return Err(format!("The dumps differ in size: {}x{} and {}x{}", da.width, da.height, db.width, db.height));
     }
     let (mut max, mut at, mut differ) = (0.0f32, 0usize, 0usize);
-    for (i, (x, y)) in a.values.iter().zip(&b.values).enumerate() {
-        let d = (x - y).abs();
-        if d.is_nan() || d > max {
-            max = if d.is_nan() { f32::INFINITY } else { d };
+    for (i, (x, y)) in da.values.iter().zip(&db.values).enumerate() {
+        let d = if x.is_nan() != y.is_nan() { f32::INFINITY } else { (x - y).abs() };
+        if d > max {
+            max = d;
             at = i;
         }
         differ += usize::from(x.to_bits() != y.to_bits());
     }
-    println!("largest difference {max} at cell ({}, {}); {differ} of {} cells not bit-identical", at % a.width, at / a.width, a.values.len());
-    Ok(())
+    let ok = max <= limit;
+    println!(
+        "{} largest difference {max} (limit {limit}) at cell ({}, {}); {differ} of {} cells not bit-identical",
+        if ok { "PASS" } else { "FAIL" },
+        at % da.width,
+        at / da.width,
+        da.values.len()
+    );
+    if ok { Ok(()) } else { Err(format!("{a} and {b} differ")) }
 }
 
 fn main() -> ExitCode {
