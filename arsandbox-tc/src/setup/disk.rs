@@ -8,7 +8,7 @@
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
 use crate::boxlayout::BoxLayout;
-use crate::depth::{Intrinsics, PixelCorrection, INVALID_DEPTH};
+use crate::depth::{Intrinsics, PixelCorrection, NO_READING};
 use crate::geom::{add, cross, dot, mag, sub, transform_point, Mat4, Vec3};
 use nalgebra::Matrix3;
 
@@ -35,12 +35,12 @@ pub struct Background {
 impl Background {
     /// Starts a new capture (`DirectFrameSource::captureBackground` with `replace`).
     pub fn new(width: usize, height: usize) -> Background {
-        Background { width, height, depth: vec![INVALID_DEPTH; width * height], frames_left: NUM_BACKGROUND_FRAMES }
+        Background { width, height, depth: vec![NO_READING; width * height], frames_left: NUM_BACKGROUND_FRAMES }
     }
 
     /// Takes every raw frame (`DirectFrameSource::processDepthFrameBackground`). While capturing, the frame goes into
     /// the background and stays as it is. Once the capture is complete, every pixel at or behind the background is
-    /// set to `INVALID_DEPTH`, so only what is nearer than the sand is left. Returns whether the capture is complete.
+    /// set to `NO_READING`, so only what is nearer than the sand is left. Returns whether the capture is complete.
     pub fn process(&mut self, frame: &mut [u16]) -> bool {
         assert_eq!(frame.len(), self.depth.len());
         if self.frames_left > 0 {
@@ -55,7 +55,7 @@ impl Background {
         }
         for (d, b) in frame.iter_mut().zip(&self.depth) {
             if *d as u32 + BACKGROUND_FUZZ >= *b as u32 {
-                *d = INVALID_DEPTH;
+                *d = NO_READING;
             }
         }
         true
@@ -143,7 +143,7 @@ impl DiskFinder {
         let mut stack = Vec::new();
         let mut disks = Vec::new();
         for start in 0..depth.len() {
-            if seen[start] || depth[start] >= INVALID_DEPTH {
+            if seen[start] || depth[start] >= NO_READING {
                 continue;
             }
             seen[start] = true;
@@ -155,7 +155,7 @@ impl DiskFinder {
                 let next =
                     [(x > 0, i.wrapping_sub(1)), (x + 1 < w, i + 1), (y > 0, i.wrapping_sub(w)), (y + 1 < h, i + w)];
                 for (_, j) in next.into_iter().filter(|n| n.0) {
-                    if !seen[j] && depth[j] < INVALID_DEPTH && depth[i].abs_diff(depth[j]) <= MAX_BLOB_MERGE_DIST {
+                    if !seen[j] && depth[j] < NO_READING && depth[i].abs_diff(depth[j]) <= MAX_BLOB_MERGE_DIST {
                         seen[j] = true;
                         stack.push(j);
                     }
@@ -338,9 +338,9 @@ mod tests {
         }
         // 990 spread over columns 0 to 2; a pixel must be more than 1 unit nearer than the background to stay.
         let mut f = vec![1000; 12];
-        (f[0], f[1], f[3], f[7], f[11]) = (989, 988, 998, 999, INVALID_DEPTH);
+        (f[0], f[1], f[3], f[7], f[11]) = (989, 988, 998, 999, NO_READING);
         assert!(bg.process(&mut f));
-        let kept: Vec<usize> = (0..12).filter(|&i| f[i] != INVALID_DEPTH).collect();
+        let kept: Vec<usize> = (0..12).filter(|&i| f[i] != NO_READING).collect();
         assert_eq!(kept, [1, 3]);
     }
 }

@@ -8,7 +8,7 @@
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
 use crate::boxlayout::BoxLayout;
-use crate::depth::{Intrinsics, PixelCorrection, RawFrame, INVALID_DEPTH};
+use crate::depth::{Intrinsics, PixelCorrection, RawFrame, NO_READING};
 use crate::geom::{cross, sub, transform, Mat4, Plane, Vec3};
 use crate::{dump, log};
 use std::cmp::Ordering;
@@ -82,7 +82,7 @@ pub fn average_frames(
     let (mut sums, mut counts, mut used) = (vec![0.0f64; n], vec![0u32; n], 0u32);
     for frame in frames.iter().filter(|f| f.width == width && f.height == height) {
         for ((s, c), &d) in sums.iter_mut().zip(counts.iter_mut()).zip(&frame.data) {
-            if d != INVALID_DEPTH {
+            if d != NO_READING {
                 *s += f64::from(d);
                 *c += 1;
             }
@@ -749,7 +749,7 @@ mod tests {
 
     #[test]
     fn frames_average_like_capture_depth() {
-        let x = INVALID_DEPTH;
+        let x = NO_READING;
         let frame = |data: Vec<u16>| RawFrame { width: 3, height: 1, time: 0.0, data };
         let frames = [
             frame(vec![1000, 1000, 1000]),

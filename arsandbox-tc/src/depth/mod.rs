@@ -18,6 +18,16 @@ use crate::geom::Mat4;
 /// test for it: it asks the source for its valid range (`DepthSource::valid_depth`).
 pub const INVALID_DEPTH: u16 = 2047;
 
+/// "No reading" inside the set-up's mathematics, whatever the sensor: no sensor reports 65535 as a depth.
+pub const NO_READING: u16 = u16::MAX;
+
+/// Sets every value outside a source's valid range to `NO_READING`.
+pub fn mark_no_reading(data: &mut [u16], (lo, hi): (u16, u16)) {
+    for d in data.iter_mut().filter(|d| !(lo..=hi).contains(*d)) {
+        *d = NO_READING;
+    }
+}
+
 /// One raw depth frame: row 0 first, values in the camera's raw units.
 #[derive(Clone, Debug)]
 pub struct RawFrame {

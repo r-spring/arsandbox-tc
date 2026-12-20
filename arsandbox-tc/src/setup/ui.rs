@@ -14,8 +14,6 @@ use super::boxfit::{self, Capture, Dot, Fit, Line, SEA_DEFAULT_CM, SEA_MAX_CM, S
 use super::disk::{Background, Disk, DiskFinder, DISK_RADIUS, NUM_BACKGROUND_FRAMES};
 use super::projector::{self, Calibration, TiePoint, GRID};
 use crate::boxlayout::BoxLayout;
-use crate::depth::file::FileSource;
-use crate::depth::synth::SyntheticSource;
 use crate::depth::{DepthSource, Intrinsics, PixelCorrection, RawFrame};
 use crate::geom::{dist, dot, mag, Plane, Vec3};
 use crate::gl::glow;
@@ -257,6 +255,8 @@ pub struct Setup {
     size: (usize, usize),
     intrinsics: Intrinsics,
     correction: Option<Vec<PixelCorrection>>,
+    /// The source's valid raw depth range; other values become `NO_READING` on arrival.
+    valid: (u16, u16),
     serial: String,
     pub screens: Vec<Screen>,
     /// The projector's screen, by name.
@@ -281,6 +281,7 @@ impl Setup {
             size: source.size(),
             intrinsics: source.intrinsics(),
             correction: source.pixel_correction(),
+            valid: source.valid_depth(),
             serial: source.describe(),
             screens: Vec::new(),
             step: Step::Screen,
@@ -365,7 +366,8 @@ impl Setup {
     }
 
     /// One depth frame from the camera. Frames of another size are skipped, as CaptureDepth skips them.
-    pub fn frame(&mut self, frame: RawFrame) {
+    pub fn frame(&mut self, mut frame: RawFrame) {
+        crate::depth::mark_no_reading(&mut frame.data, self.valid);
         if (frame.width, frame.height) != self.size || frame.data.len() != self.size.0 * self.size.1 {
             return;
         }
@@ -981,22 +983,14 @@ pub struct Options {
     pub settings_dir: Option<PathBuf>,
 }
 
-/// The user's settings folder: `~/.config/arsandbox` on Linux, `%APPDATA%\arsandbox` on Windows.
-// shortcut: replace with platform::settings_dir()
+/// The user's settings folder (`platform::settings_dir`).
 pub fn default_settings_dir() -> Option<PathBuf> {
-    let (var, sub) = if cfg!(windows) { ("APPDATA", "arsandbox") } else { ("HOME", ".config/arsandbox") };
-    std::env::var_os(var).filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(sub))
+    Some(crate::platform::settings_dir())
 }
 
+/// Opens the source a `--source` value names, with the camera's own smoothing off as the set-up needs.
 pub fn open_source(spec: &str) -> Result<Box<dyn DepthSource>, String> {
-    match spec.split_once(':') {
-        Some(("synthetic", scene)) => Ok(Box::new(SyntheticSource::new(scene)?)),
-        Some(("file", prefix)) => match FileSource::open(prefix) {
-            Ok(s) => Ok(Box::new(s)),
-            Err(e) => Err(format!("Cannot play the recording: {e}")),
-        },
-        _ => Err(format!("--source {spec} is not understood: use synthetic:<scene> or file:<prefix>.")),
-    }
+    crate::depth::open(spec, false)
 }
 
 fn screen_name(m: &MonitorHandle, i: usize) -> String {
