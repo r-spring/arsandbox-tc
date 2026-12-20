@@ -6,4 +6,4 @@ license = "GPL-2.0-or-later"
 publish = false
 
 [dependencies]
-libusb1-sys = { version = "0.7", features = ["vendored"] }
+arsandbox-tc = { path = "../../arsandbox-tc" }
