@@ -14,7 +14,8 @@ pub mod synth;
 use crate::boxlayout::BoxLayout;
 use crate::geom::Mat4;
 
-/// Raw depth value meaning "no reading" (Kinect v1, 11 bits).
+/// Raw depth value meaning "no reading" in Kinect v1 frames and `.depth` streams (11 bits). Shared code does not
+/// test for it: it asks the source for its valid range (`DepthSource::valid_depth`).
 pub const INVALID_DEPTH: u16 = 2047;
 
 /// One raw depth frame: row 0 first, values in the camera's raw units.
@@ -131,9 +132,47 @@ pub trait DepthSource: Send {
     fn box_layout(&self) -> Option<BoxLayout> {
         None
     }
+    /// The raw values that are readings; anything else means "no reading" (Kinect v1: 0 to 2046).
+    fn valid_depth(&self) -> (u16, u16) {
+        (0, INVALID_DEPTH - 1)
+    }
     /// One line for the screen and the log: what this source is.
     fn describe(&self) -> String;
     /// Starts streaming; `sink` is called on the source's thread with each new frame.
     fn start(&mut self, sink: Box<dyn FnMut(RawFrame) + Send>);
     fn stop(&mut self);
+}
+
+/// The kinds of depth source, as `--source` and the `source` setting name them: `<kind>` or `<kind>:<argument>`.
+/// A new sensor is a module that implements `DepthSource`, plus one line here.
+pub const KINDS: &[(&str, &str, fn(&str) -> Result<Box<dyn DepthSource>, String>)] = &[
+    ("synthetic", "synthetic:<scene>, a built-in landscape (no camera)", |arg| {
+        Ok(Box::new(synth::SyntheticSource::new(if arg.is_empty() { synth::DEFAULT_SCENE } else { arg })?))
+    }),
+    ("file", "file:<prefix>, a recording (<prefix>.depth)", |arg| {
+        Ok(Box::new(file::FileSource::open(arg).map_err(|e| format!("Cannot play the recording: {e}"))?))
+    }),
+];
+
+/// Opens the depth source a `--source` value names.
+pub fn open(spec: &str) -> Result<Box<dyn DepthSource>, String> {
+    let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
+    let names: Vec<&str> = KINDS.iter().map(|k| k.1).collect();
+    let (_, _, open) = KINDS
+        .iter()
+        .find(|k| k.0.eq_ignore_ascii_case(kind))
+        .ok_or_else(|| format!("There is no depth source called {kind}. Choose one of: {}.", names.join("; ")))?;
+    open(arg)
+}
+
+#[cfg(test)]
+mod registry_tests {
+    #[test]
+    fn open_names_the_choices_for_an_unknown_kind() {
+        let e = super::open("lidar:x").err().unwrap();
+        assert!(e.contains("lidar") && e.contains("synthetic:<scene>"), "{e}");
+        assert!(super::open("synthetic:no-such-scene").is_err());
+        let s = super::open("synthetic").unwrap();
+        assert_eq!(s.valid_depth(), (0, 2046));
+    }
 }
