@@ -1,0 +1,13 @@
+[package]
+name = "gl-check"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+publish = false
+
+[dependencies]
+winit = "0.30"
+glutin = "0.32"
+glutin-winit = "0.5"
+glow = "0.18"
+raw-window-handle = "0.6"

@@ -1,0 +1,77 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libudev-dev xvfb xauth libgl1-mesa-dri libegl1 libxkbcommon-x11-0
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build
+        run: cargo build --release --workspace
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Run gl-check under Xvfb
+        run: xvfb-run -a cargo run --release -p gl-check
+
+      - name: Upload usb-depth
+        uses: actions/upload-artifact@v4
+        with:
+          name: usb-depth-linux
+          path: target/release/usb-depth
+          if-no-files-found: error
+
+      - name: Upload gl-check
+        uses: actions/upload-artifact@v4
+        with:
+          name: gl-check-linux
+          path: target/release/gl-check
+          if-no-files-found: error
+
+  windows:
+    name: Windows (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build
+        run: cargo build --release --workspace
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Upload usb-depth
+        uses: actions/upload-artifact@v4
+        with:
+          name: usb-depth-windows.exe
+          path: target/release/usb-depth.exe
+          if-no-files-found: error
+
+      - name: Upload gl-check
+        uses: actions/upload-artifact@v4
+        with:
+          name: gl-check-windows.exe
+          path: target/release/gl-check.exe
+          if-no-files-found: error

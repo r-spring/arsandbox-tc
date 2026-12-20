@@ -1,0 +1,3 @@
+[workspace]
+members = ["proofs/usb-depth", "proofs/gl-check"]
+resolver = "2"
