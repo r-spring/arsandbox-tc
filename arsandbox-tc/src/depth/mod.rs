@@ -144,35 +144,41 @@ pub trait DepthSource: Send {
 }
 
 /// The kinds of depth source, as `--source` and the `source` setting name them: `<kind>` or `<kind>:<argument>`.
-/// A new sensor is a module that implements `DepthSource`, plus one line here.
-pub const KINDS: &[(&str, &str, fn(&str) -> Result<Box<dyn DepthSource>, String>)] = &[
-    ("synthetic", "synthetic:<scene>, a built-in landscape (no camera)", |arg| {
+/// The flag asks for the camera's own smoothing (the projector set-up turns it off). A new sensor is a module
+/// that implements `DepthSource`, plus one line here; see docs/guide/adding-a-sensor.md.
+pub type Opener = fn(&str, bool) -> Result<Box<dyn DepthSource>, String>;
+pub const KINDS: &[(&str, &str, Opener)] = &[
+    ("kinect", "kinect[:<number from 0>], a Kinect v1 (Xbox 360 Kinect)", |arg, smooth| {
+        let index = if arg.is_empty() { 0 } else { arg.parse().map_err(|_| format!("kinect:{arg} is not a camera number."))? };
+        Ok(Box::new(kinect::KinectSource::open(index, smooth).map_err(|e| e.to_string())?))
+    }),
+    ("synthetic", "synthetic:<scene>, a built-in landscape (no camera)", |arg, _| {
         Ok(Box::new(synth::SyntheticSource::new(if arg.is_empty() { synth::DEFAULT_SCENE } else { arg })?))
     }),
-    ("file", "file:<prefix>, a recording (<prefix>.depth)", |arg| {
+    ("file", "file:<prefix>, a recording (<prefix>.depth)", |arg, _| {
         Ok(Box::new(file::FileSource::open(arg).map_err(|e| format!("Cannot play the recording: {e}"))?))
     }),
 ];
 
 /// Opens the depth source a `--source` value names.
-pub fn open(spec: &str) -> Result<Box<dyn DepthSource>, String> {
+pub fn open(spec: &str, smooth: bool) -> Result<Box<dyn DepthSource>, String> {
     let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
     let names: Vec<&str> = KINDS.iter().map(|k| k.1).collect();
     let (_, _, open) = KINDS
         .iter()
         .find(|k| k.0.eq_ignore_ascii_case(kind))
         .ok_or_else(|| format!("There is no depth source called {kind}. Choose one of: {}.", names.join("; ")))?;
-    open(arg)
+    open(arg, smooth)
 }
 
 #[cfg(test)]
 mod registry_tests {
     #[test]
     fn open_names_the_choices_for_an_unknown_kind() {
-        let e = super::open("lidar:x").err().unwrap();
+        let e = super::open("lidar:x", true).err().unwrap();
         assert!(e.contains("lidar") && e.contains("synthetic:<scene>"), "{e}");
-        assert!(super::open("synthetic:no-such-scene").is_err());
-        let s = super::open("synthetic").unwrap();
+        assert!(super::open("synthetic:no-such-scene", true).is_err());
+        let s = super::open("synthetic", true).unwrap();
         assert_eq!(s.valid_depth(), (0, 2046));
     }
 }
