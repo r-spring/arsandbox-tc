@@ -96,7 +96,7 @@ impl<R: Read> DepthFrameReader<R> {
         if width == 0 || height == 0 || width > 4096 || height > 4096 {
             return Err(bad(format!("implausible frame size {width} by {height}")));
         }
-        let mut tree = |src: &mut Le<R>| -> io::Result<(u32, Vec<(u32, u32)>)> {
+        let tree = |src: &mut Le<R>| -> io::Result<(u32, Vec<(u32, u32)>)> {
             let leaves = src.u32()?;
             if !(2..=1 << 16).contains(&leaves) {
                 return Err(bad("bad Huffman tree"));

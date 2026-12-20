@@ -14,7 +14,7 @@ glow = "0.17"
 raw-window-handle = "0.6"
 libusb1-sys = { version = "0.7", features = ["vendored"] }
 nalgebra = "0.35"
-egui = "0.38"
+egui = { version = "0.38", features = ["default_fonts"] }
 egui_glow = { version = "0.38", features = ["winit"] }
 egui-winit = { version = "0.38", default-features = false }
 toml = "1"

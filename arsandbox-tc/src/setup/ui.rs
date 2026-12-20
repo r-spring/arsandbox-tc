@@ -564,35 +564,8 @@ impl View {
     }
 }
 
-/// A text font of the system: egui is built here without fonts of its own (its "default_fonts" feature is off).
-// shortcut: a fixed list of common font files; ship a font with the package (part 7) to be sure of one.
-fn system_font() -> Option<Vec<u8>> {
-    let fonts = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("Fonts");
-    let unix = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    ];
-    let windows = ["segoeui.ttf", "arial.ttf"].map(|f| fonts.join(f));
-    unix.iter().map(PathBuf::from).chain(windows).find_map(|p| std::fs::read(p).ok())
-}
-
 /// Large text for a person reading at arm's length or at the projector.
 pub fn style(ctx: &egui::Context) {
-    match system_font() {
-        Some(font) => {
-            let mut defs = egui::FontDefinitions::empty();
-            defs.font_data.insert("text".into(), Arc::new(egui::FontData::from_owned(font)));
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                defs.families.insert(family, vec!["text".into()]);
-            }
-            ctx.set_fonts(defs);
-        }
-        None => log::warn("set-up: no font found on this PC; the screens will show boxes instead of letters."),
-    }
     ctx.set_theme(egui::Theme::Light);
     ctx.all_styles_mut(|st| {
         for (kind, font) in st.text_styles.iter_mut() {
