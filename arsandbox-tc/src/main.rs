@@ -7,7 +7,7 @@
 
 use arsandbox_tc::app::{self, Options, Source};
 use arsandbox_tc::picture::{self, Picture};
-use arsandbox_tc::{boxlayout::BoxLayout, depth::file::DepthFile, dump, filter};
+use arsandbox_tc::{boxlayout::BoxLayout, depth::file::DepthFile, dump, filter, setup};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -46,6 +46,8 @@ const USAGE: &str = "Usage:
   arsandbox-tc [--source file:<prefix>] [--box-layout <file>] [--projector-matrix <file>]
                [--window <w>x<h>] [--display <name>] [--frames <n>] [--fixed-step <seconds>]
                [--script <file>] [--screenshot <frame>:<file.png>]...
+  arsandbox-tc --setup [--source synthetic:<scene>|file:<prefix>] [--window <w>x<h>] [--display <name>]
+               [--settings-dir <folder>]
   arsandbox-tc camera [--seconds <n>, default 10] [--out <folder for the pictures>]
   arsandbox-tc filter-dump <stream prefix> <BoxLayout.txt> <frames> <out prefix>
   arsandbox-tc compare-pictures <a> <b> [tolerance per channel, default 2] [percent needed, default 99.5]
@@ -102,6 +104,27 @@ fn parse_run(args: &[String]) -> Result<Options, String> {
                 let (f, p) = v.split_once(':').ok_or_else(|| bad(&v))?;
                 o.screenshots.push((f.parse().map_err(|_| bad(&v))?, p.into()));
             }
+            _ => return Err(format!("Unknown argument {a}.\n{USAGE}")),
+        }
+    }
+    Ok(o)
+}
+
+/// `--setup` and its options: the set-up screens (part 5).
+fn parse_setup(args: &[String]) -> Result<setup::ui::Options, String> {
+    let mut o = setup::ui::Options::default();
+    let mut it = args.iter().filter(|a| *a != "--setup");
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().ok_or_else(|| format!("{a} needs a value.\n{USAGE}"));
+        match a.as_str() {
+            "--source" => o.source = Some(val()?),
+            "--window" => {
+                let v = val()?;
+                let size = v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                o.window = Some(size.filter(|&(w, h)| w > 0 && h > 0).ok_or_else(|| format!("{a} {v} is not understood.\n{USAGE}"))?);
+            }
+            "--display" => o.display = Some(val()?),
+            "--settings-dir" => o.settings_dir = Some(val()?.into()),
             _ => return Err(format!("Unknown argument {a}.\n{USAGE}")),
         }
     }
@@ -190,6 +213,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             Ok(())
         }
+        _ if args.iter().any(|a| a == "--setup") => parse_setup(&args).and_then(setup::ui::run),
         _ => parse_run(&args).and_then(app::run),
     };
     match result {

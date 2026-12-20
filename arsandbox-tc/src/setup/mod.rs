@@ -2,3 +2,4 @@
 pub mod boxfit;
 pub mod disk;
 pub mod projector;
+pub mod ui;
