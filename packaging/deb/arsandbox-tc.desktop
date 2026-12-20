@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=AR Sandbox TC
+GenericName=Augmented Reality Sandbox
+Comment=Live map with water, projected onto a sandbox
+Exec=arsandbox-tc
+Terminal=false
+StartupNotify=false
+Categories=Education;Geoscience;
+Keywords=sandbox;kinect;projector;topography;

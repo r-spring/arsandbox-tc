@@ -1,0 +1,70 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: arsandbox-tc
+Upstream-Contact: r-spring <105563502+r-spring@users.noreply.github.com>
+Source: https://github.com/r-spring/arsandbox-tc
+Comment:
+ AR Sandbox TC is a rewrite in Rust of the Augmented Reality Sandbox
+ (SARndbox) by Oliver Kreylos, UC Davis W.M. Keck Center for Active
+ Visualization in the Earth Sciences (KeckCAVES), with support from the
+ National Science Foundation. Parts of it are ported from his AR Sandbox,
+ his Kinect 3D Video Capture Project and his Vrui toolkit, through the
+ fork https://github.com/r-spring/arsandbox.
+ .
+ Please use and credit the original AR Sandbox:
+  Upstream source: https://github.com/vrui-vr/arsandbox
+  Project page:    https://web.cs.ucdavis.edu/~okreylos/ResDev/SARndbox/
+ .
+ The source code is under the GNU General Public License, version 2 or
+ later. The program file /usr/bin/arsandbox-tc is distributed under the GNU
+ General Public License, version 3 or later: it is built together with Rust
+ libraries of which some (winit, glutin, nalgebra) are under the Apache
+ License 2.0 only, which GPL version 3 allows and version 2 does not. The
+ other Rust libraries in it are under MIT, Apache-2.0, Zlib or BSD-style
+ terms, as listed in each library's Cargo.toml; the complete list is in the
+ source's Cargo.lock. It also contains libusb 1.0.27, built in statically.
+
+Files: *
+Copyright: 2026 the AR Sandbox TC authors
+           1998-2026 Oliver Kreylos (the code ported from the AR Sandbox, the Kinect package and Vrui)
+License: GPL-2+
+
+Files: usr/bin/arsandbox-tc
+Copyright: 2026 the AR Sandbox TC authors
+           1998-2026 Oliver Kreylos
+           the authors of the Rust libraries listed in the source's Cargo.lock
+           2001-2018 Johannes Erdfelt, Daniel Drake, Peter Stuge, Nathan Hjelm,
+           Pete Batard, Ludovic Rousseau, Michael Plante, Hans de Goede, Martin
+           Pieuchot, Toby Gray, Chris Dickens and the other libusb contributors
+           (libusb's AUTHORS file)
+License: GPL-3+
+Comment: libusb itself is under the GNU Lesser General Public License,
+ version 2.1 or later (/usr/share/common-licenses/LGPL-2.1). Its source is
+ part of the libusb1-sys crate, which the program's source names.
+
+License: GPL-2+
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the Free
+ Software Foundation; either version 2 of the License, or (at your option)
+ any later version.
+ .
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+ or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ more details.
+ .
+ On Debian and Ubuntu systems, the complete text of the GNU General Public
+ License version 2 can be found in /usr/share/common-licenses/GPL-2.
+
+License: GPL-3+
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the Free
+ Software Foundation, either version 3 of the License, or (at your option)
+ any later version.
+ .
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+ or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ more details.
+ .
+ On Debian and Ubuntu systems, the complete text of the GNU General Public
+ License version 3 can be found in /usr/share/common-licenses/GPL-3.

@@ -1,0 +1,106 @@
+name: Release
+
+# On a tag v<version>: the two .debs, each built in its own system's container and install-tested in a clean one,
+# the Windows installer and the portable zip, all attached to a draft release. Nothing is public until the owner
+# publishes the draft.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: .deb packages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag is the program's version
+        run: |
+          version="$(sed -n '/^version = "/{s/^version = "\([^"]*\)"$/\1/p;q}' arsandbox-tc/Cargo.toml)"
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME, but arsandbox-tc/Cargo.toml says $version"; exit 1; }
+
+      - name: Build the .debs (Debian 13; Ubuntu 24.04 and Mint 22)
+        run: packaging/build-deb.sh debian13 ubuntu24.04
+
+      - name: Install test of each .deb in a clean container
+        run: |
+          packaging/test-deb.sh dist/arsandbox-tc-*-debian13.deb debian:trixie
+          packaging/test-deb.sh dist/arsandbox-tc-*-mint22-ubuntu24.04.deb ubuntu:24.04
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debs
+          path: dist/*.deb
+          if-no-files-found: error
+
+  windows:
+    name: Windows installer and zip
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build
+        run: cargo build --release --locked -p arsandbox-tc
+
+      # windows-latest has Inno Setup 6 installed (runner image 20261213), not always on PATH.
+      - name: Installer
+        run: |
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DAppVersion=$($env:GITHUB_REF_NAME.Substring(1))" packaging\windows\arsandbox-tc.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The installer's layout in one folder, no driver step.
+      - name: Portable zip
+        run: |
+          $name = "arsandbox-tc-$($env:GITHUB_REF_NAME.Substring(1))-windows-x64"
+          $dir = "dist\$name"
+          New-Item -ItemType Directory -Force "$dir\share\shaders", "$dir\share\etc" | Out-Null
+          Copy-Item target\release\arsandbox-tc.exe $dir
+          foreach ($d in 'shaders', 'etc') {
+            if (Test-Path "arsandbox-tc\share\$d") { Copy-Item "arsandbox-tc\share\$d\*" "$dir\share\$d" -Recurse }
+          }
+          Copy-Item COPYING "$dir\COPYING.txt"
+          Copy-Item packaging\windows\GPL-3.txt $dir
+          # 7-Zip keeps the share folders even while they are empty.
+          Push-Location dist
+          7z a -tzip "$name.zip" $name
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.exe
+            dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Draft release with all files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "AR Sandbox TC ${GITHUB_REF_NAME#v}" \
+            --notes "How to install: https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/guide/install.md"

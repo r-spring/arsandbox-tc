@@ -1,0 +1,5 @@
+# AR Sandbox TC: the person logged in at the screen may open the Kinect v1's camera (Microsoft 045e):
+# 02ae = Xbox 360 Kinect, 02bf = Kinect for Windows. "uaccess" is applied by 73-seat-late.rules, so this
+# file's number must stay below 73. Its own name, so it can sit next to the arsandbox package's 69-Kinect.rules.
+SUBSYSTEM=="usb", ATTR{idVendor}=="045e", ATTR{idProduct}=="02ae", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="045e", ATTR{idProduct}=="02bf", TAG+="uaccess"

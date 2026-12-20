@@ -1,0 +1,12 @@
+#!/bin/sh
+# Only tells udev about the new camera rule. Never touches a user's home folder; runs no other job.
+set -e
+
+# udev's own package trigger does not cover rules.d, so a Kinect plugged in before the install gets its
+# permission only through this "change" event (or by unplugging it). No udev running (containers) = nothing to tell.
+if [ "$1" = configure ] && [ -S /run/udev/control ] && command -v udevadm >/dev/null 2>&1; then
+	udevadm control --reload || true
+	udevadm trigger --subsystem-match=usb --attr-match=idVendor=045e || true
+fi
+
+exit 0
