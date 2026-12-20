@@ -46,6 +46,7 @@ const USAGE: &str = "Usage:
   arsandbox-tc [--source file:<prefix>] [--box-layout <file>] [--projector-matrix <file>]
                [--window <w>x<h>] [--display <name>] [--frames <n>] [--fixed-step <seconds>]
                [--script <file>] [--screenshot <frame>:<file.png>]...
+  arsandbox-tc camera [--seconds <n>, default 10] [--out <folder for the pictures>]
   arsandbox-tc filter-dump <stream prefix> <BoxLayout.txt> <frames> <out prefix>
   arsandbox-tc compare-pictures <a> <b> [tolerance per channel, default 2] [percent needed, default 99.5]
   arsandbox-tc compare-dumps <a.dump> <b.dump> [largest difference allowed, default 0.001]
@@ -151,11 +152,31 @@ fn compare_dumps(args: &[String]) -> Result<(), String> {
     if ok { Ok(()) } else { Err(format!("{a} and {b} differ")) }
 }
 
+/// `camera`: the Kinect diagnosis (part 1). Exit code 0 when depth arrives; see `depth::kinect::diagnose`.
+fn camera(args: &[String]) -> ExitCode {
+    let (mut seconds, mut out) = (10u32, PathBuf::from("."));
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match (a.as_str(), it.next()) {
+            ("--seconds", Some(v)) if v.parse::<u32>().is_ok() => seconds = v.parse().unwrap(),
+            ("--out", Some(v)) => out = PathBuf::from(v),
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(64);
+            }
+        }
+    }
+    ExitCode::from(arsandbox_tc::depth::kinect::diagnose(seconds, &out).clamp(0, 255) as u8)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // shortcut: the log goes to the temporary folder until the platform folders are wired in.
     if let Err(e) = arsandbox_tc::log::init(&std::env::temp_dir().join("arsandbox-tc.log")) {
         eprintln!("Cannot write the log: {e}");
+    }
+    if args.first().map(String::as_str) == Some("camera") {
+        return camera(&args[1..]);
     }
     let result = match args.first().map(String::as_str) {
         Some("filter-dump") => filter_dump(&args[1..]),
