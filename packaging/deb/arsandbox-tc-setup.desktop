@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AR Sandbox TC: set up
+Comment=Set up the box and the projector of the sandbox
+Exec=arsandbox-tc --setup
+Terminal=false
+StartupNotify=true
+Categories=Education;Geoscience;
+Keywords=sandbox;kinect;calibrate;calibration;box;projector;

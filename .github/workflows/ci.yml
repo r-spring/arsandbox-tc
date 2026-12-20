@@ -31,6 +31,11 @@ jobs:
       - name: Run gl-check under Xvfb
         run: xvfb-run -a cargo run --release -p gl-check
 
+      # The picture test (docs/scopes/07-packaging.md, "Automatic builds"): once the program can draw the synthetic
+      # sand by itself and exit, run it here on Mesa's software renderer and keep its picture. It cannot do that yet.
+      # - name: Picture run under Xvfb
+      #   run: xvfb-run -a -s "-screen 0 1280x1024x24" target/release/arsandbox-tc <synthetic source, write a picture, exit>
+
       - name: Upload usb-depth
         uses: actions/upload-artifact@v4
         with:
@@ -43,6 +48,13 @@ jobs:
         with:
           name: gl-check-linux
           path: target/release/gl-check
+          if-no-files-found: error
+
+      - name: Upload arsandbox-tc
+        uses: actions/upload-artifact@v4
+        with:
+          name: arsandbox-tc-linux
+          path: target/release/arsandbox-tc
           if-no-files-found: error
 
   windows:
@@ -74,4 +86,11 @@ jobs:
         with:
           name: gl-check-windows.exe
           path: target/release/gl-check.exe
+          if-no-files-found: error
+
+      - name: Upload arsandbox-tc
+        uses: actions/upload-artifact@v4
+        with:
+          name: arsandbox-tc-windows.exe
+          path: target/release/arsandbox-tc.exe
           if-no-files-found: error

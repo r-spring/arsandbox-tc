@@ -1,0 +1,18 @@
+Package: arsandbox-tc
+Version: @VERSION@
+Architecture: amd64
+Maintainer: r-spring <105563502+r-spring@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: @DEPENDS@
+Section: science
+Priority: optional
+Homepage: https://github.com/r-spring/arsandbox-tc
+Description: AR Sandbox TC: a live map projected onto real sand (preview)
+ Shape the sand in a box with your hands, and a projector above it paints
+ the sand with colours by height, contour lines and water that flows
+ downhill. It needs a first-generation Microsoft Kinect (Xbox 360) camera
+ and a projector over a sandbox.
+ .
+ AR Sandbox TC is a new version of the AR Sandbox by Oliver Kreylos
+ (UC Davis), rewritten in Rust for Linux and Windows. It installs next to
+ the "arsandbox" package and does not change it.

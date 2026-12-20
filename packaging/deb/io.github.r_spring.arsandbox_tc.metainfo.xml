@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream data: lets software centres (Debian's Software) list, show and remove the package. -->
+<component type="desktop-application">
+  <id>io.github.r_spring.arsandbox_tc</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <!-- The source is GPL-2.0-or-later; the program as shipped includes Apache-2.0 crates, so it is GPL 3 (packaging/deb/copyright). -->
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>AR Sandbox TC</name>
+  <summary>A live map projected onto real sand</summary>
+  <developer id="io.github.r_spring">
+    <name>r-spring</name>
+  </developer>
+  <description>
+    <p>
+      Shape the sand in a box with your hands, and a projector above it paints the sand with colours by height,
+      contour lines and water that flows downhill. It needs a first-generation Microsoft Kinect (Xbox 360) camera
+      and a projector over a sandbox.
+    </p>
+    <p>
+      AR Sandbox TC is a new version of the AR Sandbox by Oliver Kreylos (UC Davis), rewritten for Linux and
+      Windows. It installs next to the AR Sandbox package and does not change it.
+    </p>
+  </description>
+  <!-- Names the package, so Debian's Software can remove it (without this its Uninstall button does nothing). -->
+  <pkgname>arsandbox-tc</pkgname>
+  <launchable type="desktop-id">arsandbox-tc.desktop</launchable>
+  <url type="homepage">https://github.com/r-spring/arsandbox-tc</url>
+  <url type="bugtracker">https://github.com/r-spring/arsandbox-tc/issues</url>
+  <content_rating type="oars-1.1"/>
+</component>
