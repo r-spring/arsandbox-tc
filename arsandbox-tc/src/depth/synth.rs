@@ -1039,7 +1039,11 @@ mod tests {
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
-    const STREAMS: &str = "/home/robert/.cache/claude-tmp-fallback/tc-reference/G0-2026-12-20/streams";
+    /// The G0 run's stream folder, from env `ARSANDBOX_TC_G0` (the run folder holding `streams/`); tests that
+    /// need it skip without it.
+    fn streams() -> String {
+        format!("{}/streams", std::env::var("ARSANDBOX_TC_G0").unwrap_or_default())
+    }
 
     /// Frames as tools/synth-kinect writes them (seconds = 20, 30 fps), not as SyntheticFrameSource.
     struct KinectFrames {
@@ -1112,7 +1116,7 @@ mod tests {
     }
 
     fn check_oracle(scene_name: &str, frames: &[usize]) {
-        let prefix = format!("{STREAMS}/{scene_name}");
+        let prefix = format!("{}/{scene_name}", streams());
         let depth_path = format!("{prefix}.depth");
         if !Path::new(&depth_path).exists() {
             eprintln!("skipping oracle {scene_name}: {depth_path} is missing");
@@ -1178,7 +1182,8 @@ mod tests {
                 assert!(near(b.corners[i][k], e[k]), "corner {i} axis {k}: {} vs {}", b.corners[i][k], e[k]);
             }
         }
-        let path = Path::new("/home/robert/.cache/claude-tmp-fallback/tc-reference/G0-2026-12-20/streams/maui-boxlayout.txt");
+        let path = format!("{}/maui-boxlayout.txt", streams());
+        let path = Path::new(&path);
         if !path.exists() {
             eprintln!("skipping box layout file compare: {} is missing", path.display());
             return;
