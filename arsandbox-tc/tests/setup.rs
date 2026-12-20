@@ -240,7 +240,7 @@ fn all_three_steps_without_a_camera() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The synthetic camera, but reporting lens distortion, as a Kinect v2 does.
+/// A camera reporting lens distortion, as a Kinect v2 does.
 struct Distorted(Intrinsics);
 
 impl DepthSource for Distorted {
@@ -258,10 +258,14 @@ impl DepthSource for Distorted {
 }
 
 #[test]
-fn a_camera_with_lens_distortion_is_refused() {
-    let mut intrinsics = SyntheticSource::new("flat").unwrap().intrinsics();
-    intrinsics.depth_lens_distortion.0[2] = 0.1;
-    let dir = temp_dir("refused");
+fn a_camera_with_lens_distortion_gets_a_pinhole_picture() {
+    // A pinhole camera, f = 365 px, its lens pulling pixels inwards: each pinhole pixel lies inside its picture.
+    let f = 365.0;
+    let (cx, cy) = (W as f64 / 2.0, H as f64 / 2.0);
+    let m = [[1.0 / f, 0.0, 0.0, -cx / f], [0.0, 1.0 / f, 0.0, -cy / f], [0.0, 0.0, 0.0, -1.0], [0.0, 0.0, 1.0 / 64000.0, 0.0]];
+    let mut intrinsics = Intrinsics { depth_projection: m, depth_lens_distortion: Default::default() };
+    intrinsics.depth_lens_distortion.0[2] = -0.1;
+    let dir = temp_dir("distorted");
     let mut s = Setup::new(dir.clone(), &Distorted(intrinsics));
     let mut cam = Camera::new();
     s.open_box();
@@ -272,10 +276,12 @@ fn a_camera_with_lens_distortion_is_refused() {
     }
     assert!(matches!(&s.step, Step::Box(BoxStep::Capturing(f)) if f.len() == BOX_FRAMES - 1));
     s.frame(cam.next(None));
-    let Step::Box(BoxStep::Refused([title, _])) = &s.step else { panic!("not refused") };
-    assert_eq!(*title, "This camera cannot be used to set up the box yet.");
+    let Step::Box(BoxStep::Picture(p)) = &s.step else { panic!("no picture") };
+    assert!(!p.cap.distortion);
+    let seen = p.cap.depth.iter().filter(|d| d.is_finite()).count();
+    // The synthetic camera sees nothing outside its box: 5% of the picture.
+    assert!(seen * 10 > W * H * 9, "{seen} of {} pixels", W * H);
     look(&egui::Context::default(), &mut s, &mut View::default(), &[]);
-    assert!(!dir.exists(), "nothing is written");
 }
 
 /// The real window under Xvfb: it starts and draws each step once. Only with ARSANDBOX_TC_GL_TESTS=1.
@@ -302,7 +308,6 @@ fn the_window_draws_each_step() {
             Step::Box(BoxStep::Capturing(_)) => "capturing",
             Step::Box(BoxStep::Picture(_)) => "picture",
             Step::Box(BoxStep::Saved(_)) => "saved",
-            Step::Box(BoxStep::Refused(_)) => "refused",
             Step::Projector(p) if p.background_frames < NUM_BACKGROUND_FRAMES => "background",
             Step::Projector(_) => "points",
         };

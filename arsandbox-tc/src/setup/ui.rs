@@ -77,8 +77,6 @@ pub enum Step {
 pub enum BoxStep {
     Flatten,
     Capturing(Vec<RawFrame>),
-    /// The capture's refusal: title and text.
-    Refused([&'static str; 2]),
     Picture(Box<BoxPicture>),
     Saved(PathBuf),
 }
@@ -386,11 +384,6 @@ impl Setup {
 
     fn picture_taken(&mut self, frames: &[RawFrame]) {
         let cap = boxfit::average_frames(frames, self.size, self.correction.as_deref(), &self.intrinsics, &self.serial);
-        if let Err(said) = cap.usable() {
-            log::warn(&format!("set-up: {}", said.join(" ")));
-            self.step = Step::Box(BoxStep::Refused(said));
-            return;
-        }
         let (dots, fit, heights) = boxfit::analyse(&cap);
         self.shots += 1;
         let image = shade(&cap, heights.as_deref());
@@ -693,13 +686,6 @@ fn box_page(ui: &mut Ui, s: &mut Setup, v: &mut View) {
             ui.heading("Taking a picture of the sand. This takes a few seconds.");
             ui.spinner();
             ui.label(format!("{} of {BOX_FRAMES} frames.", frames.len()));
-        }),
-        Step::Box(BoxStep::Refused([title, text])) => centred(ui, |ui| {
-            ui.heading(*title);
-            ui.label(*text);
-            if ui.button("Back").clicked() {
-                go = Some(Setup::open_box);
-            }
         }),
         Step::Box(BoxStep::Picture(p)) => {
             let ctx = ui.ctx().clone();
