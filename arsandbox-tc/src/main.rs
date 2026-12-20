@@ -5,8 +5,10 @@
 // Public License as published by the Free Software Foundation; either version 2 of the License, or (at your
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
+use arsandbox_tc::app::{self, Options, Source};
+use arsandbox_tc::picture::{self, Picture};
 use arsandbox_tc::{boxlayout::BoxLayout, depth::file::DepthFile, dump, filter};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// `filter-dump <stream prefix> <BoxLayout.txt> <frames> <out prefix>`: the C++ reference's filter tool, in TC.
@@ -40,11 +42,120 @@ fn filter_dump(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+const USAGE: &str = "Usage:
+  arsandbox-tc [--source file:<prefix>] [--box-layout <file>] [--projector-matrix <file>]
+               [--window <w>x<h>] [--display <name>] [--frames <n>] [--fixed-step <seconds>]
+               [--script <file>] [--screenshot <frame>:<file.png>]...
+  arsandbox-tc filter-dump <stream prefix> <BoxLayout.txt> <frames> <out prefix>
+  arsandbox-tc compare-pictures <a> <b> [tolerance, default 2]
+  arsandbox-tc compare-dumps <a.dump> <b.dump>
+  arsandbox-tc --version";
+
+/// The folder with `shaders/` and `etc/`: next to the program when installed, the source tree when built.
+fn share_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("ARSANDBOX_TC_SHARE") {
+        return d.into();
+    }
+    let exe = std::env::current_exe().ok();
+    let installed = exe.as_ref().and_then(|e| e.parent()?.parent()).map(|p| p.join("share/arsandbox-tc"));
+    match installed {
+        Some(d) if d.join("shaders").is_dir() => d,
+        _ => Path::new(env!("CARGO_MANIFEST_DIR")).join("share"),
+    }
+}
+
+fn parse_run(args: &[String]) -> Result<Options, String> {
+    let share = share_dir();
+    let mut o = Options { shaders: share.join("shaders"), etc: share.join("etc"), ..Options::default() };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().ok_or_else(|| format!("{a} needs a value.\n{USAGE}"));
+        let bad = |v: &str| format!("{a} {v} is not understood.\n{USAGE}");
+        match a.as_str() {
+            "--source" => {
+                let v = val()?;
+                o.source = Some(match v.split_once(':') {
+                    Some(("file", p)) => Source::File(p.to_string()),
+                    _ => return Err(bad(&v)),
+                });
+            }
+            "--box-layout" => o.box_layout = Some(val()?.into()),
+            "--projector-matrix" => o.projector_matrix = Some(val()?.into()),
+            "--window" => {
+                let v = val()?;
+                let (w, h) = v.split_once('x').ok_or_else(|| bad(&v))?;
+                o.window = Some((w.parse().map_err(|_| bad(&v))?, h.parse().map_err(|_| bad(&v))?));
+            }
+            "--display" => o.display = Some(val()?),
+            "--frames" => {
+                let v = val()?;
+                o.frames = Some(v.parse().ok().filter(|n| *n >= 1).ok_or_else(|| bad(&v))?);
+            }
+            "--fixed-step" => {
+                let v = val()?;
+                o.fixed_step = Some(v.parse().ok().filter(|s: &f64| *s > 0.0).ok_or_else(|| bad(&v))?);
+            }
+            "--script" => o.script = Some(val()?.into()),
+            "--screenshot" => {
+                let v = val()?;
+                let (f, p) = v.split_once(':').ok_or_else(|| bad(&v))?;
+                o.screenshots.push((f.parse().map_err(|_| bad(&v))?, p.into()));
+            }
+            _ => return Err(format!("Unknown argument {a}.\n{USAGE}")),
+        }
+    }
+    Ok(o)
+}
+
+fn compare_pictures(args: &[String]) -> Result<(), String> {
+    let (a, b, tol) = match args {
+        [a, b] => (a, b, 2),
+        [a, b, t] => (a, b, t.parse().map_err(|_| format!("{t} is not a tolerance from 0 to 255"))?),
+        _ => return Err(USAGE.into()),
+    };
+    let c = picture::compare(&Picture::read(Path::new(a))?, &Picture::read(Path::new(b))?, tol)?;
+    println!("within {tol}: {:.4}% of pixels; largest difference {}", c.within * 100.0, c.max_diff);
+    Ok(())
+}
+
+fn compare_dumps(args: &[String]) -> Result<(), String> {
+    let [a, b] = args else { return Err(USAGE.into()) };
+    let (a, b) = (dump::read(Path::new(a)).map_err(|e| e.to_string())?, dump::read(Path::new(b)).map_err(|e| e.to_string())?);
+    if (a.width, a.height) != (b.width, b.height) {
+        return Err(format!("The dumps differ in size: {}x{} and {}x{}", a.width, a.height, b.width, b.height));
+    }
+    let (mut max, mut at, mut differ) = (0.0f32, 0usize, 0usize);
+    for (i, (x, y)) in a.values.iter().zip(&b.values).enumerate() {
+        let d = (x - y).abs();
+        if d.is_nan() || d > max {
+            max = if d.is_nan() { f32::INFINITY } else { d };
+            at = i;
+        }
+        differ += usize::from(x.to_bits() != y.to_bits());
+    }
+    println!("largest difference {max} at cell ({}, {}); {differ} of {} cells not bit-identical", at % a.width, at / a.width, a.values.len());
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // shortcut: the log goes to the temporary folder until the platform folders are wired in.
+    if let Err(e) = arsandbox_tc::log::init(&std::env::temp_dir().join("arsandbox-tc.log")) {
+        eprintln!("Cannot write the log: {e}");
+    }
     let result = match args.first().map(String::as_str) {
         Some("filter-dump") => filter_dump(&args[1..]),
-        _ => Err("Usage: arsandbox-tc filter-dump ...".into()),
+        Some("compare-pictures") => compare_pictures(&args[1..]),
+        Some("compare-dumps") => compare_dumps(&args[1..]),
+        Some("--version") => {
+            println!("arsandbox-tc {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("--help" | "-h") => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        _ => parse_run(&args).and_then(app::run),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

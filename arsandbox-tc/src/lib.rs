@@ -5,13 +5,18 @@
 // Public License as published by the Free Software Foundation; either version 2 of the License, or (at your
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
+pub mod app;
 pub mod boxlayout;
+pub mod colormap;
 pub mod control;
 pub mod depth;
 pub mod dump;
 pub mod filter;
 pub mod geom;
+pub mod gl;
 pub mod log;
+pub mod picture;
 pub mod platform;
 pub mod settings;
 pub mod setup;
+pub mod terrain;

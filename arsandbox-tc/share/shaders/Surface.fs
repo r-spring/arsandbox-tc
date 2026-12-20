@@ -1,0 +1,44 @@
+/***********************************************************************
+Surface - Fragment shader main function of the sand surface, as
+SurfaceRenderer.cpp assembles it. The pieces SurfaceAddContourLines.fs and
+SurfaceAddWaterColor.fs come before it when in use.
+Copyright (c) 2012-2025 Oliver Kreylos
+Upgraded to GLSL 3.30 core for AR Sandbox TC, 2026.
+
+This file is part of the Augmented Reality Sandbox (SARndbox).
+
+The Augmented Reality Sandbox is free software; you can redistribute it
+and/or modify it under the terms of the GNU General Public License as
+published by the Free Software Foundation; either version 2 of the
+License, or (at your option) any later version.
+
+The Augmented Reality Sandbox is distributed in the hope that it will be
+useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+General Public License for more details.
+***********************************************************************/
+
+uniform sampler1D heightColorMapSampler;
+
+in float heightColorMapTexCoord; // Texture coordinate for the height color map
+
+out vec4 fragColor;
+
+void main()
+	{
+	/* Get the fragment's color from the height color map: */
+	vec4 baseColor=texture(heightColorMapSampler,heightColorMapTexCoord);
+	
+	#ifdef CONTOUR_LINES
+	/* Modulate the base color by contour line color: */
+	addContourLines(gl_FragCoord.xy,baseColor);
+	#endif
+	
+	#ifdef WATER
+	/* Modulate the base color with water color: */
+	addWaterColor(gl_FragCoord.xy,baseColor);
+	#endif
+	
+	/* Assign the final color to the fragment: */
+	fragColor=baseColor;
+	}
