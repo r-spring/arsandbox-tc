@@ -38,8 +38,9 @@ The kind is then available as `--source realsense` on the command line, as `sour
 - `arsandbox-tc --source <kind> --window 1280x800` shows the sand. Without a box layout, the box is shown from
   straight above.
 - `arsandbox-tc --setup --source <kind>` can find the box and the projector.
-- If your sensor reports lens distortion, the picture is corrected with Vrui's formula
-  ([`depth/lens.rs`](../../arsandbox-tc/src/depth/lens.rs)). Check that straight edges of the box look straight.
+- If your sensor reports lens distortion, it is taken out with Vrui's formula
+  ([`depth/lens.rs`](../../arsandbox-tc/src/depth/lens.rs)): the sandbox moves its surface mesh, and the set-up
+  resamples the picture to a pinhole one. Check in the set-up that straight edges of the box look straight.
 - Add a test that runs without the device: decode a recorded frame, or check the depth projection on known
   points.
 

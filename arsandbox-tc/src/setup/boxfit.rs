@@ -8,6 +8,7 @@
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
 use crate::boxlayout::BoxLayout;
+use crate::depth::lens::{resample, undistorted_lookup};
 use crate::depth::{Intrinsics, PixelCorrection, RawFrame, NO_READING};
 use crate::geom::{cross, sub, transform, Mat4, Plane, Vec3};
 use crate::{dump, log};
@@ -42,7 +43,8 @@ pub struct Capture {
     /// The number of frames averaged, as the file gives it ("?" when it does not).
     pub frames: String,
     pub serial: String,
-    /// The camera's depth lens distortion is not the identity.
+    /// The picture still has the camera's lens distortion in it (a capture file can say so); `average_frames`
+    /// takes it out.
     pub distortion: bool,
     /// `Intrinsics::depth_projection`: `(x + 0.5, y + 0.5, depth, 1)` to camera space, in cm.
     pub projection: Mat4,
@@ -69,7 +71,8 @@ pub struct Line {
 
 /// CaptureDepth for a live source: each pixel's valid raw values averaged over the frames, the depth correction
 /// applied to the mean, NaN where the pixel was valid in fewer than half of the frames. Frames of another size are
-/// skipped, as CaptureDepth's callback skips them.
+/// skipped, as CaptureDepth's callback skips them. A camera with lens distortion gets its picture resampled to a
+/// pinhole one, which the box maths below assumes.
 pub fn average_frames(
     frames: &[RawFrame],
     (width, height): (usize, usize),
@@ -89,7 +92,7 @@ pub fn average_frames(
         }
         used += 1;
     }
-    let depth = (0..n)
+    let depth: Vec<f32> = (0..n)
         .map(|i| {
             if counts[i] * 2 < used {
                 return f32::NAN;
@@ -98,12 +101,16 @@ pub fn average_frames(
             correction.map_or(mean, |c| c[i].correct(mean))
         })
         .collect();
+    let depth = match undistorted_lookup(intrinsics, width, height) {
+        Some(table) => resample(&table, &depth, f32::NAN),
+        None => depth,
+    };
     Capture {
         width,
         height,
         frames: used.to_string(),
         serial: serial.to_string(),
-        distortion: !intrinsics.depth_lens_distortion.is_identity(),
+        distortion: false,
         projection: intrinsics.depth_projection,
         depth,
     }
@@ -162,13 +169,13 @@ pub fn read_capture(path: &Path) -> io::Result<Capture> {
 }
 
 impl Capture {
-    /// The tool refuses a picture with lens distortion: its ray formula leaves the distortion out (Kinect v2).
+    /// The tool refuses a picture with lens distortion still in it: its ray formula leaves the distortion out.
     /// `Err` holds the dialog's title and text; trying again does not help.
     pub fn usable(&self) -> Result<(), [&'static str; 2]> {
         if self.distortion {
             return Err([
-                "This camera cannot be used to set up the box yet.",
-                "This works with the first Kinect (the one made for the Xbox 360). Newer cameras are not supported yet.",
+                "This picture cannot be used to set up the box.",
+                "It was saved with the camera's lens distortion still in it. Take the picture again here.",
             ]);
         }
         Ok(())
@@ -766,11 +773,17 @@ mod tests {
         assert_eq!((cap.frames.as_str(), cap.serial.as_str(), cap.distortion), ("4", "synthetic", false));
         assert!(cap.usable().is_ok());
         let correction = [PixelCorrection { scale: 2.0, offset: -1.0 }; 3];
-        let mut lens = plain.clone();
-        lens.depth_lens_distortion.0[2] = 0.1;
-        let cap = average_frames(&frames, (3, 1), Some(&correction), &lens, "v2");
+        let cap = average_frames(&frames, (3, 1), Some(&correction), &plain, "v2");
         assert_eq!(cap.depth[..2], [2002.0, 2009.0]); // corrected after averaging, as CaptureDepth does
-        assert!(cap.usable().unwrap_err()[1].contains("first Kinect"));
+        // A pinhole camera with lens distortion: the picture comes back undistorted, so the box step can use it.
+        let pinhole = [[1.0, 0.0, 0.0, -1.5], [0.0, 1.0, 0.0, -0.5], [0.0, 0.0, 0.0, -1.0], [0.0, 0.0, -0.001, 1.0]];
+        let mut lens = Intrinsics { depth_projection: pinhole, depth_lens_distortion: LensDistortion::default() };
+        lens.depth_lens_distortion.0[2] = 1.0;
+        let cap = average_frames(&frames, (3, 1), None, &lens, "v2");
+        assert!(!cap.distortion && cap.usable().is_ok());
+        // The middle pixel is on the lens centre and stays; the outer ones are pushed out of the picture.
+        assert_eq!(cap.depth[1], 1005.0);
+        assert!(cap.depth[0].is_nan() && cap.depth[2].is_nan());
     }
 
     #[test]
@@ -816,15 +829,15 @@ mod tests {
     }
 
     #[test]
-    fn newer_kinect_is_refused() {
+    fn picture_saved_with_distortion_is_refused() {
         let dir = temp_dir("v2");
         let path = dir.join("v2.capture");
         let mut cap = capture(4, 4, KINECT_V1, vec![1000.0; 16]);
         cap.distortion = true;
         write_capture(&path, &cap);
         let [title, detail] = read_capture(&path).unwrap().usable().unwrap_err();
-        assert_eq!(title, "This camera cannot be used to set up the box yet.");
-        assert!(detail.contains("first Kinect"));
+        assert_eq!(title, "This picture cannot be used to set up the box.");
+        assert!(detail.contains("lens distortion"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

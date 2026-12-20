@@ -124,6 +124,28 @@ pub fn grid_positions(intrinsics: &Intrinsics, w: usize, h: usize) -> Vec<f32> {
     v
 }
 
+/// For each pixel of an undistorted (pinhole) picture, the camera pixel the lens shows it in, `usize::MAX` outside
+/// the camera's picture; None when the lens has no distortion. The set-up resamples with it, so its maths needs no lens.
+pub fn undistorted_lookup(intrinsics: &Intrinsics, w: usize, h: usize) -> Option<Vec<usize>> {
+    let lens = &intrinsics.depth_lens_distortion;
+    if lens.is_identity() {
+        return None;
+    }
+    let (i2t, t2i) = image_tangent_maps(intrinsics);
+    let pixel = |i: usize| {
+        let q = apply(&t2i, lens.distort(apply(&i2t, [(i % w) as f64 + 0.5, (i / w) as f64 + 0.5])));
+        let (x, y) = (q[0].floor(), q[1].floor());
+        let inside = (0.0..w as f64).contains(&x) && (0.0..h as f64).contains(&y);
+        if inside { y as usize * w + x as usize } else { usize::MAX }
+    };
+    Some((0..w * h).map(pixel).collect())
+}
+
+/// `picture` resampled through an `undistorted_lookup` table; `missing` where the camera saw nothing.
+pub fn resample<T: Copy>(table: &[usize], picture: &[T], missing: T) -> Vec<T> {
+    table.iter().map(|&s| picture.get(s).copied().unwrap_or(missing)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +185,25 @@ mod tests {
         assert!((x - 0.5).abs() > 0.1 || (y - 0.5).abs() > 0.1);
         let d = apply(&t2i, i.depth_lens_distortion.distort(apply(&i2t, [x, y])));
         assert!((d[0] - 0.5).abs() < 1e-3 && (d[1] - 0.5).abs() < 1e-3, "{d:?}");
+    }
+
+    #[test]
+    fn lookup_finds_the_camera_pixel_of_each_pinhole_pixel() {
+        let i = kinect_v2_like();
+        let mut plain = i.clone();
+        plain.depth_lens_distortion = LensDistortion::default();
+        assert!(undistorted_lookup(&plain, 4, 4).is_none());
+        let (w, h) = (512, 424);
+        let table = undistorted_lookup(&i, w, h).unwrap();
+        let g = grid_positions(&i, w, h);
+        let mut inside = 0;
+        for (j, &s) in table.iter().enumerate().filter(|(_, s)| **s != usize::MAX) {
+            inside += 1;
+            // The camera pixel's own undistorted place is next to this pinhole pixel's centre.
+            let (x, y) = ((j % w) as f64 + 0.5, (j / w) as f64 + 0.5);
+            assert!((g[2 * s] as f64 - x).abs() < 1.5 && (g[2 * s + 1] as f64 - y).abs() < 1.5, "{j} -> {s}");
+        }
+        assert!(inside > w * h / 2, "{inside}");
+        assert_eq!(resample(&[1, usize::MAX, 0], &[7u16, 8], 0), vec![8, 0, 7]);
     }
 }

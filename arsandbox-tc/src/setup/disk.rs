@@ -8,6 +8,7 @@
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
 use crate::boxlayout::BoxLayout;
+use crate::depth::lens::{resample, undistorted_lookup};
 use crate::depth::{Intrinsics, PixelCorrection, NO_READING};
 use crate::geom::{add, cross, dot, mag, sub, transform_point, Mat4, Vec3};
 use nalgebra::Matrix3;
@@ -105,6 +106,8 @@ pub struct DiskFinder {
     depth_projection: Mat4,
     correction: Vec<PixelCorrection>,
     layout: BoxLayout,
+    /// For a camera with lens distortion: frames are resampled to a pinhole picture first (`undistorted_lookup`).
+    lookup: Option<Vec<usize>>,
     /// The radius of the disc looked for, in camera-space units (cm).
     pub disk_radius: f64,
 }
@@ -118,18 +121,20 @@ impl DiskFinder {
         correction: Vec<PixelCorrection>,
         layout: &BoxLayout,
     ) -> Result<DiskFinder, String> {
-        // shortcut: no lens-distortion correction (DiskExtractor::createImagePoints); the box step refuses such
-        // cameras too, so port it when one has to be supported.
-        if !intrinsics.depth_lens_distortion.is_identity() {
-            return Err("This camera's depth picture has lens distortion; the projector set-up cannot use it.".into());
-        }
-        let correction = if correction.len() == width * height { correction } else { Vec::new() };
+        // DiskExtractor undistorts each blob's pixels instead; resampling the frame keeps the fit below unchanged.
+        let lookup = undistorted_lookup(intrinsics, width, height);
+        let correction = match &lookup {
+            _ if correction.len() != width * height => Vec::new(),
+            Some(table) => resample(table, &correction, PixelCorrection { scale: 1.0, offset: 0.0 }),
+            None => correction,
+        };
         Ok(DiskFinder {
             width,
             height,
             depth_projection: intrinsics.depth_projection,
             correction,
             layout: layout.clone(),
+            lookup,
             disk_radius: DISK_RADIUS,
         })
     }
@@ -139,6 +144,14 @@ impl DiskFinder {
     pub fn find(&self, depth: &[u16]) -> Vec<Disk> {
         let (w, h) = (self.width, self.height);
         assert_eq!(depth.len(), w * h);
+        let resampled;
+        let depth = match &self.lookup {
+            Some(table) => {
+                resampled = resample(table, depth, NO_READING);
+                &resampled[..]
+            }
+            None => depth,
+        };
         let mut seen = vec![false; depth.len()];
         let mut stack = Vec::new();
         let mut disks = Vec::new();
@@ -319,10 +332,31 @@ mod tests {
     }
 
     #[test]
-    fn refuses_lens_distortion() {
-        let mut i = intrinsics();
-        i.depth_lens_distortion.0[2] = 0.1;
-        assert!(DiskFinder::new(W, H, &i, Vec::new(), &layout(50.8, 38.1)).is_err());
+    fn lens_distortion_is_taken_out_first() {
+        // A pinhole camera, f = 365 px, raw 800 at 80 cm (distance = 64000 / raw), its lens pulling pixels inwards.
+        let f = 365.0;
+        let mut i = Intrinsics {
+            depth_projection: [
+                [1.0 / f, 0.0, 0.0, -256.0 / f],
+                [0.0, 1.0 / f, 0.0, -212.0 / f],
+                [0.0, 0.0, 0.0, -1.0],
+                [0.0, 0.0, 1.0 / 64000.0, 0.0],
+            ],
+            depth_lens_distortion: Default::default(),
+        };
+        i.depth_lens_distortion.0[2] = -0.1;
+        let plane = Plane { normal: [0.0, 0.0, 1.0], offset: -100.0 };
+        let wide = BoxLayout { base_plane: plane, corners: [[-1e3, -1e3, -100.0], [1e3, -1e3, -100.0], [-1e3, 1e3, -100.0], [1e3, 1e3, -100.0]] };
+        // What the lens shows: each camera pixel sees the pinhole picture where undistorting it lands.
+        let pinhole = |q: [f64; 2]| ((q[0] - 100.5).hypot(q[1] - 80.5) <= 40.0).then_some(800).unwrap_or(NO_READING);
+        let g = crate::depth::lens::grid_positions(&i, W, H);
+        let frame: Vec<u16> = (0..W * H).map(|k| pinhole([g[2 * k] as f64, g[2 * k + 1] as f64])).collect();
+        let mut finder = DiskFinder::new(W, H, &i, Vec::new(), &wide).unwrap();
+        finder.disk_radius = 40.0 * 80.0 / f; // 40 px at 80 cm
+        let d = finder.find(&frame);
+        assert_eq!(d.len(), 1, "{d:?}");
+        let c = transform_point(&i.depth_projection, [100.5, 80.5, 800.0]);
+        assert!(dist(d[0].center, c) < 0.3, "{:?} vs {c:?}", d[0]);
     }
 
     #[test]
