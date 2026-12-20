@@ -8,6 +8,7 @@
 
 pub mod file;
 pub mod kinect;
+pub mod lens;
 pub mod synth;
 
 use crate::boxlayout::BoxLayout;
