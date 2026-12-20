@@ -1,0 +1,378 @@
+// AR Sandbox TC: recorded depth streams (`<prefix>.depth`, written by Kreylos's FrameSaver and tools/synth-kinect).
+// Copyright (C) 2026 the AR Sandbox TC authors. Port of Kinect/FileFrameSource.cpp, Kinect/DepthFrameReader.cpp and
+// Kinect/HilbertCurve.cpp from Kreylos's Kinect package (kinect-5.1-fe8d8e0, GPL 2 or later).
+//
+// This program is free software; you can redistribute it and/or modify it under the terms of the GNU General
+// Public License as published by the Free Software Foundation; either version 2 of the License, or (at your
+// option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
+
+use super::{DepthCorrection, DepthSource, Intrinsics, LensDistortion, PixelCorrection, RawFrame, INVALID_DEPTH};
+use std::fs::File;
+use std::io::{self, BufReader, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+fn bad(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+struct Le<R: Read>(R);
+
+impl<R: Read> Le<R> {
+    fn u8(&mut self) -> io::Result<u8> {
+        let mut b = [0u8; 1];
+        self.0.read_exact(&mut b)?;
+        Ok(b[0])
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        let mut b = [0u8; 4];
+        self.0.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+    fn f32(&mut self) -> io::Result<f32> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+    fn f64(&mut self) -> io::Result<f64> {
+        let mut b = [0u8; 8];
+        self.0.read_exact(&mut b)?;
+        Ok(f64::from_le_bytes(b))
+    }
+    fn skip(&mut self, n: u64) -> io::Result<()> {
+        let got = io::copy(&mut (&mut self.0).take(n), &mut io::sink())?;
+        if got != n {
+            return Err(bad("file ends inside its header"));
+        }
+        Ok(())
+    }
+}
+
+/// Offsets of a `w` by `h` array in Hilbert curve order (`Kinect::HilbertCurve`).
+pub fn hilbert_offsets(w: usize, h: usize) -> Vec<u32> {
+    const TEMPLATE: [[[usize; 3]; 4]; 2] =
+        [[[0, 0, 1], [2, 0, 0], [3, 0, 0], [1, 3, 1]], [[0, 0, 0], [1, 0, 1], [3, 0, 1], [2, 3, 0]]];
+    fn rec(w: usize, h: usize, pos: (usize, usize), size: usize, entry: usize, flip: usize, out: &mut Vec<u32>) {
+        if size == 1 {
+            if pos.0 < w && pos.1 < h {
+                out.push((pos.1 * w + pos.0) as u32);
+            }
+            return;
+        }
+        let half = size >> 1;
+        for t in &TEMPLATE[flip] {
+            let child = t[0] ^ entry;
+            let p = (pos.0 + if child & 1 != 0 { half } else { 0 }, pos.1 + if child & 2 != 0 { half } else { 0 });
+            rec(w, h, p, half, t[1] ^ entry, t[2], out);
+        }
+    }
+    let mut size = 1;
+    while size < w || size < h {
+        size <<= 1;
+    }
+    let mut out = Vec::with_capacity(w * h);
+    rec(w, h, (0, 0), size, 0, 0, &mut out);
+    out
+}
+
+/// Lossless depth frames: Hilbert-ordered spans, Huffman-coded deltas (`Kinect::DepthFrameReader`).
+pub struct DepthFrameReader<R: Read> {
+    src: Le<R>,
+    width: usize,
+    height: usize,
+    hilbert: Vec<u32>,
+    delta_leaves: u32,
+    delta_nodes: Vec<(u32, u32)>,
+    span_leaves: u32,
+    span_nodes: Vec<(u32, u32)>,
+    bits: u32,
+    mask: u32,
+}
+
+impl<R: Read> DepthFrameReader<R> {
+    fn new(mut src: Le<R>) -> io::Result<Self> {
+        let width = src.u32()? as usize;
+        let height = src.u32()? as usize;
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return Err(bad(format!("implausible frame size {width} by {height}")));
+        }
+        let mut tree = |src: &mut Le<R>| -> io::Result<(u32, Vec<(u32, u32)>)> {
+            let leaves = src.u32()?;
+            if !(2..=1 << 16).contains(&leaves) {
+                return Err(bad("bad Huffman tree"));
+            }
+            let mut nodes = Vec::with_capacity(leaves as usize - 1);
+            for _ in 0..leaves - 1 {
+                let l = src.u32()?;
+                let r = src.u32()?;
+                if l > 2 * leaves - 2 || r > 2 * leaves - 2 {
+                    return Err(bad("bad Huffman tree"));
+                }
+                nodes.push((l, r));
+            }
+            Ok((leaves, nodes))
+        };
+        let (delta_leaves, delta_nodes) = tree(&mut src)?;
+        let (span_leaves, span_nodes) = tree(&mut src)?;
+        Ok(DepthFrameReader {
+            src,
+            width,
+            height,
+            hilbert: hilbert_offsets(width, height),
+            delta_leaves,
+            delta_nodes,
+            span_leaves,
+            span_nodes,
+            bits: 0,
+            mask: 0,
+        })
+    }
+
+    fn bit(&mut self) -> io::Result<u32> {
+        if self.mask == 0 {
+            self.bits = self.src.u32()?;
+            self.mask = 0x8000_0000;
+        }
+        let b = (self.bits & self.mask != 0) as u32;
+        self.mask >>= 1;
+        Ok(b)
+    }
+
+    fn decode(&mut self, delta: bool) -> io::Result<u32> {
+        let leaves = if delta { self.delta_leaves } else { self.span_leaves };
+        let mut v = 2 * leaves - 2;
+        while v >= leaves {
+            let n = if delta { self.delta_nodes[(v - leaves) as usize] } else { self.span_nodes[(v - leaves) as usize] };
+            v = if self.bit()? != 0 { n.1 } else { n.0 };
+        }
+        Ok(v)
+    }
+
+    /// The next frame, or `None` at the end of the stream.
+    pub fn next_frame(&mut self) -> io::Result<Option<RawFrame>> {
+        let mut ts = [0u8; 8];
+        match self.src.0.read(&mut ts[..1])? {
+            0 => return Ok(None),
+            _ => self.src.0.read_exact(&mut ts[1..])?,
+        }
+        let time = f64::from_le_bytes(ts);
+        let n = self.width * self.height;
+        let mut data = vec![INVALID_DEPTH; n];
+        let mut i = 0usize;
+        while i < n {
+            if self.bit()? != 0 {
+                let mut value = 0u32;
+                for _ in 0..11 {
+                    value = (value << 1) | self.bit()?;
+                }
+                loop {
+                    data[self.hilbert[i] as usize] = value as u16;
+                    i += 1;
+                    let delta = self.decode(true)?;
+                    if delta == 0 {
+                        break;
+                    }
+                    if i >= n {
+                        return Err(bad("depth frame overruns its size"));
+                    }
+                    value = value.wrapping_add(delta).wrapping_sub(16);
+                }
+            } else {
+                let span = self.decode(false)? as usize + 1;
+                if i + span > n {
+                    return Err(bad("depth frame overruns its size"));
+                }
+                for _ in 0..span {
+                    data[self.hilbert[i] as usize] = INVALID_DEPTH;
+                    i += 1;
+                }
+            }
+        }
+        self.mask = 0; // frames start at a 32-bit word boundary
+        Ok(Some(RawFrame { width: self.width, height: self.height, time, data }))
+    }
+}
+
+/// An open `.depth` stream: its header and a reader positioned at the first frame.
+pub struct DepthFile {
+    pub intrinsics: Intrinsics,
+    pub correction: Option<DepthCorrection>,
+    pub reader: DepthFrameReader<BufReader<File>>,
+}
+
+impl DepthFile {
+    pub fn reader_size(&self) -> (usize, usize) {
+        (self.reader.width, self.reader.height)
+    }
+
+    /// Opens `<prefix>.depth` (the `.color` file is not needed: nothing in the sandbox uses colour).
+    pub fn open(prefix: &str) -> io::Result<DepthFile> {
+        let path = format!("{prefix}.depth");
+        let f = File::open(&path).map_err(|e| io::Error::new(e.kind(), format!("cannot open {path}: {e}")))?;
+        Self::from_reader(BufReader::new(f)).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))
+    }
+
+    fn from_reader(r: BufReader<File>) -> io::Result<DepthFile> {
+        let mut src = Le(r);
+        let version = src.u32()?;
+        if !(1..=6).contains(&version) {
+            return Err(bad(format!("unknown depth file format version {version}")));
+        }
+        let mut correction = None;
+        if version >= 4 {
+            let degree = src.u32()?;
+            let segments = [src.u32()?, src.u32()?];
+            let n = (segments[1] as u64 + degree as u64) * (segments[0] as u64 + degree as u64);
+            if n > 1 << 20 {
+                return Err(bad("implausible depth correction size"));
+            }
+            let mut control_points = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                control_points.push(PixelCorrection { scale: src.f32()?, offset: src.f32()? });
+            }
+            let c = DepthCorrection { degree, segments, control_points };
+            if c.is_valid() {
+                correction = Some(c);
+            }
+        } else if version >= 2 && src.u8()? != 0 {
+            let w = src.u32()? as u64;
+            let h = src.u32()? as u64;
+            src.skip(w * h * 2 * 4)?;
+        }
+        if version >= 3 && src.u8()? != 0 {
+            return Err(bad("lossy (Theora) depth streams are not supported"));
+        }
+        let mut dist = LensDistortion::default();
+        if version >= 5 {
+            for i in 0..5 {
+                dist.0[i] = src.f64()?;
+            }
+            if version >= 6 {
+                for i in 5..8 {
+                    dist.0[i] = src.f64()?;
+                }
+            }
+            for i in 8..10 {
+                dist.0[i] = src.f64()?;
+            }
+        }
+        let mut m = [[0.0; 4]; 4];
+        for row in &mut m {
+            for v in row.iter_mut() {
+                *v = src.f64()?;
+            }
+        }
+        src.skip(8 * 8)?; // extrinsic parameters: translation, rotation quaternion, scaling; unused
+        let reader = DepthFrameReader::new(src)?;
+        Ok(DepthFile { intrinsics: Intrinsics { depth_projection: m, depth_lens_distortion: dist }, correction, reader })
+    }
+}
+
+/// Plays a recorded stream in real time on its own thread (`FileFrameSource::depthStreamingThreadMethod`).
+pub struct FileSource {
+    prefix: String,
+    size: (usize, usize),
+    intrinsics: Intrinsics,
+    correction: Option<Vec<PixelCorrection>>,
+    file: Option<DepthFile>,
+    running: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FileSource {
+    pub fn open(prefix: &str) -> io::Result<FileSource> {
+        let file = DepthFile::open(prefix)?;
+        let size = (file.reader.width, file.reader.height);
+        let correction = file.correction.as_ref().map(|c| c.per_pixel(size.0, size.1));
+        Ok(FileSource {
+            prefix: prefix.to_string(),
+            size,
+            intrinsics: file.intrinsics.clone(),
+            correction,
+            file: Some(file),
+            running: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        })
+    }
+
+    /// The stream for lock-step use (one frame per drawn frame); the source does not stream afterwards.
+    pub fn take_reader(&mut self) -> Option<DepthFile> {
+        self.file.take()
+    }
+}
+
+impl DepthSource for FileSource {
+    fn size(&self) -> (usize, usize) {
+        self.size
+    }
+    fn intrinsics(&self) -> Intrinsics {
+        self.intrinsics.clone()
+    }
+    fn pixel_correction(&self) -> Option<Vec<PixelCorrection>> {
+        self.correction.clone()
+    }
+    fn describe(&self) -> String {
+        format!("recorded stream {}", self.prefix)
+    }
+    fn start(&mut self, mut sink: Box<dyn FnMut(RawFrame) + Send>) {
+        let Some(mut file) = self.file.take() else { return };
+        self.running.store(true, Ordering::SeqCst);
+        let running = self.running.clone();
+        let prefix = self.prefix.clone();
+        self.thread = Some(std::thread::spawn(move || {
+            let start = Instant::now();
+            while running.load(Ordering::SeqCst) {
+                match file.reader.next_frame() {
+                    Ok(Some(frame)) => {
+                        let due = Duration::from_secs_f64(frame.time.max(0.0));
+                        while running.load(Ordering::SeqCst) {
+                            let now = start.elapsed();
+                            if now >= due {
+                                break;
+                            }
+                            std::thread::sleep((due - now).min(Duration::from_millis(50)));
+                        }
+                        sink(frame);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        log::warn(&format!("Stopped playing {prefix}.depth: {e}"));
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+    fn stop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+use crate::log;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hilbert_covers_every_pixel_once() {
+        for (w, h) in [(1, 1), (3, 5), (512, 424), (640, 480)] {
+            let mut o = hilbert_offsets(w, h);
+            assert_eq!(o.len(), w * h);
+            o.sort_unstable();
+            assert!(o.iter().enumerate().all(|(i, v)| *v as usize == i));
+        }
+    }
+
+    #[test]
+    fn hilbert_steps_are_neighbours() {
+        let o = hilbert_offsets(8, 8);
+        for p in o.windows(2) {
+            let (a, b) = (p[0] as i32, p[1] as i32);
+            assert_eq!((a % 8 - b % 8).abs() + (a / 8 - b / 8).abs(), 1);
+        }
+    }
+}
