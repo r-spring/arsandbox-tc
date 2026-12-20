@@ -20,3 +20,10 @@ egui-winit = { version = "0.38", default-features = false }
 toml = "1"
 serde = { version = "1", features = ["derive"] }
 png = "0.18"
+
+# Keeping the screen on (platform.rs): the ScreenSaver Inhibit over D-Bus on Linux, SetThreadExecutionState on Windows.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Power"] }
