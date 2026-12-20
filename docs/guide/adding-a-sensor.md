@@ -27,8 +27,11 @@ sensor.
 In `depth/mod.rs`, add one entry to `KINDS`:
 
 ```rust
-("realsense", "realsense[:<serial>], an Intel RealSense camera", |arg| Ok(Box::new(realsense::RealSense::open(arg)?))),
+("realsense", "realsense[:<serial>], an Intel RealSense camera", |arg, _smooth| Ok(Box::new(realsense::RealSense::open(arg)?))),
 ```
+
+`arg` is the text after `realsense:` (empty when there is none). `smooth` is the `smoothDepth` setting, for
+sensors that have their own depth smoothing.
 
 The kind is then available as `--source realsense` on the command line, as `source = "realsense"` in
 `sandbox.toml`, and in the set-up screens.

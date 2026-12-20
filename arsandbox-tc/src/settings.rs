@@ -26,6 +26,8 @@ pub enum Kind {
     Text,
     /// One of the words; a word ending in `:` stands for itself followed by any text.
     Choice(&'static [&'static str]),
+    /// A depth source as `--source` takes it: a kind from `depth::KINDS`, then `:` and its argument if it has one.
+    Source,
 }
 
 /// How a setting follows `scaleFactor` at start (`Sandbox.cpp:1600-1642`).
@@ -109,9 +111,8 @@ pub const TABLE: &[Def] = &[
     d("boxLayoutFile", Text, 0.0, 0.0, "BoxLayout.txt", "", No, "The box layout."),
     d("projectorMatrixFile", Text, 0.0, 0.0, "ProjectorMatrix.dat", "", No, "The projector calibration."),
     // The camera (part 1).
-    d("source", Choice(&["kinect", "synthetic:", "file:"]), 0.0, 0.0, "kinect", "", No, "Depth source: kinect, synthetic:<scene> or file:<stream prefix>."),
+    d("source", Source, 0.0, 0.0, "kinect", "", No, "Depth source: kinect (or kinect:1 for the second), synthetic:<scene>, file:<stream prefix>."),
     d("smoothDepth", Bool, 0.0, 0.0, "true", "", No, "The camera's own depth smoothing; on is how the C++ program runs."),
-    d("cameraIndex", Int, 0.0, 15.0, "0", "", No, "Which Kinect, counting from 0."),
     // The program shell (part 6). 7263 spells SAND on a phone keypad.
     d("controlPort", Int, 1024.0, 65535.0, "7263", "", No, "Port on 127.0.0.1 for commands; it also stops a second sandbox from starting."),
     d("projectorScreen", Text, 0.0, 0.0, "", "", No, "Name of the projector's screen; not set until the set-up chooses one."),
@@ -172,7 +173,6 @@ pub struct Settings {
     pub projector_matrix_file: String,
     pub source: String,
     pub smooth_depth: bool,
-    pub camera_index: u32,
     pub control_port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projector_screen: Option<String>,
@@ -378,7 +378,7 @@ fn parse(d: &Def, text: &str) -> Result<Option<Value>, String> {
             "false" | "off" => Raw::Bool(false),
             _ => return Err(wrong(d)),
         },
-        Text | Choice(_) => Raw::Text(text.to_string()),
+        Text | Choice(_) | Source => Raw::Text(text.to_string()),
         _ => Raw::Nums(text.split_whitespace().map(str::parse).collect::<Result<_, _>>().map_err(|_| wrong(d))?),
     };
     fit(d, raw, false).map(|(v, _)| Some(v))
@@ -393,6 +393,9 @@ fn fit(d: &Def, raw: Raw, clamp: bool) -> Result<(Value, Option<String>), String
         (Choice(words), Raw::Text(s))
             if words.iter().any(|w| if w.ends_with(':') { s.len() > w.len() && s.starts_with(w) } else { s == *w }) =>
         {
+            Ok((Value::String(s), None))
+        }
+        (Source, Raw::Text(s)) if crate::depth::KINDS.iter().any(|k| k.0.eq_ignore_ascii_case(s.split(':').next().unwrap_or(""))) => {
             Ok((Value::String(s), None))
         }
         (Int | Float | Interval | Size | Plane, Raw::Nums(mut n)) => {
@@ -437,6 +440,7 @@ fn wrong(d: &Def) -> String {
         Size => "two whole numbers".into(),
         Plane => "four numbers".into(),
         Text => "a name".into(),
+        Source => format!("a depth source: {}", crate::depth::KINDS.iter().map(|k| k.1).collect::<Vec<_>>().join("; ")),
         Choice(words) => {
             let words: Vec<String> = words.iter().map(|w| if w.ends_with(':') { format!("{w}<...>") } else { w.to_string() }).collect();
             format!("one of {}", words.join(", "))
@@ -514,7 +518,6 @@ mod tests {
             projectorMatrixFile = 'C:\Sandbox\ProjectorMatrix.dat'
             source = "synthetic:islands"
             smoothDepth = false
-            cameraIndex = 1
             controlPort = 9000
             projectorScreen = "HDMI-1"
             pointerHideSeconds = 3
@@ -565,7 +568,6 @@ mod tests {
             projector_matrix_file: r"C:\Sandbox\ProjectorMatrix.dat".into(),
             source: "synthetic:islands".into(),
             smooth_depth: false,
-            camera_index: 1,
             control_port: 9000,
             projector_screen: Some("HDMI-1".into()),
             pointer_hide_seconds: 3.0,
@@ -587,7 +589,7 @@ mod tests {
 
     #[test]
     fn wrong_values_in_the_file_fall_back_to_the_default() {
-        let text = "waterEdgeWalls = \"yes\"\ncolorMode = \"vivid\"\nelevationRange = [25, -10]\nwaterMaxSteps = 2.5\nsource = \"synthetic:\"";
+        let text = "waterEdgeWalls = \"yes\"\ncolorMode = \"vivid\"\nelevationRange = [25, -10]\nwaterMaxSteps = 2.5\nsource = \"lidar\"";
         let (s, warnings) = from_toml(text, "f");
         assert_eq!(s, Settings::default());
         assert_eq!(warnings.len(), 5, "{warnings:?}");
@@ -621,7 +623,7 @@ mod tests {
         assert_eq!(s.set("elevationRange", "25 -10"), Err("elevationRange needs the low value first".into()));
         assert_eq!(s.set("heightMapPlane", "0 0 0 5"), Err("heightMapPlane needs a normal: its first three numbers cannot all be 0".into()));
         assert_eq!(s.set("waterMaxSteps", "2.5"), Err("waterMaxSteps takes a whole number".into()));
-        assert!(s.set("source", "synthetic:").is_err());
+        assert!(s.set("source", "lidar:x").unwrap_err().contains("synthetic:<scene>"));
         s.set("heightMapPlane", "none").unwrap();
         s.set("projectorScreen", "none").unwrap();
         assert_eq!((s.get("heightMapPlane").unwrap(), s.projector_screen), ("none".to_string(), None));
