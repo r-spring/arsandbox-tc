@@ -18,6 +18,7 @@ pub mod layers;
 pub mod log;
 pub mod picture;
 pub mod platform;
+pub mod sculpt;
 pub mod settings;
 pub mod setup;
 pub mod terrain;

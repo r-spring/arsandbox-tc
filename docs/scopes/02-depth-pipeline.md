@@ -52,8 +52,8 @@ transform and size, the elevation range. The depth projection matrix goes from p
 
 ## Out of scope
 
-Hand and fist extraction (`HandExtractor`, `FindBlobs`), the sculpting offsets applied to the depth image, the
-roughness and absorption grids. A faster-reacting filter: tried on a branch before and shelved, because visitors
+Hand and fist extraction (`HandExtractor`, `FindBlobs`), the roughness and absorption grids. (The sculpting offsets
+came later, with scope 9.) A faster-reacting filter: tried on a branch before and shelved, because visitors
 like hands showing as terrain.
 
 ## Done when

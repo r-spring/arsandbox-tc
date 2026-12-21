@@ -34,6 +34,8 @@ still open. Scope 9 (the fork features) written 2026-12-21, waiting for the owne
 | The fork's abyss sprite art is dropped; TC makes creature art of its own | owner, 2026-12-21 |
 | Only open hands make rain; closed fists only make gestures | owner, 2026-12-21 |
 | The easter eggs are in scope 9 | owner, 2026-12-21 |
+| Mouse sculpting is back: left button raises, right digs | owner, 2026-12-21 |
+| The sandbox fills its screen; the look editor sits on top of it when there is one screen, sized to what it shows | owner, 2026-12-21 |
 
 ## What already exists, and what this replaces
 

@@ -1018,7 +1018,8 @@ impl App {
         let attrs = Window::default_attributes().with_title("Sandbox: set up");
         let attrs = match self.opts.window {
             Some((w, h)) => attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h)).with_resizable(false),
-            None => attrs.with_inner_size(winit::dpi::LogicalSize::new(1200.0, 850.0)),
+            // Its pictures grow with the window: the whole screen but the desktop's own bars.
+            None => attrs.with_inner_size(winit::dpi::LogicalSize::new(1200.0, 850.0)).with_maximized(true),
         };
         // As app.rs opens the sandbox's window, without the depth buffer.
         let (window, config) = DisplayBuilder::new()

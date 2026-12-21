@@ -9,7 +9,8 @@ line numbers in the fork's `docs/rewrite/01-inventory.md` are 70 to 90 lines out
 
 The 14 worlds, as world files. The 12 toys, as animation layers (up to eight per world, with blend modes, opacity,
 speed and a height band), including the channels the fork implements: noise, sand height, water and the previous
-frame. The lava look of red water. World switching by key and command, and the look editor.
+frame. The lava look of red water. World switching by key and command, and the look editor. Sand sculpting with the
+mouse (left raises, right digs; the fork's brush, 6 cm wide at 10 cm a second, held inside the valid heights).
 
 The conversion left out what TC could not do yet; each world file says so in its first lines (for example "this
 world also has crust, reaction-diffusion, wave bursts").
@@ -102,7 +103,7 @@ the rings, the kraken, crust, reaction and colour cycling from the stages before
 
 ## Out of scope
 
-- **Sand sculpting** with the mouse and `sculptAt`. An operator demo tool; no world or button uses it.
+- The sculpting commands `sculptAt` and `sculptReset`: the mouse and the editor's Undo button do their work.
 - **The dipping bed.** No world, button or script uses it.
 - `toyMask` (a stub today), the toy channels "reaction" and "slime" (never implemented: they show black), the squid
   "worm" in the reaction pattern (`rdSquidWorm` off).
@@ -171,7 +172,8 @@ These answer `error not in this version`, as today.
 - The fork's sprite art is dropped; TC gets creature art of its own (owner, 2026-12-21).
 - Only open hands make rain (owner, 2026-12-21).
 - Every animation should feel organic, the animation layers first (owner, 2026-12-21).
-- The easter eggs are in (owner, 2026-12-21). Mouse sculpting and the dipping bed stay out: nothing uses them.
+- The easter eggs are in (owner, 2026-12-21). The dipping bed stays out: nothing uses it.
+- Mouse sculpting is back, for testing without a camera (owner, 2026-12-21); done.
 
 ## Decisions for the owner
 

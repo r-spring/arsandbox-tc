@@ -15,6 +15,7 @@ use crate::filter::{FilterSettings, FilterThread, FrameFilter};
 use crate::geom::{self, Mat4, Plane, Vec3};
 use crate::gl::glow;
 use crate::picture::Picture;
+use crate::sculpt::Sculpt;
 use crate::settings::{self, ColorMode, Settings};
 use crate::setup::{projector, ui::SCREEN_FILE, ui::WINDOW_FILE};
 use crate::layers::{Layer, Layers, WaterGrids};
@@ -35,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::Key;
 use winit::window::{Fullscreen, Window, WindowId};
@@ -241,6 +242,9 @@ struct Sandbox {
     rain_keys: [bool; 2],
     /// The mouse pointer in window pixels, top row 0.
     pointer: Option<(f64, f64)>,
+    /// Sand raised and dug with the mouse; the left and right buttons held.
+    sculpt: Option<Sculpt>,
+    sculpt_buttons: [bool; 2],
     /// The ranges the C++ water dialog's sliders hold `snowLine` and `snowMelt` to.
     snow_line_range: (f64, f64),
     snow_melt_max: f64,
@@ -443,6 +447,7 @@ impl Sandbox {
             gl.depth_func(glow::LEQUAL);
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
         }
+        let sculpt = Sculpt::new(depth_size, &intrinsics.depth_projection, &layout.base_plane, elevation);
         Ok(Sandbox {
             gl,
             terrain,
@@ -472,6 +477,8 @@ impl Sandbox {
             deposit_keys: [None; 2],
             rain_keys: [false; 2],
             pointer: None,
+            sculpt,
+            sculpt_buttons: [false; 2],
             snow_line_range: elevation,
             snow_melt_max,
             sand_changed: false,
@@ -700,11 +707,12 @@ impl Sandbox {
         }
     }
 
-    /// Lets go of every held water key, for when the window loses the keyboard.
+    /// Lets go of every held water key and mouse button, for when the window loses the keyboard.
     fn release_water_keys(&mut self) {
         for k in 0..4 {
             self.water_key(k, false);
         }
+        self.sculpt_buttons = [false; 2];
     }
 
     /// The rain disc under the pointer while a pointer key is held: `adding / waterSpeed` cm/s (LocalWaterTool::addWater).
@@ -739,9 +747,24 @@ impl Sandbox {
             }
             Feed::Live { filter, .. } => filter.take_new(),
         };
+        let fresh = new_depth.is_some();
         if let Some(d) = new_depth {
-            self.terrain.set_depth_image(&self.gl, &d);
             self.last_depth = d;
+            self.sand_changed = true;
+        }
+        let held = f64::from(u8::from(self.sculpt_buttons[0])) - f64::from(u8::from(self.sculpt_buttons[1]));
+        let at = self.pointer.filter(|_| held != 0.0).and_then(|p| water::pointer_on_plane(&self.projection, &self.layout.base_plane, self.viewport, p));
+        // At most a tenth of a second at once, so a stalled frame does not throw up a mountain.
+        let dt = self.fixed_step.unwrap_or_else(|| self.last_frame.map_or(0.0, |t| t.elapsed().as_secs_f64())).min(0.1);
+        if let (Some(s), Some(at)) = (self.sculpt.as_mut(), at) {
+            s.dab(at, held, dt, self.last_depth.len());
+        }
+        let sculpted = self.sculpt.as_mut().is_some_and(|s| std::mem::take(&mut s.changed));
+        if fresh || sculpted {
+            match self.sculpt.as_ref().filter(|s| s.active()) {
+                Some(s) => self.terrain.set_depth_image(&self.gl, &s.apply(&self.last_depth)),
+                None => self.terrain.set_depth_image(&self.gl, &self.last_depth),
+            }
             self.sand_changed = true;
         }
         if let Some(lines) = self.script.remove(&self.frame) {
@@ -903,11 +926,14 @@ struct App {
     editor: Option<editor::Editor>,
 }
 
+/// The start error's window, in points; its height follows the message.
+const MESSAGE_WIDTH: f32 = 900.0;
+
 impl App {
     fn open_window(&mut self, el: &ActiveEventLoop) -> Result<Win, String> {
         let mut attrs = Window::default_attributes().with_title("AR Sandbox TC");
         match (self.opts.window, &self.message) {
-            (_, Some(_)) => attrs = attrs.with_inner_size(winit::dpi::LogicalSize::new(900.0, 300.0)),
+            (_, Some(_)) => attrs = attrs.with_inner_size(winit::dpi::LogicalSize::new(MESSAGE_WIDTH, 300.0)),
             (Some((w, h)), _) => attrs = attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h)).with_resizable(false),
             (None, _) => {
                 // --display, else the projector's screen as the settings or the set-up name it, else the main screen.
@@ -1013,7 +1039,7 @@ impl App {
     /// Opens the look editor, or brings it to the front.
     fn open_editor(&mut self, el: &ActiveEventLoop) {
         if let Some(ed) = &self.editor {
-            ed.window.focus_window();
+            ed.focus();
             return;
         }
         let (Some(win), Some(s)) = (&self.win, &self.sandbox) else { return };
@@ -1026,30 +1052,51 @@ impl App {
         }
     }
 
-    /// The notices over the sand, or the start error filling the window, drawn with egui on top of the frame.
+    /// The notices over the sand, or the start error filling the window, and the editor when it is over the sand, drawn
+    /// with egui on top of the frame.
     fn overlay(&mut self) {
         let Some(win) = self.win.as_mut() else { return };
-        let notices = self.sandbox.as_ref().map_or(&[][..], |s| &s.notices[..]);
-        if self.message.is_none() && notices.is_empty() {
+        let mut sandbox = self.sandbox.as_mut();
+        let mut editor = self.editor.as_mut().filter(|e| e.over_sand());
+        if self.message.is_none() && sandbox.as_ref().is_none_or(|s| s.notices.is_empty()) && editor.is_none() {
             return;
         }
         let text = |s: &str, size: f32| egui::RichText::new(s).size(size).color(egui::Color32::WHITE);
         let message = self.message.as_deref();
+        let (mut open, mut used) = (true, 0.0);
         win.egui.run(&win.window, |ui| {
-            let frame = egui::Frame::new().fill(egui::Color32::from_black_alpha(210)).inner_margin(16.0);
-            frame.show(ui, |ui| match message {
-                Some(m) => {
-                    ui.label(text(m, 22.0));
-                    ui.add_space(12.0);
-                    ui.label(text("Press Esc to close. The log has the details.", 16.0));
-                }
-                None => {
-                    for n in notices {
-                        ui.label(text(n, 20.0));
-                    }
-                }
-            });
+            let notices = sandbox.as_deref().map_or(&[][..], |s| &s.notices[..]);
+            if message.is_some() || !notices.is_empty() {
+                let frame = egui::Frame::new().fill(egui::Color32::from_black_alpha(210)).inner_margin(16.0);
+                used = frame
+                    .show(ui, |ui| match message {
+                        Some(m) => {
+                            ui.label(text(m, 22.0));
+                            ui.add_space(12.0);
+                            ui.label(text("Press Esc to close. The log has the details.", 16.0));
+                        }
+                        None => {
+                            for n in notices {
+                                ui.label(text(n, 20.0));
+                            }
+                        }
+                    })
+                    .response
+                    .rect
+                    .height();
+            }
+            if let (Some(e), Some(s)) = (editor.as_deref_mut(), sandbox.as_deref_mut()) {
+                open = e.draw_over_sand(ui, s);
+            }
         });
+        // The start error's window takes the message's height.
+        let now = win.window.inner_size().to_logical::<f32>(win.window.scale_factor()).height;
+        if message.is_some() && used > 0.0 && (used.ceil() - now).abs() > 1.0 {
+            let _ = win.window.request_inner_size(winit::dpi::LogicalSize::new(MESSAGE_WIDTH, used.ceil()));
+        }
+        if !open {
+            self.editor = None;
+        }
         // egui paints its own sRGB colours; the sandbox's state is set back for the next frame.
         unsafe { win.gl.disable(glow::FRAMEBUFFER_SRGB) };
         win.egui.paint(&win.window);
@@ -1108,12 +1155,28 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let Some(win) = self.win.as_ref() else { return };
-        if let Some(ed) = self.editor.as_mut().filter(|ed| ed.window.id() == id) {
-            if ed.event(win, &event) {
-                self.editor.take().expect("open").close();
+        let Some(win) = self.win.as_mut() else { return };
+        if let Some(ed) = self.editor.as_mut() {
+            if ed.window_id() == Some(id) {
+                if ed.event(win, &event) {
+                    self.editor.take().expect("open").close();
+                }
+                return;
             }
-            return;
+            // Over the sand, the editor takes the presses meant for it; releases always reach the sandbox too, so no
+            // key or button stays held.
+            let press = matches!(&event, WindowEvent::MouseInput { state: ElementState::Pressed, .. })
+                || matches!(&event, WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed);
+            if ed.over_sand() {
+                let consumed = win.egui.on_window_event(&win.window, &event).consumed;
+                // egui knows the pointer from its last frame; a click right after arriving is judged where it is now.
+                let c = &win.egui.egui_ctx;
+                let at = self.sandbox.as_ref().and_then(|s| s.pointer).map(|p| egui::pos2(p.0 as f32, p.1 as f32) / c.pixels_per_point());
+                let on_editor = at.and_then(|p| c.layer_id_at(p)).is_some_and(|l| l.order != egui::Order::Background);
+                if press && (consumed || on_editor) {
+                    return;
+                }
+            }
         }
         match event {
             WindowEvent::CloseRequested => el.exit(),
@@ -1147,6 +1210,17 @@ impl ApplicationHandler for App {
                 }
                 if let Some(s) = self.sandbox.as_mut() {
                     s.pointer = Some((position.x, position.y));
+                }
+            }
+            // Left raises the sand under the pointer, right digs it (the fork's SandSculptTool).
+            WindowEvent::MouseInput { state, button, .. } => {
+                let i = match button {
+                    MouseButton::Left => 0,
+                    MouseButton::Right => 1,
+                    _ => return,
+                };
+                if let Some(s) = self.sandbox.as_mut() {
+                    s.sculpt_buttons[i] = state == ElementState::Pressed;
                 }
             }
             WindowEvent::CursorLeft { .. } => {

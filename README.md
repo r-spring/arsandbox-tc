@@ -8,9 +8,11 @@ the projector. It has its own camera code for the Kinect v1 (Xbox 360 Kinect) an
 
 - The sandbox runs: sand colours, contour lines, water, rain and drain keys, colour maps, a settings file and a
   control port for commands.
-- Worlds: 14 looks from the C++ fork, and a look editor in a window of its own for sand colours, water colours and
-  up to eight animation layers (fractals and other patterns) over the sand
-  ([docs/guide/worlds-and-editor.md](docs/guide/worlds-and-editor.md)).
+- Worlds: 14 looks from the C++ fork, and a look editor for sand colours, water colours and up to eight animation
+  layers (fractals and other patterns) over the sand: on top of the sand picture on one screen, in a window of its
+  own with two ([docs/guide/worlds-and-editor.md](docs/guide/worlds-and-editor.md)).
+- Sculpting: hold the left mouse button over the sand to raise it, the right button to dig; on built-in landscapes
+  this stands in for the hands in the sand.
 - The set-up screens find the box and calibrate the projector.
 - Depth comes from a Kinect v1, from a recording, or from built-in landscapes when no camera is plugged in. Other
   depth cameras can be added in one module ([docs/guide/adding-a-sensor.md](docs/guide/adding-a-sensor.md)).
@@ -27,12 +29,12 @@ the projector. It has its own camera code for the Kinect v1 (Xbox 360 Kinect) an
 | `arsandbox-tc --setup` | The set-up: choose the projector's screen, find the box, calibrate the projector. |
 | `arsandbox-tc --send "<command>"` | One command to the running sandbox, such as `waterSpeed 2` or `get colorMode`. |
 | `arsandbox-tc camera` | Checks the Kinect and saves a few depth pictures. |
-| `arsandbox-tc --source synthetic:maui --window 1280x800` | A built-in landscape in a window, without a camera. |
+| `arsandbox-tc --source synthetic:maui` | A built-in landscape, full screen, without a camera. Add `--window 1280x800` for a window. |
 | `arsandbox-tc --help` | Every option. |
 
 Keys: `1` rain everywhere and `2` drain, while held; `R` rain and `F` dry under the mouse pointer, while held; `3` and
 `4` step through the colour maps; `PageUp` and `PageDown` step through the worlds; `E` opens the look editor; `Esc`
-quits.
+quits. Mouse: the left button raises the sand under the pointer and the right button digs it, while held.
 
 Settings are in `sandbox.toml` in `~/.config/arsandbox` (Linux) or `%APPDATA%\arsandbox` (Windows). The file is
 optional; each setting it leaves out keeps its default. The log, `arsandbox-tc.log`, is in the same folder.

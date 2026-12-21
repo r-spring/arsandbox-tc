@@ -22,12 +22,21 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowLevel};
 
-/// Dropped in this order: the window goes last, after the GL surface on it.
+/// The editor's width in points; its height follows what it shows, up to most of the screen.
+const WIDTH: f32 = 480.0;
+
 pub(super) struct Editor {
-    egui: egui_glow::EguiGlow,
     form: Form,
+    /// None: drawn over the sand in the sandbox's window, as one screen cannot keep a window of its own on top
+    /// (Wayland lets no program do that).
+    own: Option<Own>,
+}
+
+/// Dropped in this order: the window goes last, after the GL surface on it.
+struct Own {
+    egui: egui_glow::EguiGlow,
     surface: Surface<WindowSurface>,
-    pub(super) window: Window,
+    window: Window,
 }
 
 /// What the editor remembers between frames.
@@ -55,11 +64,71 @@ fn blend_text(b: Blend) -> (&'static str, &'static str) {
 }
 
 impl Editor {
-    /// Opens the editor's window on the sandbox's own GL context, so both draw with the same textures.
+    /// Over the sand when the sandbox fills the only screen, else in a window of its own.
     pub(super) fn open(el: &ActiveEventLoop, win: &Win, s: &Sandbox) -> Result<Editor, String> {
+        let mut form = Form::default();
+        form.shown(s);
+        form.reload_animations(s);
+        let own = match win.window.fullscreen().is_some() && el.available_monitors().count() < 2 {
+            true => None,
+            false => Some(Own::open(el, win)?),
+        };
+        Ok(Editor { form, own })
+    }
+
+    pub(super) fn window_id(&self) -> Option<winit::window::WindowId> {
+        self.own.as_ref().map(|o| o.window.id())
+    }
+
+    pub(super) fn focus(&self) {
+        if let Some(o) = &self.own {
+            o.window.focus_window();
+        }
+    }
+
+    pub(super) fn over_sand(&self) -> bool {
+        self.own.is_none()
+    }
+
+    /// Draws the editor over the sand, inside the sandbox's frame; false when it was closed.
+    pub(super) fn draw_over_sand(&mut self, ui: &mut Ui, s: &mut Sandbox) -> bool {
+        let mut open = true;
+        // As tall as what it shows, up to the screen less its title bar and margins; scrolls beyond that.
+        let tall = ui.ctx().content_rect().height() - 90.0;
+        egui::Window::new("Look editor").open(&mut open).default_pos([16.0, 16.0]).auto_sized().show(ui.ctx(), |ui| {
+            ui.set_max_width(WIDTH);
+            egui::ScrollArea::vertical().max_height(tall).show(ui, |ui| self.form.show(ui, s));
+        });
+        open
+    }
+
+    /// Handles one event of the editor's own window; true when it is to close.
+    pub(super) fn event(&mut self, win: &Win, event: &WindowEvent) -> bool {
+        self.own.as_mut().is_some_and(|o| o.event(win, event))
+    }
+
+    /// Draws the editor's own window, if it has one.
+    pub(super) fn draw(&mut self, win: &Win, s: &mut Sandbox) {
+        if let Some(o) = self.own.as_mut() {
+            o.draw(win, s, &mut self.form);
+        }
+    }
+
+    /// Frees the editor's GL objects; the sandbox's context is current.
+    pub(super) fn close(self) {
+        if let Some(mut o) = self.own {
+            o.egui.destroy();
+        }
+    }
+}
+
+impl Own {
+    /// Opens the editor's window on the sandbox's own GL context, so both draw with the same textures.
+    fn open(el: &ActiveEventLoop, win: &Win) -> Result<Own, String> {
         let attrs = Window::default_attributes()
             .with_title("AR Sandbox TC: look editor")
-            .with_inner_size(winit::dpi::LogicalSize::new(480.0, 820.0))
+            .with_inner_size(winit::dpi::LogicalSize::new(WIDTH, 600.0))
+            .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop);
         let window = glutin_winit::finalize_window(el, attrs, &win.config).map_err(|e| format!("The editor window cannot open: {e}"))?;
         let surface_attrs = window.build_surface_attributes(SurfaceAttributesBuilder::new()).map_err(|e| e.to_string())?;
@@ -67,14 +136,10 @@ impl Editor {
         win.context.make_current(&surface).map_err(|e| e.to_string())?;
         let egui = egui_glow::EguiGlow::new(el, win.gl.clone(), None, Some(window.scale_factor() as f32), false);
         win.context.make_current(&win.surface).map_err(|e| e.to_string())?;
-        let mut form = Form::default();
-        form.shown(s);
-        form.reload_animations(s);
-        Ok(Editor { egui, form, surface, window })
+        Ok(Own { egui, surface, window })
     }
 
-    /// Handles one event of the editor's window; true when it is to close.
-    pub(super) fn event(&mut self, win: &Win, event: &WindowEvent) -> bool {
+    fn event(&mut self, win: &Win, event: &WindowEvent) -> bool {
         match event {
             WindowEvent::CloseRequested => return true,
             WindowEvent::Resized(size) => {
@@ -89,7 +154,7 @@ impl Editor {
     }
 
     /// Draws the editor into its window, then makes the sandbox's window current again.
-    pub(super) fn draw(&mut self, win: &Win, s: &mut Sandbox) {
+    fn draw(&mut self, win: &Win, s: &mut Sandbox, form: &mut Form) {
         if let Err(e) = win.context.make_current(&self.surface) {
             crate::log::warn(&format!("Cannot draw the editor: {e}"));
             return;
@@ -106,9 +171,18 @@ impl Editor {
             gl.clear_color(0.1, 0.1, 0.1, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
         }
-        let form = &mut self.form;
-        self.egui.run(&self.window, |ui| form.show(ui, s));
+        let mut content = 0.0;
+        self.egui.run(&self.window, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| content = egui::ScrollArea::vertical().show(ui, |ui| form.show(ui, s)).content_size.y);
+        });
         self.egui.paint(&self.window);
+        // The window's height follows the content (and the panel's margins), up to most of its screen.
+        let screen = self.window.current_monitor().map_or(f32::MAX, |m| m.size().to_logical::<f32>(m.scale_factor()).height * 0.85);
+        let want = (content + 2.0 * 8.0).min(screen).ceil();
+        let now = self.window.inner_size().to_logical::<f32>(self.window.scale_factor()).height;
+        if (want - now).abs() > 1.0 {
+            let _ = self.window.request_inner_size(winit::dpi::LogicalSize::new(WIDTH, want));
+        }
         if let Err(e) = self.surface.swap_buffers(&win.context) {
             crate::log::warn(&format!("Cannot show the editor: {e}"));
         }
@@ -126,11 +200,6 @@ impl Editor {
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
         }
     }
-
-    /// Frees the editor's GL objects; the sandbox's context is current.
-    pub(super) fn close(mut self) {
-        self.egui.destroy();
-    }
 }
 
 impl Form {
@@ -147,17 +216,13 @@ impl Form {
     }
 
     fn show(&mut self, ui: &mut Ui, s: &mut Sandbox) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                self.world(ui, s);
-                ui.separator();
-                self.colors(ui, s);
-                ui.separator();
-                self.water(ui, s);
-                ui.separator();
-                self.layers(ui, s);
-            });
-        });
+        self.world(ui, s);
+        ui.separator();
+        self.colors(ui, s);
+        ui.separator();
+        self.water(ui, s);
+        ui.separator();
+        self.layers(ui, s);
     }
 
     fn world(&mut self, ui: &mut Ui, s: &mut Sandbox) {
@@ -303,6 +368,18 @@ impl Form {
         let mut opacity = s.settings.water_opacity;
         if ui.add(Slider::new(&mut opacity, 0.1..=20.0).logarithmic(true).text("Depth that hides the sand (per cm)")).changed() {
             let _ = s.set("waterOpacity", &opacity.to_string());
+        }
+        let k = &s.settings;
+        let keys = format!(
+            "Hold {} for rain everywhere, {} to drain it. Hold {} for rain under the mouse, {} to dry there.",
+            k.key_rain, k.key_drain, k.key_rain_at_pointer, k.key_dry_at_pointer
+        );
+        ui.label(RichText::new(keys).weak());
+        ui.label(RichText::new("Hold the left mouse button over the sand to raise it, the right button to dig.").weak());
+        if let Some(c) = s.sculpt.as_mut().filter(|c| c.active()) {
+            if ui.button("Undo the sculpting").clicked() {
+                c.clear();
+            }
         }
     }
 

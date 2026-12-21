@@ -12,9 +12,10 @@ up to eight **animation layers** moving over the sand. The sandbox comes with 14
 
 ## The look editor
 
-Press `E` while the sandbox runs (or start it with `arsandbox-tc --editor`). The editor opens in a window of its own
-and stays in front; every change shows on the sand at once. Close the window when you are done; the sandbox keeps
-running.
+Press `E` while the sandbox runs (or start it with `arsandbox-tc --editor`). Every change shows on the sand at once.
+When the sandbox fills the only screen, the editor opens on top of the sand picture: drag it by its title, fold it
+with the arrow, close it with the cross. With a second screen (or a sandbox started with `--window`) it opens in a
+window of its own, as tall as what it shows. Close it when you are done; the sandbox keeps running.
 
 - **World**: choose a world, or step with Previous and Next. To keep what the sand shows now, type a name (and a
   label, the name people see) and press Save world.
@@ -22,7 +23,11 @@ running.
   sand at that height gets. Click a colour to change it, drag a height to move it, add or remove rows. Changed colours
   are kept when you save the world, as a colour map of the same name.
 - **Contour lines**: on or off, and how far apart.
-- **Water**: its colour, the colour of its glints, and how deep water must be to hide the sand.
+- **Water**: its colour, the colour of its glints, and how deep water must be to hide the sand. The editor lists the
+  water keys: `1` rain everywhere and `2` drain, `R` rain and `F` dry under the mouse, all while held.
+- **Sculpting**: hold the left mouse button over the sand to raise it, the right button to dig. Undo the sculpting
+  smooths it all away. The sculpted sand is shown, rained on and animated like real sand, on a camera too; it is not
+  kept when the sandbox stops.
 - **Animation layers**: add a layer, choose its animation, and set:
   - **Blend**: how it goes over the sand. Add light and Screen make it glow, Replace paints over the sand, Darken
     shades it, Portal shows the pattern only in its bright parts, Soft light tints the sand, and Warp colours bends
