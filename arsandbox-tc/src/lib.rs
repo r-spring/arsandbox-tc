@@ -16,6 +16,7 @@ pub mod geom;
 pub mod gl;
 pub mod layers;
 pub mod log;
+pub mod pad;
 pub mod picture;
 pub mod platform;
 pub mod sculpt;

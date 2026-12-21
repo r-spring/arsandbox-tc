@@ -14,6 +14,7 @@ use crate::depth::{self, file::DepthFile, file::FileSource, mark_no_reading, Dep
 use crate::filter::{FilterSettings, FilterThread, FrameFilter};
 use crate::geom::{self, Mat4, Plane, Vec3};
 use crate::gl::glow;
+use crate::pad::Pads;
 use crate::picture::Picture;
 use crate::sculpt::Sculpt;
 use crate::settings::{self, ColorMode, Settings};
@@ -143,25 +144,64 @@ enum KeyAction {
     Editor,
     /// Rain everywhere, drain everywhere, rain at the pointer, dry at the pointer: held.
     Water(usize),
+    /// Raise, dig the sand under the pointer: held.
+    Sculpt(usize),
 }
 
+/// Every action a key, mouse button or controller button can do: its setting, and its name in the editor's Controls.
+const ACTIONS: [(&str, &str, KeyAction); 12] = [
+    ("keyEditor", "Show or hide the editor", KeyAction::Editor),
+    ("keyNextWorld", "Next world", KeyAction::World(1)),
+    ("keyPreviousWorld", "Previous world", KeyAction::World(-1)),
+    ("keyNextColorMap", "Next sand colours", KeyAction::ColorMap(1)),
+    ("keyPreviousColorMap", "Previous sand colours", KeyAction::ColorMap(-1)),
+    ("keyRain", "Rain everywhere (held)", KeyAction::Water(0)),
+    ("keyDrain", "Drain everywhere (held)", KeyAction::Water(1)),
+    ("keyRainAtPointer", "Rain under the pointer (held)", KeyAction::Water(2)),
+    ("keyDryAtPointer", "Dry under the pointer (held)", KeyAction::Water(3)),
+    ("keyRaiseSand", "Raise the sand under the pointer (held)", KeyAction::Sculpt(0)),
+    ("keyDigSand", "Dig the sand under the pointer (held)", KeyAction::Sculpt(1)),
+    ("keyQuit", "Quit", KeyAction::Quit),
+];
+
+/// The inputs in a control setting's list, such as `E, MouseMiddle, Pad button 3`.
+fn bindings(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').map(str::trim).filter(|b| !b.is_empty())
+}
+
+/// Reads a control setting's string directly, avoiding `Settings::get`'s full TOML round-trip per input event.
+fn action_value<'a>(s: &'a Settings, setting: &str) -> &'a str {
+    match setting {
+        "keyEditor" => &s.key_editor,
+        "keyNextWorld" => &s.key_next_world,
+        "keyPreviousWorld" => &s.key_previous_world,
+        "keyNextColorMap" => &s.key_next_color_map,
+        "keyPreviousColorMap" => &s.key_previous_color_map,
+        "keyRain" => &s.key_rain,
+        "keyDrain" => &s.key_drain,
+        "keyRainAtPointer" => &s.key_rain_at_pointer,
+        "keyDryAtPointer" => &s.key_dry_at_pointer,
+        "keyRaiseSand" => &s.key_raise_sand,
+        "keyDigSand" => &s.key_dig_sand,
+        "keyQuit" => &s.key_quit,
+        _ => "",
+    }
+}
+
+/// What the key, mouse button or controller button of this name does.
 fn key_action(s: &Settings, name: &str) -> Option<KeyAction> {
-    let is = |k: &str| k.eq_ignore_ascii_case(name);
-    let water = [&s.key_rain, &s.key_drain, &s.key_rain_at_pointer, &s.key_dry_at_pointer];
-    if is(&s.key_quit) {
-        Some(KeyAction::Quit)
-    } else if is(&s.key_previous_color_map) {
-        Some(KeyAction::ColorMap(-1))
-    } else if is(&s.key_next_color_map) {
-        Some(KeyAction::ColorMap(1))
-    } else if is(&s.key_previous_world) {
-        Some(KeyAction::World(-1))
-    } else if is(&s.key_next_world) {
-        Some(KeyAction::World(1))
-    } else if is(&s.key_editor) {
-        Some(KeyAction::Editor)
-    } else {
-        water.iter().position(|k| is(k)).map(KeyAction::Water)
+    ACTIONS.iter().find(|(setting, ..)| bindings(action_value(s, setting)).any(|b| b.eq_ignore_ascii_case(name))).map(|a| a.2)
+}
+
+/// A mouse button's name as the control settings write it.
+fn mouse_name(b: MouseButton) -> std::borrow::Cow<'static, str> {
+    match b {
+        MouseButton::Left => std::borrow::Cow::Borrowed("MouseLeft"),
+        MouseButton::Right => std::borrow::Cow::Borrowed("MouseRight"),
+        MouseButton::Middle => std::borrow::Cow::Borrowed("MouseMiddle"),
+        MouseButton::Back => std::borrow::Cow::Borrowed("MouseBack"),
+        MouseButton::Forward => std::borrow::Cow::Borrowed("MouseForward"),
+        MouseButton::Other(n) => std::borrow::Cow::Owned(format!("Mouse{n}")),
     }
 }
 
@@ -224,6 +264,8 @@ struct Sandbox {
     /// The settings in use: the file's, then changed by commands.
     settings: Settings,
     settings_dir: PathBuf,
+    /// `sandbox.toml`, where the editor saves the controls.
+    settings_file: PathBuf,
     layout: BoxLayout,
     color_maps: Vec<String>,
     color_map_index: usize,
@@ -468,6 +510,7 @@ impl Sandbox {
             terrain,
             settings: s.clone(),
             settings_dir: dir.clone(),
+            settings_file: opts.settings_file(),
             layout,
             color_maps,
             color_map_index,
@@ -976,6 +1019,8 @@ struct App {
     /// Shown with the sandbox's notices once it runs: the settings file's problems, a missing projector screen.
     start_notices: Vec<String>,
     editor: Option<editor::Editor>,
+    /// Controllers and arcade buttons; none in test runs.
+    pads: Option<Pads>,
 }
 
 /// The start error's window, in points; its height follows the message.
@@ -1082,15 +1127,15 @@ impl App {
         }
         self.win = Some(win);
         if self.opts.editor {
-            self.open_editor(el);
+            self.toggle_editor(el);
         }
         Ok(())
     }
 
-    /// Opens the look editor, or brings it to the front.
-    fn open_editor(&mut self, el: &ActiveEventLoop) {
-        if let Some(ed) = &self.editor {
-            ed.focus();
+    /// Opens the look editor, or closes it when it is open.
+    fn toggle_editor(&mut self, el: &ActiveEventLoop) {
+        if let Some(ed) = self.editor.take() {
+            ed.close();
             return;
         }
         let (Some(win), Some(s)) = (&self.win, &self.sandbox) else { return };
@@ -1201,6 +1246,37 @@ impl App {
     }
 }
 
+impl App {
+    /// A key, mouse button or controller button pressed or let go: for the editor when it waits for one to bind,
+    /// else what the control settings bind it to.
+    fn input(&mut self, el: &ActiveEventLoop, name: &str, pressed: bool) {
+        if let (true, Some(ed), Some(s)) = (pressed, self.editor.as_mut(), self.sandbox.as_mut()) {
+            if ed.capture(name, s) {
+                return;
+            }
+        }
+        let Some(s) = self.sandbox.as_mut() else {
+            if pressed && name == "Escape" {
+                el.exit();
+            }
+            return;
+        };
+        match key_action(&s.settings, name) {
+            Some(KeyAction::Quit) if pressed => el.exit(),
+            Some(KeyAction::ColorMap(d)) if pressed => s.step_color_map(d),
+            Some(KeyAction::World(d)) if pressed => {
+                if let Err(e) = s.step_world(d) {
+                    log::warn(&e);
+                }
+            }
+            Some(KeyAction::Editor) if pressed => self.toggle_editor(el),
+            Some(KeyAction::Water(k)) => s.water_key(k, pressed),
+            Some(KeyAction::Sculpt(k)) => s.sculpt_buttons[k] = pressed,
+            _ => {}
+        }
+    }
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.win.is_none() {
@@ -1215,23 +1291,34 @@ impl ApplicationHandler for App {
         let Some(win) = self.win.as_mut() else { return };
         if let Some(ed) = self.editor.as_mut() {
             if ed.window_id() == Some(id) {
-                if ed.event(win, &event) {
+                let (close, consumed) = ed.event(win, &event);
+                if close {
                     self.editor.take().expect("open").close();
+                }
+                // Keys the editor's own window does not take (no text box has them) work there as on the sand.
+                if let WindowEvent::KeyboardInput { event, .. } = &event {
+                    let pressed = event.state == ElementState::Pressed;
+                    if let Some(name) = key_name(&event.logical_key).filter(|_| !event.repeat && !(pressed && consumed)) {
+                        self.input(el, &name, pressed);
+                    }
                 }
                 return;
             }
-            // Over the sand, the editor takes the presses meant for it; releases always reach the sandbox too, so no
-            // key or button stays held.
-            let press = matches!(&event, WindowEvent::MouseInput { state: ElementState::Pressed, .. })
-                || matches!(&event, WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed);
+            // Over the sand, the editor takes the presses meant for it: clicks on it, keys while a text box has them.
+            // Releases always reach the sandbox too, so no key or button stays held.
             if ed.over_sand() && !matches!(&event, WindowEvent::RedrawRequested) {
                 let egui = win.egui.get_or_insert_with(|| egui_glow::EguiGlow::new(el, win.gl.clone(), None, Some(win.window.scale_factor() as f32), false));
                 let consumed = egui.on_window_event(&win.window, &event).consumed;
-                // egui knows the pointer from its last frame; a click right after arriving is judged where it is now.
+                // A click is judged where the pointer is now: egui knows it only from its last frame.
                 let c = &egui.egui_ctx;
                 let at = self.sandbox.as_ref().and_then(|s| s.pointer).map(|p| egui::pos2(p.0 as f32, p.1 as f32) / c.pixels_per_point());
                 let on_editor = at.and_then(|p| c.layer_id_at(p)).is_some_and(|l| l.order != egui::Order::Background);
-                if press && (consumed || on_editor) {
+                let taken = match &event {
+                    WindowEvent::MouseInput { state: ElementState::Pressed, .. } => on_editor,
+                    WindowEvent::KeyboardInput { event, .. } => event.state == ElementState::Pressed && consumed,
+                    _ => false,
+                };
+                if taken {
                     return;
                 }
             }
@@ -1239,25 +1326,8 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
-                let pressed = event.state == ElementState::Pressed;
-                let Some(name) = key_name(&event.logical_key) else { return };
-                let Some(s) = self.sandbox.as_mut() else {
-                    if pressed && name == "Escape" {
-                        el.exit();
-                    }
-                    return;
-                };
-                match key_action(&s.settings, &name) {
-                    Some(KeyAction::Quit) if pressed => el.exit(),
-                    Some(KeyAction::ColorMap(d)) if pressed => s.step_color_map(d),
-                    Some(KeyAction::World(d)) if pressed => {
-                        if let Err(e) = s.step_world(d) {
-                            log::warn(&e);
-                        }
-                    }
-                    Some(KeyAction::Editor) if pressed => self.open_editor(el),
-                    Some(KeyAction::Water(k)) => s.water_key(k, pressed),
-                    _ => {}
+                if let Some(name) = key_name(&event.logical_key) {
+                    self.input(el, &name, event.state == ElementState::Pressed);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1270,17 +1340,7 @@ impl ApplicationHandler for App {
                     s.pointer = Some((position.x, position.y));
                 }
             }
-            // Left raises the sand under the pointer, right digs it (the fork's SandSculptTool).
-            WindowEvent::MouseInput { state, button, .. } => {
-                let i = match button {
-                    MouseButton::Left => 0,
-                    MouseButton::Right => 1,
-                    _ => return,
-                };
-                if let Some(s) = self.sandbox.as_mut() {
-                    s.sculpt_buttons[i] = state == ElementState::Pressed;
-                }
-            }
+            WindowEvent::MouseInput { state, button, .. } => self.input(el, &mouse_name(button), state == ElementState::Pressed),
             WindowEvent::CursorLeft { .. } => {
                 if let Some(s) = self.sandbox.as_mut() {
                     s.pointer = None;
@@ -1304,12 +1364,15 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
-        let Some(win) = &self.win else { return };
-        // Do not burn CPU redrawing a static start-error window waiting for Esc.
-        if self.sandbox.is_none() {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // Do not burn CPU polling controllers or redrawing a static start-error window waiting for Esc.
+        if self.win.is_none() || self.sandbox.is_none() {
             return;
         }
+        for (name, pressed) in self.pads.as_mut().map(Pads::events).unwrap_or_default() {
+            self.input(el, &name, pressed);
+        }
+        let Some(win) = &self.win else { return };
         let idle = self.last_move.elapsed().as_secs_f64() > self.settings.pointer_hide_seconds;
         if idle && !self.pointer_hidden && self.message.is_none() {
             win.window.set_cursor_visible(false);
@@ -1360,7 +1423,8 @@ pub fn run(opts: Options) -> Result<(), String> {
     };
     let _screen = (!opts.test_run() && message.is_none()).then(platform::keep_screen_on);
     let el = EventLoop::new().map_err(|e| format!("Cannot open a window on this display: {e}"))?;
-    let mut app = App { opts, settings, port, requests: Vec::new(), win: None, sandbox: None, message, error: None, last_move: Instant::now(), pointer_hidden: false, start_notices, editor: None };
+    let pads = (!opts.test_run()).then(Pads::start);
+    let mut app = App { opts, settings, port, requests: Vec::new(), win: None, sandbox: None, message, error: None, last_move: Instant::now(), pointer_hidden: false, start_notices, editor: None, pads };
     el.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.error {
         Some(e) => Err(e),
@@ -1403,8 +1467,14 @@ mod tests {
         assert_eq!(key_action(&s, "r"), Some(KeyAction::Water(2)));
         assert_eq!(key_action(&s, "4"), Some(KeyAction::ColorMap(1)));
         assert_eq!(key_action(&s, "x"), None);
+        assert_eq!((key_action(&s, "MouseMiddle"), key_action(&s, "MouseLeft")), (Some(KeyAction::Editor), Some(KeyAction::Sculpt(0))));
         s.set("keyRain", "Space").unwrap();
         assert_eq!((key_action(&s, "Space"), key_action(&s, "1")), (Some(KeyAction::Water(0)), None));
+        s.set("keyNextWorld", " PageDown ,Pad button 3, MouseForward").unwrap();
+        assert_eq!(key_action(&s, "pad button 3"), Some(KeyAction::World(1)), "any of the list, case ignored");
+        assert_eq!(key_action(&s, "MouseForward"), Some(KeyAction::World(1)));
+        // Every action's setting exists, so the editor can show and save it.
+        assert!(ACTIONS.iter().all(|(setting, ..)| s.get(setting).is_ok()));
         assert_eq!(key_name(&Key::Named(winit::keyboard::NamedKey::Space)).as_deref(), Some("Space"));
     }
 
