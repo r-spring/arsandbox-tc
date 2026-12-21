@@ -1,84 +1,129 @@
 /***********************************************************************
 FlowNoise.fs
-Date: 2026-07-15
-Terrain-reactive flow-noise advection field, authored for the "warp"
-blend mode: dye from the adapter noise channel is marched along a
-rotating noise-driven direction field, producing anisotropic streaks
-whose gradients bend the elevation colormap lookup (mode 6).
-Technique note: flow-field advection after Perlin & Neyret's "Flow
-Noise" (SIGGRAPH 2001), a staple of Shadertoy flow shaders; this code
-is an original AR-Sandbox implementation — no Shadertoy source is
-copied or adapted.
+Date: 2026-12-21
+Flowing streamlines over the sand. Sparks of colour light up for a few
+seconds and pour dye into a velocity field; the dye draws streamlines
+that bend, pulse and fade. The field runs downhill (so streams gather
+in the valleys and thin on the peaks), swirls on slowly turning curl
+noise, and follows the water where it flows.
+Technique: feedback advection. The layer's previous picture (iChannel3)
+is carried one step along the field each frame and fades; new sparks
+are added on top. Original code for AR-Sandbox (GPL 2 or later).
 ***********************************************************************/
 
-float fnHash(vec2 p)
-{
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
-}
-
-float fnNoise(vec2 x)
+/* Smooth value noise from the fixed noise texture: one fetch, four
+   independent fields. */
+vec4 fnNoise(vec2 x)
 {
     vec2 i = floor(x);
     vec2 f = fract(x);
-    f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    float a = fnHash(i);
-    float b = fnHash(i + vec2(1.0, 0.0));
-    float c = fnHash(i + vec2(0.0, 1.0));
-    float d = fnHash(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    f = f * f * (3.0 - 2.0 * f);
+    return texture2D(iChannel0, (i + f + 0.5) / 256.0);
 }
 
-vec2 fnFlowDir(vec2 q, float spin, float t)
+/* Stream function for the swirls: two noise fields blended by a slowly
+   turning angle, so the eddies reshape instead of looping. */
+float fnPotential(vec2 x, vec2 turn)
 {
-    /* Gentle domain sway keeps the field from ever standing still. */
-    q += 0.12 * sin(t * 0.8 + 1.7 * q.yx);
-    float a = 6.2831853 * fnNoise(q * 1.7 + 0.13 * t) - spin;
-    return vec2(cos(a), sin(a));
+    vec4 n = fnNoise(x);
+    return dot(n.xy, turn);
+}
+
+/* Spark colours by height: aqua over the water, mint on the shores,
+   rose on the slopes, violet up high. Their dim tails stay clean teals
+   and purples rather than browns. */
+vec3 fnColour(float h)
+{
+    vec3 c = mix(vec3(0.25, 0.80, 1.00), vec3(0.55, 1.00, 0.85), smoothstep(0.08, 0.24, h));
+    c = mix(c, vec3(1.00, 0.50, 0.75), smoothstep(0.24, 0.38, h));
+    c = mix(c, vec3(0.70, 0.45, 1.00), smoothstep(0.38, 0.65, h));
+    return c;
+}
+
+/* The previous picture read with Catmull-Rom weights (five bilinear taps):
+   moving it a fraction of a pixel every frame then hardly blurs it, so the
+   streamlines stay fine. */
+vec3 fnSharp(vec2 uv)
+{
+    vec2 res = iResolution.xy;
+    vec2 pos = uv * res - 0.5;
+    vec2 f = fract(pos);
+    vec2 c = floor(pos) + 0.5;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 m = (c + w2 / w12) / res;
+    vec2 lo = (c - 1.0) / res;
+    vec2 hi = (c + 2.0) / res;
+    vec3 r = texture2D(iChannel3, vec2(m.x, lo.y)).rgb * (w12.x * w0.y)
+           + texture2D(iChannel3, vec2(lo.x, m.y)).rgb * (w0.x * w12.y)
+           + texture2D(iChannel3, m).rgb * (w12.x * w12.y)
+           + texture2D(iChannel3, vec2(hi.x, m.y)).rgb * (w3.x * w12.y)
+           + texture2D(iChannel3, vec2(m.x, hi.y)).rgb * (w12.x * w3.y);
+    return r / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y);
 }
 
 void mainImage(out vec4 fragColor, in vec2 fragCoord)
 {
-    vec2 p = fragCoord.xy / iResolution.xy;
-    vec2 uv = (2.0 * fragCoord.xy - iResolution.xy) / iResolution.y;
+    vec2 uv = fragCoord.xy / iResolution.xy;
+    vec2 px = 1.0 / iResolution.xy;
+    float t = iTime;
+    float dt = clamp(iTimeDelta, 0.0, 0.1);
 
-    /* iChannel1 defaults to bathymetry; elevation joins the spin phase so
-       flow curls differently over peaks and basins. */
-    float terrain = texture2D(iChannel1, p).r;
+    /* Height and slope. The taps sit on texel corners, so each averages
+       four of the 8-bit heights. */
+    float hR = texture2D(iChannel1, uv + vec2(5.5, 0.5) * px).r;
+    float hL = texture2D(iChannel1, uv + vec2(-5.5, 0.5) * px).r;
+    float hU = texture2D(iChannel1, uv + vec2(0.5, 5.5) * px).r;
+    float hD = texture2D(iChannel1, uv + vec2(0.5, -5.5) * px).r;
+    float e = 0.25 * (hR + hL + hU + hD);
+    vec2 g = vec2(hR - hL, hU - hD) / 11.0;
+    float slope = length(g);
 
-    /* Exhibit pace. */
-    float t = iTime * 0.3;
-    float spin = t + 0.6 * uv.x + 1.8 * terrain;
+    /* Downhill pull, stronger on steeper sand but bounded. It fades out
+       smoothly on flat sand, where the 8-bit heights give the gradient a
+       random direction from one pixel to the next (normalising it there
+       scratched the streams into ladders). */
+    vec2 down = -g / (0.0015 + slope);
 
-    float acc = 0.0;
-    float flow = 0.0;
-    vec2 q = uv;
-    for(int i = 0; i < 32; ++i)
-    {
-        vec2 dir = fnFlowDir(q, spin, t);
-        float h = float(i) / 32.0;
-        float w = 4.0 * h * (1.0 - h);
+    /* Curl of the stream function: swirls without sources or sinks. */
+    float ang = t * 0.083 + 1.3 * fnNoise(vec2(t * 0.021, 77.0)).x;
+    vec2 turn = vec2(cos(ang), sin(ang));
+    vec2 sp = fragCoord.xy / 130.0 + vec2(0.031, -0.023) * t;
+    float c0 = fnPotential(sp, turn);
+    float cx = fnPotential(sp + vec2(0.3, 0.0), turn);
+    float cy = fnPotential(sp + vec2(0.0, 0.3), turn);
+    vec2 curl = vec2(cy - c0, c0 - cx) / 0.3;
 
-        /* Dye: the adapter noise channel (LINEAR, REPEAT) sampled coarse,
-           so filtering smooths it; the march smears it into streaks. */
-        float dye = texture2D(iChannel0, q * 0.35).r;
-        dye *= 0.9 + 0.1 * dot(dir, vec2(0.707));
+    /* Water carries the sparks where it flows. */
+    vec4 water = texture2D(iChannel2, uv);
+    vec2 stream = (water.gb - 0.5) * smoothstep(0.02, 0.08, water.r);
 
-        flow += w * dye;
-        acc += w;
-        q += 0.009 * dir;
-    }
-    flow /= acc;
+    /* Velocity in pixels per second; its strength breathes slowly. */
+    float breath = 0.75 + 0.5 * fnNoise(vec2(t * 0.047, 91.0)).y;
+    vec2 v = (down * 30.0 + curl * 48.0) * breath + stream * 240.0;
 
-    /* Mild final direction shading, then restore the contrast the
-       averaging compressed. */
-    vec2 di = fnFlowDir(q, spin, t);
-    flow *= 0.90 + 0.10 * dot(di, vec2(0.707));
-    float lum = smoothstep(0.34, 0.62, flow);
+    /* Last frame's picture, carried along the field and fading. Fading by
+       subtraction keeps it bright until it ends, rather than lingering dim.
+       Nothing comes in from outside the box. */
+    vec2 from = uv - v * dt * px;
+    float inside = step(0.0, from.x) * step(from.x, 1.0) * step(0.0, from.y) * step(from.y, 1.0);
+    vec3 col = max(fnSharp(from) * inside * exp(-dt / 8.0) - vec3(dt * 0.16), vec3(0.0));
 
-    /* Slow macro mask varies streaming strength softly across the surface
-       instead of gating regions to hard black. */
-    float macro = fnNoise(uv * 0.8 + vec2(0.05, -0.04) * t + terrain);
-    lum *= 0.35 + 0.65 * smoothstep(0.25, 0.75, macro);
+    /* New sparks: sparse specks of fine noise that drift slowly and stay
+       lit for a few seconds, pulsing, so brighter beads run down each
+       streamline. Fewer on the peaks, none at the box walls. */
+    vec4 s = fnNoise(fragCoord.xy / 5.0 + vec2(0.19, -0.13) * t);
+    float flare = fnNoise(fragCoord.xy / 70.0 + vec2(-0.09, 0.07) * t + 23.0).z;
+    /* Slow pulses, so the beads stay well apart even on slow streams. */
+    float flicker = smoothstep(0.30, 0.80, fnNoise(vec2(t * 0.55 + s.z * 30.0, s.w * 90.0)).x);
+    float rim = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    float spark = smoothstep(0.86, 0.96, s.x) * smoothstep(0.40, 0.72, flare);
+    spark *= (0.5 + 0.5 * flicker) * smoothstep(0.06, 0.12, rim) * (1.0 - 0.6 * smoothstep(0.30, 0.55, e));
+    vec3 hue = fnColour(e + (s.y - 0.5) * 0.08 + (flare - 0.5) * 0.14);
+    col = max(col, hue * spark);
 
-    fragColor = vec4(vec3(lum), 1.0);
+    fragColor = vec4(col, 1.0);
 }

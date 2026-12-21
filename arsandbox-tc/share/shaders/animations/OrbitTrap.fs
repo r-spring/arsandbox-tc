@@ -1,89 +1,84 @@
 /***********************************************************************
 OrbitTrap.fs
-Date: 2026-07-08
-Terrain-reactive orbit-trap filaments from a compact 2D iterative map.
-Technique note: orbit trap approach inspired by Inigo Quilez's published
-articles; this code is an original AR-Sandbox implementation.
+Date: 2026-12-21
+An orbit-trap fractal that grows over the sand like a living web: each
+point's orbit under a fold, an inversion and a small turn is watched for
+passes near a breathing ring and a wandering point, which light pink
+filaments and gold blooms. The map's shift and turn wander on their own
+slow clocks and the plane is warped by drifting noise, so the tendrils
+curl, regrow and retract rather than drift as rigid shapes. Height
+nudges the map, the slope bends it, and the web gathers in the low
+ground and thins on the peaks. Filaments finer than a pixel fade out
+instead of aliasing into moire.
+Technique note: orbit traps as described in Inigo Quilez's published
+articles; this code is an original AR Sandbox TC implementation, under
+the GNU General Public License, version 2 or later.
 ***********************************************************************/
 
-mat2 otRot(float a)
+/* Smooth value noise from the noise texture: one fetch, four independent channels. */
+vec4 otNoise4(vec2 p)
 {
-    float s = sin(a);
-    float c = cos(a);
-    return mat2(c, -s, s, c);
-}
-
-float otHashNoise(vec2 uv)
-{
-    return texture2D(iChannel0, fract(uv)).r;
-}
-
-vec3 otPalette(float glow, float phase, float terrain)
-{
-    vec3 black = vec3(0.004, 0.002, 0.012);
-    vec3 magenta = vec3(1.000, 0.060, 0.780);
-    vec3 amber = vec3(1.000, 0.610, 0.050);
-    vec3 electric = vec3(0.180, 0.920, 1.000);
-
-    vec3 hot = mix(magenta, amber, smoothstep(0.15, 0.95, phase));
-    hot = mix(hot, electric, smoothstep(0.72, 1.0, terrain) * 0.35);
-    return mix(black, hot, glow);
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return texture(iChannel0, (i + f + 0.5) / 256.0);
 }
 
 void mainImage(out vec4 fragColor, in vec2 fragCoord)
 {
     vec2 uv = fragCoord.xy / iResolution.xy;
     vec2 p = (2.0 * fragCoord.xy - iResolution.xy) / iResolution.y;
+    float t = iTime;
 
-    float terrain = texture2D(iChannel1, uv).r;
-    float terrainX = texture2D(iChannel1, uv + vec2(0.005, 0.0)).r;
-    float terrainY = texture2D(iChannel1, uv + vec2(0.0, 0.005)).r;
-    float ridge = length(vec2(terrainX - terrain, terrainY - terrain));
+    float e = texture(iChannel1, uv).r;
+    vec2 o = 8.0 / iResolution.xy;
+    vec2 g = vec2(texture(iChannel1, uv + vec2(o.x, 0.0)).r - texture(iChannel1, uv - vec2(o.x, 0.0)).r,
+                  texture(iChannel1, uv + vec2(0.0, o.y)).r - texture(iChannel1, uv - vec2(0.0, o.y)).r);
 
-    vec2 mouseUv = iMouse.xy / max(iResolution.xy, vec2(1.0));
-    vec2 mouseDrift = (mouseUv - 0.5) * 0.28;
+    /* Slow states on incommensurate clocks: noise in time, so nothing loops or ticks. */
+    vec4 s1 = otNoise4(vec2(t * 0.061, 2.5));
+    vec4 s2 = otNoise4(vec2(t * 0.023, 8.5));
 
-    float time = iTime * 0.10;
-    vec2 z = otRot(time * 0.7) * (p * (1.35 + terrain * 0.22));
-    z += vec2(sin(time * 1.7), cos(time * 1.3)) * 0.18 + mouseDrift;
-    z += (terrain - 0.5) * vec2(0.45, -0.32);
+    /* The plane breathes, turns unevenly, is warped by drifting noise and bent down the slope
+       (saturated, so the box's steep walls cannot fling it about). */
+    float turn = t * 0.02 + 2.5 * s2.r;
+    mat2 r = mat2(cos(turn), sin(turn), -sin(turn), cos(turn));
+    float zoom = 0.70 + 0.18 * s1.g + 0.20 * e;
+    vec2 w = otNoise4(p * 0.8 + vec2(t * 0.045, -t * 0.033)).rg - 0.5;
+    float gl = length(g);
+    vec2 z = r * p * zoom + w * 0.25 - g / (0.02 + gl) * min(gl, 0.03) * 4.0;
+    float span = zoom * 2.0 / iResolution.y; // one pixel, measured in the orbit's plane
 
-    float h = 0.040 + terrain * 0.045 + ridge * 0.62;
-    float k = 1.15 + 0.52 * sin(time * 0.9) + terrain * 0.70;
-    float minPoint = 10.0;
-    float minLine = 10.0;
-    float accum = 0.0;
-    float phase = 0.0;
+    /* Fold into one quadrant, invert in the unit circle, turn a little and shift: the shift and the
+       turn wander, and height nudges the shift, so the web regrows differently over the sand. */
+    vec2 c = vec2(-0.80, -0.56) + 0.16 * (vec2(s2.g, s1.b) - 0.5) + vec2(0.05, -0.08) * e;
+    float spin = 0.22 + 0.22 * s2.b;
+    mat2 sr = mat2(cos(spin), sin(spin), -sin(spin), cos(spin));
 
-    for(int i = 0; i < 40; ++i)
+    /* Traps: a breathing ring and a wandering point. Each pass of the orbit near one lights a curve;
+       a curve thinner than about a pixel fades out, so nothing aliases. */
+    float ringR = 0.55 + 0.30 * s2.a;
+    vec2 trapP = vec2(0.35, 0.25) + 0.5 * (vec2(s1.a, s2.r) - 0.5);
+    vec3 col = vec3(0.0);
+    float wgt = 1.0;
+    for(int i = 0; i < 8; ++i)
     {
-        vec2 oldZ = z;
-        float ax = clamp(k * z.x, -1.22, 1.22);
-        float ay = clamp(k * z.y, -1.22, 1.22);
-
-        z.x = oldZ.x - h * sin(oldZ.y + tan(ay)) + 0.012 * cos(float(i) * 0.37 + time);
-        z.y = oldZ.y - h * sin(oldZ.x + tan(ax)) + 0.012 * sin(float(i) * 0.31 - time);
-        z = otRot(0.018 + terrain * 0.010) * z;
-
-        float dPoint = length(z - vec2(0.24 * sin(time), 0.18 * cos(time * 1.4)));
-        float dLine = abs(z.x + 0.42 * sin(z.y * 2.1 + time));
-        float dRing = abs(length(z) - (0.46 + terrain * 0.18));
-
-        minPoint = min(minPoint, dPoint);
-        minLine = min(minLine, min(dLine, dRing));
-        accum += 0.020 / (0.055 + dPoint + dLine);
-        phase += otHashNoise(z * 0.08 + vec2(float(i) * 0.013, time * 0.04)) * 0.006;
+        float m = max(dot(z, z), 1.0e-4);
+        z = sr * (abs(z) / m) + c;
+        span /= m;
+        float ring = exp(-26.0 * abs(length(z) - ringR)) * smoothstep(0.07, 0.02, span);
+        float point = exp(-7.0 * length(z - trapP)) * smoothstep(0.20, 0.06, span);
+        float fi = float(i);
+        vec3 pink = mix(vec3(1.0, 0.12, 0.55), vec3(0.72, 0.20, 1.0), 0.5 + 0.5 * sin(fi * 0.9 + 5.0 * s1.r + e * 4.0));
+        vec3 gold = mix(vec3(1.0, 0.48, 0.06), vec3(1.0, 0.84, 0.40), 0.5 + 0.5 * sin(fi * 1.3 + 4.0 * s2.r));
+        col += (pink * ring * 0.9 + gold * point * point * 1.6) * wgt;
+        wgt *= 0.74;
     }
 
-    float pointGlow = exp(-18.0 * minPoint);
-    float lineGlow = exp(-28.0 * minLine);
-    float thread = clamp(pointGlow * 0.90 + lineGlow * 1.25 + accum * 0.075, 0.0, 1.0);
-    float darkGate = smoothstep(0.08, 0.64, thread);
-
-    vec3 col = otPalette(darkGate, fract(phase + minPoint * 2.6 + iTime * 0.035), terrain);
-    col *= 0.35 + 1.75 * thread;
-    col += vec3(1.0, 0.20, 0.82) * pow(lineGlow, 2.0) * (0.50 + terrain);
-    col += vec3(1.0, 0.72, 0.08) * pow(pointGlow, 2.0) * (0.35 + ridge * 4.0);
+    /* The web gathers in patches that wax and wane, more in the low ground, thinner on the peaks. */
+    vec4 pn = otNoise4(p * 1.1 + vec2(-t * 0.021, t * 0.017) + w * 0.8);
+    col *= 0.12 + 0.88 * smoothstep(0.25, 0.70, pn.b + 0.5 * (0.32 - e) + 0.15 * s1.g);
+    col = col / (1.0 + 0.3 * col); // soft shoulder: crowded filaments glow, never clip flat
 
     fragColor = vec4(col, 1.0);
 }

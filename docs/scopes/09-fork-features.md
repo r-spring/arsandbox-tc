@@ -79,7 +79,9 @@ Creature art of our own (owner, 2026-12-21): the fork's sprite sheet is not used
 in all: whale swimming and attacking, squid idle, attacking and dying (8 frames each), green and blue fish, dark and
 brown ray, crab and turtle (3 each), gull (4). Drawn for TC, with the drawings and the script that builds the sheet
 in the repository under its licence. TC reads the sheet's layout file instead of tables compiled into the program.
-Until the art is done, the creatures are the shader's drawn silhouettes, its path from before the sprites.
+Until the art is done, the creatures are the shader's drawn silhouettes, its path from before the sprites. Their
+motion should feel alive, as the owner asks of every animation: bodies bend along their length, speeds ease in and
+out, no two fish move in step.
 
 **Stage 5: hands.** The hand finder with the fork's fist path, the hand tracker, the fist bump with its ring, wave
 bursts (`waveBurst`, key `W`), hand halos (off, as shipped), the hearts gesture (four fists together: the Hearts
@@ -150,6 +152,7 @@ These answer `error not in this version`, as today.
 
 - The fork's sprite art is dropped; TC gets creature art of its own (owner, 2026-12-21).
 - Only open hands make rain (owner, 2026-12-21).
+- Every animation should feel organic, the animation layers first (owner, 2026-12-21).
 
 ## Decisions for the owner
 

@@ -1,93 +1,113 @@
 /***********************************************************************
 WarpMarble.fs
-Date: 2026-07-08
-Domain-warped fbm marble whose luminous veins bend around sculpted terrain.
-Technique note: domain warping approach inspired by Inigo Quilez's
-published articles; this code is an original AR-Sandbox implementation.
+Date: 2026-12-21
+Luminous marble veins in slowly churning stone: noise warped by noise,
+morphing and swelling on unrelated slow clocks. The veins climb with the
+sand, so they bend round its hills and crowd on its slopes; they thicken
+and thin along their length, some fading out while others surface. Water
+polishes them brighter and greener.
+Technique note: layered domain warping, a well-known technique; this code
+is written from scratch for AR Sandbox TC; GNU GPL v2 or later.
 ***********************************************************************/
 
-float wmNoise(vec2 p)
+/* Four independent smooth noises: iChannel0 holds a random value per texel and channel. Interpolated here
+   rather than by the texture unit, whose coarse filter weights step at a fraction of a pixel and would
+   make the veins' anti-aliasing (fwidth) speckle. */
+vec4 wmNoise(vec2 p)
 {
     vec2 i = floor(p);
     vec2 f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-
-    vec2 uv = (i + u + 37.0) / 256.0;
-    return texture2D(iChannel0, uv).r;
+    f = f * f * (3.0 - 2.0 * f);
+    ivec2 c = ivec2(i) & 255;
+    vec4 a = texelFetch(iChannel0, c, 0);
+    vec4 b = texelFetch(iChannel0, (c + ivec2(1, 0)) & 255, 0);
+    vec4 d = texelFetch(iChannel0, (c + ivec2(0, 1)) & 255, 0);
+    vec4 g = texelFetch(iChannel0, (c + ivec2(1, 1)) & 255, 0);
+    return mix(mix(a, b, f.x), mix(d, g, f.x), f.y);
 }
 
-float wmFbm(vec2 p)
+/* A two-component warp, about -1 to 1: three rotated octaves, each component turning between two of the
+   noise's fields by the angles in m (cos, sin pairs), so it morphs without changing its strength. */
+vec2 wmWarp(vec2 p, vec4 m)
 {
-    float v = 0.0;
-    float a = 0.5;
-    mat2 m = mat2(1.62, 1.18, -1.18, 1.62);
-
-    for(int i = 0; i < 5; ++i)
+    vec2 v = vec2(0.0);
+    float a = 1.0;
+    for(int i = 0; i < 3; ++i)
     {
-        v += a * wmNoise(p);
-        p = m * p + vec2(7.13, 3.71);
-        a *= 0.5;
+        vec4 n = wmNoise(p) - 0.5;
+        v += a * vec2(dot(n.xy, m.xy), dot(n.zw, m.zw));
+        p = mat2(1.58, 1.21, -1.21, 1.58) * p + vec2(3.1, 7.7);
+        a *= 0.45;
     }
-
-    return v;
-}
-
-vec2 wmWarp(vec2 p, float t)
-{
-    float x = wmFbm(p + vec2(0.0, t));
-    float y = wmFbm(p + vec2(5.2 - t * 0.41, 1.3 + t * 0.27));
-    return vec2(x, y) * 2.0 - 1.0;
-}
-
-vec3 wmPalette(float vein, float shell, float lift)
-{
-    vec3 darkViolet = vec3(0.015, 0.004, 0.045);
-    vec3 blueInk = vec3(0.030, 0.020, 0.130);
-    vec3 cyan = vec3(0.000, 0.900, 1.000);
-    vec3 violet = vec3(0.730, 0.110, 1.000);
-    vec3 whiteHot = vec3(1.000, 0.940, 0.760);
-
-    vec3 col = mix(darkViolet, blueInk, shell);
-    col = mix(col, violet, smoothstep(0.58, 0.86, vein) * 0.75);
-    col = mix(col, cyan, smoothstep(0.76, 0.97, vein));
-    col = mix(col, whiteHot, smoothstep(0.965, 1.0, vein) * (0.45 + lift));
-    return col;
+    return v * 2.4;
 }
 
 void mainImage(out vec4 fragColor, in vec2 fragCoord)
 {
-    vec2 uv = fragCoord.xy / iResolution.xy;
-    vec2 p = (2.0 * fragCoord.xy - iResolution.xy) / iResolution.y;
-    vec2 mouseUv = iMouse.xy / max(iResolution.xy, vec2(1.0));
-    vec2 mouseCenter = (mouseUv - 0.5) * vec2(iResolution.x / iResolution.y, 1.0);
+    vec2 res = iResolution.xy;
+    vec2 uv = fragCoord / res;
+    vec2 p = (fragCoord - 0.5 * res) / res.y;
+    float t = iTime;
 
-    float terrain = texture2D(iChannel1, uv).r;
-    float terrainN = texture2D(iChannel1, uv + vec2(0.004, 0.0)).r;
-    float terrainE = texture2D(iChannel1, uv + vec2(0.0, 0.004)).r;
-    vec2 slope = vec2(terrainN - terrain, terrainE - terrain);
+    /* The sand, from four samples 6.5 px off diagonally: each lands between four texels, so the 8-bit
+       heights come out smoothed (veins following raw terraces would jump). Height and slope per unit of p. */
+    vec2 o = 6.5 / res;
+    float ha = texture2D(iChannel1, uv + o).r;
+    float hb = texture2D(iChannel1, uv + vec2(o.x, -o.y)).r;
+    float hc = texture2D(iChannel1, uv - o).r;
+    float hd = texture2D(iChannel1, uv + vec2(-o.x, o.y)).r;
+    float e = (ha + hb + hc + hd) * 0.25;
+    vec2 grad = vec2(ha + hb - hc - hd, ha + hd - hb - hc) * (res.y / 26.0);
 
-    float t = iTime * 0.055;
-    vec2 qBase = p * 1.18 - mouseCenter * 0.22;
-    qBase += slope * 7.5;
-    qBase += (terrain - 0.5) * vec2(0.95, -0.62);
+    /* Water (dry sand reads up to about 0.07 deep: the depth is the difference of two grids). */
+    float wet = smoothstep(0.08, 0.25, texture2D(iChannel2, uv).r);
 
-    vec2 q = wmWarp(qBase + vec2(t * 0.8, -t * 0.35), t);
-    vec2 r = wmWarp(qBase * 1.72 + q * 2.25 + vec2(-t, t * 0.63), t + 2.0);
+    /* Slow clocks that never line up: the warp's fields turn, drift and swell. */
+    float swell = 1.0 + 0.20 * sin(t * 0.071) + 0.12 * sin(t * 0.113 + 2.1);
+    vec4 m1 = vec4(cos(t * 0.043), sin(t * 0.043), cos(t * 0.037 + 1.3), sin(t * 0.037 + 1.3));
+    vec4 m2 = vec4(cos(t * 0.067 + 0.7), sin(t * 0.067 + 0.7), cos(t * 0.053 + 2.9), sin(t * 0.053 + 2.9));
 
-    float phase = p.x * 2.45 + p.y * 0.46 + q.x * 3.3 + r.y * 4.8;
-    phase += terrain * 5.8 + iTime * 0.22;
-    float marble = 0.5 + 0.5 * sin(phase);
-    float vein = pow(smoothstep(0.58, 1.0, marble), 5.5);
+    vec2 x = p * 1.3; // nothing from the sand or water here: their pixel noise would make fwidth, and the veins, speckle
+    vec2 q = wmWarp(x * 1.1 + vec2(t * 0.018, -t * 0.012), m1);
+    vec2 r = wmWarp(x * 1.9 + q * 1.2 * swell + vec2(-t * 0.015, t * 0.021) + 20.0, m2);
 
-    float warpGlow = smoothstep(0.30, 1.42, length(q)) * 0.35;
-    warpGlow += smoothstep(0.34, 1.10, length(r)) * 0.40;
-    float ridgeLight = smoothstep(0.012, 0.095, length(slope)) * 0.45;
-    float shell = clamp(wmFbm(qBase * 0.85 + r * 0.35), 0.0, 1.0);
+    /* Veins: level lines of a field that climbs with the sand, bent by both warps. A second, fainter family
+       crosses at another angle, as in real stone. Distances are in pixels, so every vein is anti-aliased;
+       the widths come from the smooth parts plus the sand's slope, not from fwidth of the stepped heights. */
+    float sandF = 2.6 * (abs(grad.x) + abs(grad.y)) / res.y;
+    float Fs = dot(x, vec2(1.1, 0.6)) + (q.x * 0.9 + r.y * 0.55) * swell;
+    float Gs = dot(x, vec2(-0.5, 0.95)) * 1.1 + (r.x * 1.0 - q.y * 0.6) * swell + 0.37;
+    float F = e * 2.6 + Fs;
+    float G = e * 1.3 + Gs;
+    float fwF = max(fwidth(Fs) + sandF, 1e-4);
+    float fwG = max(fwidth(Gs) + 0.5 * sandF, 1e-4);
+    float offF = abs(fract(F) - 0.5);
+    float offG = abs(fract(G) - 0.5);
+    float distF = offF / fwF;
+    float distG = offG / fwG;
 
-    vec3 col = wmPalette(vein + warpGlow * 0.38 + ridgeLight * 0.22, shell, terrain);
-    float mask = smoothstep(0.035, 0.34, vein + warpGlow + ridgeLight);
-    col *= mask;
-    col += vec3(0.0, 0.50, 0.95) * vein * (0.18 + terrain * 0.45);
+    /* Along each vein: how thick, how strong (veins surface and sink), and its hue. */
+    vec4 a = wmNoise(x * 2.2 + r * 0.7 + 40.0);
+    float thickF = 1.0 + 2.6 * a.r * a.r;
+    float thickG = 0.9 + 1.0 * a.b;
+    float strengthF = smoothstep(0.30, 0.70, a.g);
+    float strengthG = smoothstep(0.55, 0.85, a.a) * 0.5;
+    /* Where veins would crowd closer than a few pixels, let them go rather than shimmer. */
+    strengthF *= 1.0 - smoothstep(0.08, 0.22, fwF);
+    strengthG *= 1.0 - smoothstep(0.08, 0.22, fwG);
 
-    fragColor = vec4(col, 1.0);
+    float core = exp(-distF * distF / (thickF * thickF)) * strengthF + exp(-distG * distG / (thickG * thickG)) * strengthG;
+    /* Glow measured in the field, not in pixels: smooth (fwidth is only good near a vein), and wider where
+       the stone is stretched. */
+    float halo = exp(-offF / (0.025 + 0.02 * thickF)) * (0.2 + 0.8 * strengthF) + exp(-offG / 0.03) * strengthG;
+
+    float hue = q.y * 0.35 + r.x * 0.25 + e * 0.6 + t * 0.006;
+    vec3 tint = mix(vec3(0.58, 0.20, 1.0), vec3(0.10, 0.80, 1.0), 0.5 + 0.5 * sin(6.2832 * hue));
+    tint = mix(tint, vec3(0.30, 1.0, 0.92), wet * 0.5);
+
+    vec3 col = tint * halo * 0.25;
+    col += mix(tint, vec3(1.0, 0.95, 0.86), 0.25 + 0.5 * a.a * thickF / 3.6) * core;
+    col *= 1.0 + 0.5 * wet;
+
+    fragColor = vec4(min(col, vec3(1.0)), 1.0);
 }
