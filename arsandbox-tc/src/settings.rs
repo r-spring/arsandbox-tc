@@ -111,16 +111,20 @@ pub const TABLE: &[Def] = &[
     d("controlPort", Int, 1024.0, 65535.0, "7263", "", "Port on 127.0.0.1 for commands; it also stops a second sandbox from starting."),
     d("projectorScreen", Text, 0.0, 0.0, "", "", "Name of the projector's screen; not set until the set-up chooses one."),
     d("pointerHideSeconds", Float, 0.5, 3600.0, "5", "s", "Time without movement before the mouse pointer hides."),
-    d("keyRain", Text, 0.0, 0.0, "1", "", "Key held for rain everywhere."),
-    d("keyDrain", Text, 0.0, 0.0, "2", "", "Key held to drain everywhere."),
-    d("keyRainAtPointer", Text, 0.0, 0.0, "R", "", "Key held for rain under the pointer."),
-    d("keyDryAtPointer", Text, 0.0, 0.0, "F", "", "Key held to dry under the pointer."),
-    d("keyQuit", Text, 0.0, 0.0, "Escape", "", "Key that quits."),
-    d("keyPreviousColorMap", Text, 0.0, 0.0, "3", "", "Key for the previous colour map."),
-    d("keyNextColorMap", Text, 0.0, 0.0, "4", "", "Key for the next colour map."),
-    d("keyPreviousWorld", Text, 0.0, 0.0, "PageUp", "", "Key for the previous world."),
-    d("keyNextWorld", Text, 0.0, 0.0, "PageDown", "", "Key for the next world."),
-    d("keyEditor", Text, 0.0, 0.0, "E", "", "Key that opens the look editor."),
+    // The controls: each a list of keys, mouse buttons (MouseLeft, MouseMiddle, MouseBack...) and controller buttons
+    // (Pad button 1, Pad left...), separated by commas. The look editor's Controls section sets them by a press.
+    d("keyRain", Text, 0.0, 0.0, "1", "", "Held for rain everywhere."),
+    d("keyDrain", Text, 0.0, 0.0, "2", "", "Held to drain everywhere."),
+    d("keyRainAtPointer", Text, 0.0, 0.0, "R", "", "Held for rain under the pointer."),
+    d("keyDryAtPointer", Text, 0.0, 0.0, "F", "", "Held to dry under the pointer."),
+    d("keyQuit", Text, 0.0, 0.0, "Escape", "", "Quits."),
+    d("keyPreviousColorMap", Text, 0.0, 0.0, "3", "", "The previous colour map."),
+    d("keyNextColorMap", Text, 0.0, 0.0, "4", "", "The next colour map."),
+    d("keyPreviousWorld", Text, 0.0, 0.0, "PageUp", "", "The previous world."),
+    d("keyNextWorld", Text, 0.0, 0.0, "PageDown", "", "The next world."),
+    d("keyEditor", Text, 0.0, 0.0, "E, MouseMiddle", "", "Shows or hides the look editor."),
+    d("keyRaiseSand", Text, 0.0, 0.0, "MouseLeft", "", "Held to raise the sand under the pointer."),
+    d("keyDigSand", Text, 0.0, 0.0, "MouseRight", "", "Held to dig the sand under the pointer."),
     // The set-up (part 5).
     d("discRadius", Float, 1.0, 50.0, "6", "cm", "Radius of the disc held up in the projector calibration."),
     d("gridSize", Size, 2.0, 16.0, "4 3", "points", "Crosshair positions across and down in the projector calibration."),
@@ -188,6 +192,8 @@ pub struct Settings {
     pub key_previous_world: String,
     pub key_next_world: String,
     pub key_editor: String,
+    pub key_raise_sand: String,
+    pub key_dig_sand: String,
     pub disc_radius: f64,
     pub grid_size: [u32; 2],
 }
@@ -279,6 +285,26 @@ pub fn default_file() -> String {
         };
     }
     out
+}
+
+/// Puts these settings into the settings file, keeping everything else in it: a line that sets one is replaced, the
+/// others are added at the end. The old file is kept beside it (`.bak-<date>-<time>`).
+pub fn save_values(path: &Path, values: &[(&str, String)]) -> io::Result<()> {
+    let old = match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        r => r?,
+    };
+    let line = |name: &str, value: &str| format!("{name} = {}", Value::String(value.into()));
+    let sets = |l: &str, name: &str| l.trim_start().strip_prefix(name).is_some_and(|rest| rest.trim_start().starts_with('='));
+    let mut lines: Vec<String> = old.lines().map(str::to_string).collect();
+    for (name, value) in values {
+        match lines.iter_mut().find(|l| sets(l, name)) {
+            Some(l) => *l = line(name, value),
+            None => lines.push(line(name, value)),
+        }
+    }
+    let text = lines.join("\n") + "\n";
+    crate::dump::save_keeping_old(path, text.as_bytes(), "settings file", crate::dump::now())
 }
 
 /// Writes the default file, never over an existing one.
@@ -444,6 +470,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn save_values_replaces_its_lines_and_keeps_the_rest() {
+        let dir = std::env::temp_dir().join(format!("tc-save-values-{}", std::process::id()));
+        let path = dir.join("sandbox.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "# my sandbox\nwaterSpeed = 2\n  keyEditor = \"F2\"\n# keyNextWorld = \"End\"\n").unwrap();
+        save_values(&path, &[("keyEditor", "E, MouseMiddle".into()), ("keyNextWorld", "Pad button 3".into())]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "# my sandbox\nwaterSpeed = 2\nkeyEditor = \"E, MouseMiddle\"\n# keyNextWorld = \"End\"\nkeyNextWorld = \"Pad button 3\"\n");
+        let (s, warnings) = from_toml(&text, "sandbox.toml");
+        assert!(warnings.is_empty() && s.key_next_world == "Pad button 3" && s.water_speed == 2.0, "{warnings:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn table_and_struct_agree() {
         let defaults = Settings::default();
         assert_eq!(defaults.table().len(), TABLE.iter().filter(|d| !d.default.is_empty()).count());
@@ -515,6 +555,8 @@ mod tests {
             keyPreviousWorld = "Home"
             keyNextWorld = "End"
             keyEditor = "F2"
+            keyRaiseSand = "MouseBack, Pad button 1"
+            keyDigSand = "Pad button 2"
             discRadius = 7.5
             gridSize = [5, 4]
             waterColour = [0.1, 0.2, 0.9]
@@ -571,6 +613,8 @@ mod tests {
             key_previous_world: "Home".into(),
             key_next_world: "End".into(),
             key_editor: "F2".into(),
+            key_raise_sand: "MouseBack, Pad button 1".into(),
+            key_dig_sand: "Pad button 2".into(),
             disc_radius: 7.5,
             grid_size: [5, 4],
         };

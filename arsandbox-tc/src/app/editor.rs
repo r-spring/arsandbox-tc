@@ -6,7 +6,7 @@
 // Public License as published by the Free Software Foundation; either version 2 of the License, or (at your
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
-use super::{Sandbox, Win};
+use super::{bindings, Sandbox, Win, ACTIONS};
 use crate::colormap::{ColorMap, Stop};
 use crate::gl::glow;
 use crate::layers::{Blend, Layer, MAX_LAYERS};
@@ -49,6 +49,9 @@ struct Form {
     stops_of: Option<String>,
     animations: Vec<String>,
     message: String,
+    /// The control setting waiting for a press to add to it.
+    capturing: Option<&'static str>,
+    controls_message: String,
 }
 
 fn blend_text(b: Blend) -> (&'static str, &'static str) {
@@ -80,10 +83,11 @@ impl Editor {
         self.own.as_ref().map(|o| o.window.id())
     }
 
-    pub(super) fn focus(&self) {
-        if let Some(o) = &self.own {
-            o.window.focus_window();
-        }
+    /// A key, mouse button or controller button pressed: taken when Controls waits for one, true then.
+    pub(super) fn capture(&mut self, input: &str, s: &mut Sandbox) -> bool {
+        let Some(setting) = self.form.capturing.take() else { return false };
+        self.form.controls_message = bind(&mut s.settings, setting, input);
+        true
     }
 
     pub(super) fn over_sand(&self) -> bool {
@@ -95,16 +99,18 @@ impl Editor {
         let mut open = true;
         // As tall as what it shows, up to the screen less its title bar and margins; scrolls beyond that.
         let tall = ui.ctx().content_rect().height() - 90.0;
-        egui::Window::new("Look editor").open(&mut open).default_pos([16.0, 16.0]).auto_sized().show(ui.ctx(), |ui| {
+        // Its own state for each screen height: egui never lets a window grow back once a smaller screen shrank it.
+        let id = egui::Id::unique(("look editor", tall as i32));
+        egui::Window::new("Look editor").id(id).open(&mut open).default_pos([16.0, 16.0]).auto_sized().show(ui.ctx(), |ui| {
             ui.set_max_width(WIDTH);
             egui::ScrollArea::vertical().max_height(tall).show(ui, |ui| self.form.show(ui, s));
         });
         open
     }
 
-    /// Handles one event of the editor's own window; true when it is to close.
-    pub(super) fn event(&mut self, win: &Win, event: &WindowEvent) -> bool {
-        self.own.as_mut().is_some_and(|o| o.event(win, event))
+    /// Handles one event of the editor's own window: whether it is to close, and whether the editor took the event.
+    pub(super) fn event(&mut self, win: &Win, event: &WindowEvent) -> (bool, bool) {
+        self.own.as_mut().map_or((false, false), |o| o.event(win, event))
     }
 
     /// Draws the editor's own window, if it has one.
@@ -139,9 +145,9 @@ impl Own {
         Ok(Own { egui, surface, window })
     }
 
-    fn event(&mut self, win: &Win, event: &WindowEvent) -> bool {
+    fn event(&mut self, win: &Win, event: &WindowEvent) -> (bool, bool) {
         match event {
-            WindowEvent::CloseRequested => return true,
+            WindowEvent::CloseRequested => return (true, false),
             WindowEvent::Resized(size) => {
                 if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
                     self.surface.resize(&win.context, w, h);
@@ -149,8 +155,7 @@ impl Own {
             }
             _ => {}
         }
-        let _ = self.egui.on_window_event(&self.window, event);
-        false
+        (false, self.egui.on_window_event(&self.window, event).consumed)
     }
 
     /// Draws the editor into its window, then makes the sandbox's window current again.
@@ -223,6 +228,8 @@ impl Form {
         self.water(ui, s);
         ui.separator();
         self.layers(ui, s);
+        ui.separator();
+        self.controls(ui, s);
     }
 
     fn world(&mut self, ui: &mut Ui, s: &mut Sandbox) {
@@ -272,7 +279,6 @@ impl Form {
         if !self.message.is_empty() {
             ui.label(&self.message);
         }
-        ui.label(RichText::new(format!("Keys {} and {} step through the worlds.", s.settings.key_previous_world, s.settings.key_next_world)).weak());
     }
 
     fn colors(&mut self, ui: &mut Ui, s: &mut Sandbox) {
@@ -369,13 +375,7 @@ impl Form {
         if ui.add(Slider::new(&mut opacity, 0.1..=20.0).logarithmic(true).text("Depth that hides the sand (per cm)")).changed() {
             let _ = s.set("waterOpacity", &opacity.to_string());
         }
-        let k = &s.settings;
-        let keys = format!(
-            "Hold {} for rain everywhere, {} to drain it. Hold {} for rain under the mouse, {} to dry there.",
-            k.key_rain, k.key_drain, k.key_rain_at_pointer, k.key_dry_at_pointer
-        );
-        ui.label(RichText::new(keys).weak());
-        ui.label(RichText::new("Hold the left mouse button over the sand to raise it, the right button to dig.").weak());
+        ui.label(RichText::new("Rain, drain, raising and digging the sand: see Controls, at the bottom.").weak());
         if let Some(c) = s.sculpt.as_mut().filter(|c| c.active()) {
             if ui.button("Undo the sculpting").clicked() {
                 c.clear();
@@ -467,6 +467,86 @@ impl Form {
     }
 }
 
+impl Form {
+    /// Every action and the keys, mouse buttons and controller buttons that do it; Add waits for a press.
+    fn controls(&mut self, ui: &mut Ui, s: &mut Sandbox) {
+        egui::CollapsingHeader::new(RichText::new("Controls").heading()).id_salt("controls").show(ui, |ui| {
+            egui::Grid::new("controls").num_columns(2).striped(true).show(ui, |ui| {
+                for (setting, label, _) in ACTIONS {
+                    ui.label(label);
+                    ui.horizontal_wrapped(|ui| {
+                        let value = s.settings.get(setting).unwrap_or_default();
+                        let list: Vec<&str> = bindings(&value).collect();
+                        for b in &list {
+                            // The last one stays: an action with none could not be brought back without the file.
+                            let remove = ui.add_enabled(list.len() > 1, egui::Button::new(format!("{b}  ×")).small()).on_hover_text("Click to remove");
+                            if remove.clicked() {
+                                let rest = list.iter().filter(|o| o != &b).copied().collect::<Vec<_>>().join(", ");
+                                let _ = s.settings.set(setting, &rest);
+                            }
+                        }
+                        if self.capturing == Some(setting) {
+                            ui.label(RichText::new("Press it now…").strong());
+                            if ui.small_button("Cancel").clicked() {
+                                self.capturing = None;
+                            }
+                        } else {
+                            let add = ui.small_button("Add").on_hover_text("Then press a key, a mouse button over the sand, or a controller button");
+                            if add.clicked() {
+                                // Unfocused, or Space or Enter as the new control would press Add again.
+                                add.surrender_focus();
+                                self.capturing = Some(setting);
+                                self.controls_message.clear();
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Save controls").on_hover_text("Keeps them for the next start, in the settings file.").clicked() {
+                    let values: Vec<(&str, String)> = ACTIONS.iter().map(|(n, ..)| (*n, s.settings.get(n).unwrap_or_default())).collect();
+                    self.controls_message = match crate::settings::save_values(&s.settings_file, &values) {
+                        Ok(()) => format!("Saved in {}", s.settings_file.display()),
+                        Err(e) => format!("Cannot save the controls: {e}"),
+                    };
+                }
+                if ui.button("Default controls").clicked() {
+                    let defaults = crate::settings::Settings::default();
+                    for (n, ..) in ACTIONS {
+                        let _ = s.settings.set(n, &defaults.get(n).unwrap_or_default());
+                    }
+                    self.controls_message = "Back to the default controls; Save controls keeps them.".into();
+                }
+            });
+            if !self.controls_message.is_empty() {
+                ui.label(&self.controls_message);
+            }
+        });
+    }
+}
+
+/// Adds `input` to the action's list. Another action that has it gives it up, unless it is that action's only one.
+fn bind(s: &mut crate::settings::Settings, setting: &str, input: &str) -> String {
+    let label = |n: &str| ACTIONS.iter().find(|a| a.0 == n).map_or("", |a| a.1);
+    let same = |b: &&str| b.eq_ignore_ascii_case(input);
+    let lists: Vec<(&str, String)> = ACTIONS.iter().map(|(n, ..)| (*n, s.get(n).unwrap_or_default())).collect();
+    let holder = lists.iter().find(|(_, v)| bindings(v).any(|b| same(&b)));
+    match holder {
+        Some((n, _)) if *n == setting => return format!("{input} already does that."),
+        Some((n, v)) if bindings(v).count() == 1 => return format!("{input} is the only control for \"{}\": give it another one first.", label(n)),
+        _ => {}
+    }
+    let mut note = format!("{input}: {}.", label(setting));
+    if let Some((n, v)) = holder {
+        let _ = s.set(n, &bindings(v).filter(|b| !same(b)).collect::<Vec<_>>().join(", "));
+        note += &format!(" It no longer does \"{}\".", label(n));
+    }
+    let own = &lists.iter().find(|(n, _)| *n == setting).expect("an action").1;
+    let _ = s.set(setting, &bindings(own).chain([input]).collect::<Vec<_>>().join(", "));
+    note
+}
+
 /// The colours as a bar, lowest height on the left.
 fn gradient(ui: &mut Ui, stops: &[Stop]) {
     let Ok(map) = ColorMap::from_stops(stops) else { return };
@@ -480,4 +560,20 @@ fn gradient(ui: &mut Ui, stops: &[Stop]) {
         ui.painter().rect_filled(r, 0.0, color);
     }
     ui.label(RichText::new(format!("{} cm to {} cm", map.min, map.max)).weak());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bind;
+    use crate::settings::Settings;
+
+    #[test]
+    fn binding_moves_an_input_unless_it_is_the_last_one() {
+        let mut s = Settings::default();
+        assert_eq!(bind(&mut s, "keyNextWorld", "MouseMiddle"), "MouseMiddle: Next world. It no longer does \"Show or hide the editor\".");
+        assert_eq!((s.key_next_world.as_str(), s.key_editor.as_str()), ("PageDown, MouseMiddle", "E"));
+        assert!(bind(&mut s, "keyRaiseSand", "MouseRight").contains("only control"));
+        assert_eq!((s.key_raise_sand.as_str(), s.key_dig_sand.as_str()), ("MouseLeft", "MouseRight"));
+        assert!(bind(&mut s, "keyNextWorld", "pagedown").contains("already"));
+    }
 }
