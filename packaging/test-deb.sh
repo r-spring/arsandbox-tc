@@ -108,9 +108,9 @@ else fail "udev rule" "$RULE missing, or it does not tag each of 045e:02ae, 02bf
 
 if root "grep -q 'License: GPL-2+' /usr/share/doc/arsandbox-tc/copyright && grep -q 'License: GPL-3+' /usr/share/doc/arsandbox-tc/copyright \
 	&& [ -f /usr/share/common-licenses/GPL-2 ] && [ -f /usr/share/common-licenses/GPL-3 ] \
-	&& zgrep -q 'Used by:' /usr/share/doc/arsandbox-tc/THIRD-PARTY.txt.gz"; then
-	pass copyright "/usr/share/doc/arsandbox-tc/copyright: GPL-2+ (source), GPL-3+ (program); both texts in /usr/share/common-licenses; libraries' licences in THIRD-PARTY.txt.gz"
-else fail copyright "/usr/share/doc/arsandbox-tc/copyright missing or not naming GPL-2+ and GPL-3+, or THIRD-PARTY.txt.gz missing"; fi
+	&& grep -q 'Used by:' /usr/share/arsandbox-tc/THIRD-PARTY.txt"; then
+	pass copyright "/usr/share/doc/arsandbox-tc/copyright: GPL-2+ (source), GPL-3+ (program); both texts in /usr/share/common-licenses; libraries' licences in /usr/share/arsandbox-tc/THIRD-PARTY.txt"
+else fail copyright "/usr/share/doc/arsandbox-tc/copyright missing or not naming GPL-2+ and GPL-3+, or /usr/share/arsandbox-tc/THIRD-PARTY.txt missing"; fi
 
 # --- 3. validators, installed only now so they cannot stand in for a missing dependency ---
 if ! root "export DEBIAN_FRONTEND=noninteractive; apt-get install -y --no-install-recommends desktop-file-utils appstream" \
