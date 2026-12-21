@@ -19,10 +19,12 @@ vec4 wmNoise(vec2 p)
     vec2 f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
     ivec2 c = ivec2(i) & 255;
+    int cx1 = (c.x + 1) & 255;
+    int cy1 = (c.y + 1) & 255;
     vec4 a = texelFetch(iChannel0, c, 0);
-    vec4 b = texelFetch(iChannel0, (c + ivec2(1, 0)) & 255, 0);
-    vec4 d = texelFetch(iChannel0, (c + ivec2(0, 1)) & 255, 0);
-    vec4 g = texelFetch(iChannel0, (c + ivec2(1, 1)) & 255, 0);
+    vec4 b = texelFetch(iChannel0, ivec2(cx1, c.y), 0);
+    vec4 d = texelFetch(iChannel0, ivec2(c.x, cy1), 0);
+    vec4 g = texelFetch(iChannel0, ivec2(cx1, cy1), 0);
     return mix(mix(a, b, f.x), mix(d, g, f.x), f.y);
 }
 
@@ -30,14 +32,18 @@ vec4 wmNoise(vec2 p)
    noise's fields by the angles in m (cos, sin pairs), so it morphs without changing its strength. */
 vec2 wmWarp(vec2 p, vec4 m)
 {
+    const mat2 rot = mat2(1.58, 1.21, -1.21, 1.58);
     vec2 v = vec2(0.0);
     float a = 1.0;
     for(int i = 0; i < 3; ++i)
     {
         vec4 n = wmNoise(p) - 0.5;
         v += a * vec2(dot(n.xy, m.xy), dot(n.zw, m.zw));
-        p = mat2(1.58, 1.21, -1.21, 1.58) * p + vec2(3.1, 7.7);
-        a *= 0.45;
+        if (i < 2)
+        {
+            p = rot * p + vec2(3.1, 7.7);
+            a *= 0.45;
+        }
     }
     return v * 2.4;
 }
@@ -45,8 +51,9 @@ vec2 wmWarp(vec2 p, vec4 m)
 void mainImage(out vec4 fragColor, in vec2 fragCoord)
 {
     vec2 res = iResolution.xy;
+    float invResY = 1.0 / res.y;
     vec2 uv = fragCoord / res;
-    vec2 p = (fragCoord - 0.5 * res) / res.y;
+    vec2 p = (fragCoord - 0.5 * res) * invResY;
     float t = iTime;
 
     /* The sand, from four samples 6.5 px off diagonally: each lands between four texels, so the 8-bit
@@ -57,7 +64,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
     float hc = texture2D(iChannel1, uv - o).r;
     float hd = texture2D(iChannel1, uv + vec2(-o.x, o.y)).r;
     float e = (ha + hb + hc + hd) * 0.25;
-    vec2 grad = vec2(ha + hb - hc - hd, ha + hd - hb - hc) * (res.y / 26.0);
+    vec2 grad = vec2(ha + hb - hc - hd, ha + hd - hb - hc) * (res.y * (1.0 / 26.0));
 
     /* Water (dry sand reads up to about 0.07 deep: the depth is the difference of two grids). */
     float wet = smoothstep(0.08, 0.25, texture2D(iChannel2, uv).r);
@@ -74,7 +81,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
     /* Veins: level lines of a field that climbs with the sand, bent by both warps. A second, fainter family
        crosses at another angle, as in real stone. Distances are in pixels, so every vein is anti-aliased;
        the widths come from the smooth parts plus the sand's slope, not from fwidth of the stepped heights. */
-    float sandF = 2.6 * (abs(grad.x) + abs(grad.y)) / res.y;
+    float sandF = 2.6 * (abs(grad.x) + abs(grad.y)) * invResY;
     float Fs = dot(x, vec2(1.1, 0.6)) + (q.x * 0.9 + r.y * 0.55) * swell;
     float Gs = dot(x, vec2(-0.5, 0.95)) * 1.1 + (r.x * 1.0 - q.y * 0.6) * swell + 0.37;
     float F = e * 2.6 + Fs;

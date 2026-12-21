@@ -57,9 +57,21 @@ void mainImage(out vec4 fragColor,in vec2 fragCoord)
 	float h0=texture2D(iChannel1,uv+vec2(-2.5,-2.5)*px).r;
 	float hR=texture2D(iChannel1,uv+vec2(5.5,-2.5)*px).r;
 	float hU=texture2D(iChannel1,uv+vec2(-2.5,5.5)*px).r;
-	float e=(h0+hR+hU)/3.0;
-	vec2 g=vec2(hR-h0,hU-h0)/8.0;
+	float e=(h0+hR+hU)*(1.0/3.0);
+	vec2 g=vec2(hR-h0,hU-h0)*0.125;
 	float slope=length(g);
+
+	/* No threads where lanes would be finer than a few pixels (they would
+	   shimmer) or wider than a hill (flat ground has no contours), or at the rim. */
+	float lanePx=1.0/max(slope*30.0,1.0e-5);
+	float rim=min(min(uv.x,1.0-uv.x),min(uv.y,1.0-uv.y));
+	float fade=smoothstep(3.0,8.0,lanePx)*(1.0-smoothstep(80.0,170.0,lanePx))*smoothstep(0.03,0.08,rim);
+	if(fade<=0.0)
+		{
+		fragColor=vec4(0.0,0.0,0.0,1.0);
+		return;
+		}
+
 	vec2 along=vec2(-g.y,g.x)/max(slope,1.0e-6);
 
 	/* Lanes: bands of height that breathe a little. */
@@ -74,34 +86,28 @@ void mainImage(out vec4 fragColor,in vec2 fragCoord)
 	float ph=t*0.19+w.y*1.7;
 	float a=fract(ph);
 	float b=fract(ph+0.5);
-	float travel=speed/0.19;
+	float travel=speed*(1.0/0.19);
 	vec2 across=vec2(lanes,-lanes*0.41);
 	float na=cfNoise((p-along*travel*a)*2.6+across).x;
 	float nb=cfNoise((p-along*travel*b)*2.6+across+vec2(17.3,5.1)).x;
 	float wa=1.0-abs(2.0*a-1.0);
 	float n=mix(nb,na,wa);
-	n=0.5+(n-0.5)/sqrt(wa*wa+(1.0-wa)*(1.0-wa));
+	n=0.5+(n-0.5)*inversesqrt(wa*wa+(1.0-wa)*(1.0-wa));
 
 	/* Threads: a fine core and a soft glow at each lane's middle, a few
 	   pixels wide whatever the slope; lit where the lane noise peaks, so
 	   they taper in and out along their length. */
-	float lanePx=1.0/max(slope*30.0,1.0e-5);
 	float offPx=abs(fract(lanes)-0.5)*lanePx;
 	float lit=smoothstep(0.38,0.80,n);
 	float widthPx=0.9+2.6*lit*(0.3+0.7*lane.z);
 	float core=1.0-smoothstep(widthPx-0.6,widthPx+0.9,offPx);
 	float glow=exp(-offPx/(1.5+2.5*lane.z));
 
-	/* No threads where lanes would be finer than a few pixels (they would
-	   shimmer) or wider than a hill (flat ground has no contours). */
-	float fade=smoothstep(3.0,8.0,lanePx)*(1.0-smoothstep(80.0,170.0,lanePx));
-
 	/* Slow swell of whole regions, and each lane breathing at its own rate. */
 	float swell=(0.55+0.45*w.z)*(0.6+0.4*sin(t*(0.13+0.21*lane.x)+6.2832*lane.z));
 
 	vec3 col=heightColour(e+(n-0.5)*0.08+(lane.x-0.5)*0.06);
-	float rim=min(min(uv.x,1.0-uv.x),min(uv.y,1.0-uv.y));
-	col*=lit*(core*1.3+glow*0.6)*fade*swell*smoothstep(0.03,0.08,rim);
+	col*=lit*(core*1.3+glow*0.6)*fade*swell;
 
 	fragColor=vec4(col,1.0);
 	}

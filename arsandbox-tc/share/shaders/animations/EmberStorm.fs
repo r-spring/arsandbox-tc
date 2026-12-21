@@ -73,7 +73,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
     /* Last frame's embers, carried by the wind; each colour fades at its own rate, so they cool from
        gold through orange to deep red before going out. Water puts them out. */
     vec3 prev = texture2D(iChannel3, uv - vel * dt * vec2(res.y / res.x, 1.0)).rgb;
-    vec3 carry = prev * pow(vec3(0.97, 0.87, 0.70), vec3(k)) - (3.5 / 255.0) * k;
+    vec3 carry = prev * exp2(k * vec3(-0.04394335, -0.20091269, -0.51457317)) - (3.5 / 255.0) * k;
     carry = max(carry, vec3(0.0)) * (1.0 - wet);
 
     /* Fuel: high ground and crests burn, hollows smoulder; the walls of a dig are too steep to hold either.
@@ -86,25 +86,32 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
     float glowing = smoothstep(-0.18, 0.16, dot(esNoise(p * 1.4 + 23.0) - 0.5, wb));
     float heat = fuel * glowing * (0.6 + 0.4 * gust) * (1.0 - wet);
 
-    /* Glowing cracks in the ash: a level line of noise nudged by the wind, each stretch flickering. */
-    vec2 cq = p * 5.5 + wind * 5.0;
-    vec4 c1 = esNoise(cq + 3.0);
-    vec4 c2 = esNoise(cq * 2.3 + 17.0);
-    float cv = c1.r + 0.45 * c2.g;
-    /* Widths in the noise's own units, about 1.5 to 3 px here (fwidth of this warped noise would speckle). */
-    float crack = exp(-abs(cv - 0.72) / 0.06);
-    float core = exp(-pow((cv - 0.72) / 0.04, 2.0));
-    float flicker = 0.65 + 0.35 * sin(t * 1.9 + c1.b * 6.2832) * sin(t * 1.13 + c2.a * 6.2832);
-    float coal = heat * flicker;
-    vec3 coalCol = vec3(1.0, 0.16, 0.0) * crack * coal * 0.9 + vec3(1.0, 0.55, 0.10) * core * min(coal * 1.6, 1.0);
+    vec3 coalCol = vec3(0.0);
+    vec3 sparkCol = vec3(0.0);
+    if (heat > 0.0)
+    {
+        /* Glowing cracks in the ash: a level line of noise nudged by the wind, each stretch flickering. */
+        vec2 cq = p * 5.5 + wind * 5.0;
+        vec4 c1 = esNoise(cq + 3.0);
+        vec4 c2 = esNoise(cq * 2.3 + 17.0);
+        float cv = c1.r + 0.45 * c2.g;
+        /* Widths in the noise's own units, about 1.5 to 3 px here (fwidth of this warped noise would speckle). */
+        float dc = cv - 0.72;
+        float crack = exp(-abs(dc) * (1.0 / 0.06));
+        float z = dc * 25.0;
+        float core = exp(-z * z);
+        float flicker = 0.65 + 0.35 * sin(t * 1.9 + c1.b * 6.2832) * sin(t * 1.13 + c2.a * 6.2832);
+        float coal = heat * flicker;
+        coalCol = vec3(1.0, 0.16, 0.0) * crack * coal * 0.9 + vec3(1.0, 0.55, 0.10) * core * min(coal * 1.6, 1.0);
 
-    /* Sparks: peaks of a noise that slides and morphs, born along the cracks, so each flares once and is
-       carried off by the wind. */
-    vec4 sn = esNoise(fragCoord * 0.2 + vec2(t * 1.3, -t * 0.9));
-    vec4 ws = vec4(cos(t * 2.9), sin(t * 2.9), cos(t * 4.3 + 1.7), sin(t * 4.3 + 1.7));
-    float flare = dot(sn - 0.5, ws);
-    float spark = smoothstep(0.38, 0.54, flare + 0.12 * crack) * min(heat * 1.5, 1.0) * (0.4 + 0.6 * crack);
-    vec3 sparkCol = mix(vec3(1.0, 0.45, 0.06), vec3(1.0, 0.85, 0.50), spark) * min(spark * 3.0, 1.0);
+        /* Sparks: peaks of a noise that slides and morphs, born along the cracks, so each flares once and is
+           carried off by the wind. */
+        vec4 sn = esNoise(fragCoord * 0.2 + vec2(t * 1.3, -t * 0.9));
+        vec4 ws = vec4(cos(t * 2.9), sin(t * 2.9), cos(t * 4.3 + 1.7), sin(t * 4.3 + 1.7));
+        float flare = dot(sn - 0.5, ws);
+        float spark = smoothstep(0.38, 0.54, flare + 0.12 * crack) * min(heat * 1.5, 1.0) * (0.4 + 0.6 * crack);
+        sparkCol = mix(vec3(1.0, 0.45, 0.06), vec3(1.0, 0.85, 0.50), spark) * min(spark * 3.0, 1.0);
+    }
 
     /* Embers reaching the water's edge hiss into pale steam (keyed on warmth, which steam lacks, so it
        does not feed itself). */

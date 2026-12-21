@@ -7,6 +7,7 @@
 
 use crate::geom::Mat4;
 use glow::HasContext;
+use std::collections::HashMap;
 use std::path::Path;
 
 pub use glow;
@@ -20,10 +21,11 @@ pub fn shader_source(dir: &Path, name: &str) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("Cannot read the shader {}: {e}", path.display()))
 }
 
-/// A linked shader program whose uniforms are set by name.
+/// A linked shader program whose active uniform locations are cached at link time.
 pub struct Program {
     pub id: glow::Program,
     label: String,
+    uniforms: HashMap<String, glow::UniformLocation>,
 }
 
 impl Program {
@@ -31,14 +33,28 @@ impl Program {
     pub fn new(gl: &glow::Context, label: &str, vertex: &[&str], fragment: &[&str]) -> Result<Program, String> {
         unsafe {
             let id = gl.create_program()?;
-            let mut shaders = Vec::new();
+            let mut shaders = Vec::with_capacity(2);
             for (kind, pieces) in [(glow::VERTEX_SHADER, vertex), (glow::FRAGMENT_SHADER, fragment)] {
-                let s = gl.create_shader(kind)?;
+                let s = match gl.create_shader(kind) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        for prev in shaders {
+                            gl.detach_shader(id, prev);
+                            gl.delete_shader(prev);
+                        }
+                        gl.delete_program(id);
+                        return Err(e);
+                    }
+                };
                 gl.shader_source(s, &pieces.concat());
                 gl.compile_shader(s);
                 if !gl.get_shader_compile_status(s) {
                     let log = gl.get_shader_info_log(s);
                     gl.delete_shader(s);
+                    for prev in shaders {
+                        gl.detach_shader(id, prev);
+                        gl.delete_shader(prev);
+                    }
                     gl.delete_program(id);
                     return Err(format!("The {label} shader does not compile: {log}"));
                 }
@@ -56,7 +72,21 @@ impl Program {
                 gl.delete_program(id);
                 return Err(format!("The {label} shader does not link: {log}"));
             }
-            Ok(Program { id, label: label.to_string() })
+            let count = gl.get_active_uniforms(id);
+            let mut uniforms = HashMap::with_capacity(count as usize);
+            for i in 0..count {
+                if let Some(active) = gl.get_active_uniform(id, i) {
+                    if let Some(loc) = gl.get_uniform_location(id, &active.name) {
+                        if let Some(base) = active.name.strip_suffix("[0]") {
+                            if let Some(base_loc) = gl.get_uniform_location(id, base) {
+                                uniforms.insert(base.to_string(), base_loc);
+                            }
+                        }
+                        uniforms.insert(active.name, loc);
+                    }
+                }
+            }
+            Ok(Program { id, label: label.to_string(), uniforms })
         }
     }
 
@@ -64,33 +94,38 @@ impl Program {
         unsafe { gl.use_program(Some(self.id)) }
     }
 
-    fn loc(&self, gl: &glow::Context, name: &str) -> Option<glow::UniformLocation> {
-        let loc = unsafe { gl.get_uniform_location(self.id, name) };
+    /// Returns the cached location of an active uniform, or `None` if unused/absent.
+    pub fn uniform_location(&self, name: &str) -> Option<&glow::UniformLocation> {
+        self.uniforms.get(name)
+    }
+
+    fn loc(&self, name: &str) -> Option<&glow::UniformLocation> {
+        let loc = self.uniforms.get(name);
         debug_assert!(loc.is_some(), "the {} shader has no uniform {name}", self.label);
         loc
     }
 
     pub fn int(&self, gl: &glow::Context, name: &str, v: i32) {
-        unsafe { gl.uniform_1_i32(self.loc(gl, name).as_ref(), v) }
+        unsafe { gl.uniform_1_i32(self.loc(name), v) }
     }
     pub fn float(&self, gl: &glow::Context, name: &str, v: f32) {
-        unsafe { gl.uniform_1_f32(self.loc(gl, name).as_ref(), v) }
+        unsafe { gl.uniform_1_f32(self.loc(name), v) }
     }
     pub fn vec2(&self, gl: &glow::Context, name: &str, v: [f32; 2]) {
-        unsafe { gl.uniform_2_f32_slice(self.loc(gl, name).as_ref(), &v) }
+        unsafe { gl.uniform_2_f32_slice(self.loc(name), &v) }
     }
     pub fn vec3(&self, gl: &glow::Context, name: &str, v: [f32; 3]) {
-        unsafe { gl.uniform_3_f32_slice(self.loc(gl, name).as_ref(), &v) }
+        unsafe { gl.uniform_3_f32_slice(self.loc(name), &v) }
     }
     pub fn vec4(&self, gl: &glow::Context, name: &str, v: [f32; 4]) {
-        unsafe { gl.uniform_4_f32_slice(self.loc(gl, name).as_ref(), &v) }
+        unsafe { gl.uniform_4_f32_slice(self.loc(name), &v) }
     }
     pub fn vec4s(&self, gl: &glow::Context, name: &str, v: &[[f32; 4]]) {
-        unsafe { gl.uniform_4_f32_slice(self.loc(gl, name).as_ref(), v.as_flattened()) }
+        unsafe { gl.uniform_4_f32_slice(self.loc(name), v.as_flattened()) }
     }
     /// Uploads a row-major double matrix as the C++ program does: each entry rounded to float.
     pub fn mat4(&self, gl: &glow::Context, name: &str, m: &Mat4) {
-        unsafe { gl.uniform_matrix_4_f32_slice(self.loc(gl, name).as_ref(), false, &column_major(m)) }
+        unsafe { gl.uniform_matrix_4_f32_slice(self.loc(name), false, &column_major(m)) }
     }
     /// Binds a texture to a texture unit and points a sampler uniform at it.
     pub fn texture(&self, gl: &glow::Context, name: &str, unit: u32, target: u32, tex: glow::Texture) {
@@ -180,7 +215,14 @@ impl Framebuffer {
             gl.draw_buffers(&bufs);
             let depth = match depth_size {
                 Some((w, h)) => {
-                    let r = gl.create_renderbuffer()?;
+                    let r = match gl.create_renderbuffer() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                            gl.delete_framebuffer(id);
+                            return Err(e);
+                        }
+                    };
                     gl.bind_renderbuffer(glow::RENDERBUFFER, Some(r));
                     gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, w as i32, h as i32);
                     gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, Some(r));
@@ -191,6 +233,10 @@ impl Framebuffer {
             let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             if status != glow::FRAMEBUFFER_COMPLETE {
+                gl.delete_framebuffer(id);
+                if let Some(r) = depth {
+                    gl.delete_renderbuffer(r);
+                }
                 return Err(format!("The graphics driver cannot draw into a float picture (frame buffer status {status:#x})."));
             }
             Ok(Framebuffer { id, depth })
@@ -234,17 +280,22 @@ pub fn read_window_rgb(gl: &glow::Context, w: usize, h: usize) -> Vec<u8> {
         gl.read_pixels(0, 0, w as i32, h as i32, glow::RGB, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
     }
     let row = w * 3;
-    let mut flipped = vec![0u8; px.len()];
-    for y in 0..h {
-        flipped[y * row..(y + 1) * row].copy_from_slice(&px[(h - 1 - y) * row..(h - y) * row]);
+    if h > 1 && row > 0 {
+        let half = h / 2;
+        let mid = px.len() - half * row;
+        let (top, bottom) = px.split_at_mut(mid);
+        for (a, b) in top.chunks_exact_mut(row).take(half).zip(bottom.chunks_exact_mut(row).rev()) {
+            a.swap_with_slice(b);
+        }
     }
-    flipped
+    px
 }
 
 /// A vertex array with one float vec2 attribute at location 0 and an optional index buffer.
-/// Its buffers live until the GL context goes, like the meshes themselves (one set per window).
 pub struct Mesh {
     pub vao: glow::VertexArray,
+    vbo: glow::Buffer,
+    ibo: Option<glow::Buffer>,
 }
 
 impl Mesh {
@@ -252,20 +303,48 @@ impl Mesh {
         unsafe {
             let vao = gl.create_vertex_array()?;
             gl.bind_vertex_array(Some(vao));
-            let vbo = gl.create_buffer()?;
+            let vbo = match gl.create_buffer() {
+                Ok(b) => b,
+                Err(e) => {
+                    gl.bind_vertex_array(None);
+                    gl.delete_vertex_array(vao);
+                    return Err(e);
+                }
+            };
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes_of(positions), glow::STATIC_DRAW);
             gl.enable_vertex_attrib_array(0);
             gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
-            if let Some(ix) = indices {
-                let b = gl.create_buffer()?;
-                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(b));
-                let bytes = std::slice::from_raw_parts(ix.as_ptr().cast::<u8>(), ix.len() * 4);
-                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
-            }
+            let ibo = match indices {
+                Some(ix) => {
+                    let b = match gl.create_buffer() {
+                        Ok(b) => b,
+                        Err(e) => {
+                            gl.bind_vertex_array(None);
+                            gl.delete_buffer(vbo);
+                            gl.delete_vertex_array(vao);
+                            return Err(e);
+                        }
+                    };
+                    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(b));
+                    let bytes = std::slice::from_raw_parts(ix.as_ptr().cast::<u8>(), ix.len() * 4);
+                    gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
+                    Some(b)
+                }
+                None => None,
+            };
             gl.bind_vertex_array(None);
-            Ok(Mesh { vao })
+            Ok(Mesh { vao, vbo, ibo })
         }
     }
 
+    pub fn delete(&self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_vertex_array(self.vao);
+            gl.delete_buffer(self.vbo);
+            if let Some(b) = self.ibo {
+                gl.delete_buffer(b);
+            }
+        }
+    }
 }

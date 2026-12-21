@@ -57,7 +57,7 @@ void addLayers(inout vec4 baseColor)
 			{
 			/* Soft light, tone-mapped so bright cores cannot clip the sand to white: */
 			vec3 tm=toy/(1.0+luminance);
-			vec3 soft=(vec3(1.0)-2.0*tm)*baseColor.rgb*baseColor.rgb+2.0*tm*baseColor.rgb;
+			vec3 soft=baseColor.rgb*(baseColor.rgb+2.0*tm*(vec3(1.0)-baseColor.rgb));
 			baseColor.rgb=mix(baseColor.rgb,soft,alpha);
 			}
 		else if(mode==6)

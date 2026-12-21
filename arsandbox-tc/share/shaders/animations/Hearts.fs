@@ -65,7 +65,8 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
     vec2 wander = (htNoise4(vec2(t * 0.23, 17.5)).rg - 0.5) * 0.03;
     float tilt = (slow.b - 0.5) * 0.25;
     float size = 0.15 * (1.0 + 0.11 * pulse + 0.05 * breath);
-    vec2 q = mat2(cos(tilt), sin(tilt), -sin(tilt), cos(tilt)) * (p - wander) / size;
+    float ct = cos(tilt), st = sin(tilt);
+    vec2 q = mat2(ct, st, -st, ct) * (p - wander) / size;
     vec2 m = (htNoise4(q * 1.3 + t * 0.35).rg - 0.5) * 0.12; // a living, uneven membrane
     float d = htHeart(q + m) * size;
 
@@ -98,10 +99,13 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
         vec2 sway = (htNoise4(vec2(age * 2.2 + s.b * 40.0, s.a * 40.0 + 70.0)).rg - 0.5) * 0.22 * age;
         vec2 c = dir * (0.10 + travel) + sway;
         float hs = mix(0.018, 0.055 + 0.03 * s.b, smoothstep(0.0, 0.45, age)) * (1.0 + 0.06 * pulse);
-        if(length(p - c) > hs * 1.6 + 0.06)
+        vec2 dpc = p - c;
+        float reach = hs * 1.6 + 0.06;
+        if(dot(dpc, dpc) > reach * reach)
             continue; // out of this heart's reach, glow included: most of the picture skips the work
         float ht = (s.a - 0.5) * 0.7 + 0.35 * sin(age * 6.0 + s.g * 6.0);
-        vec2 hq = mat2(cos(ht), sin(ht), -sin(ht), cos(ht)) * (p - c) / hs;
+        float cht = cos(ht), sht = sin(ht);
+        vec2 hq = mat2(cht, sht, -sht, cht) * dpc / hs;
         float hd = htHeart(hq) * hs;
         /* Fading out, a heart dissolves into soft fragments that stay bright, not a grey ghost. */
         float fade = smoothstep(0.45, 1.0, age);
@@ -118,7 +122,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
     vec2 breeze = (htNoise4(uv * 3.0 + t * 0.05).ba - 0.5) * 2.0;
     vec2 drift = (-g * 3.0 + breeze * 0.6) / res * 60.0 * iTimeDelta;
     vec3 prev = texture(iChannel3, clamp(uv - drift, 0.0, 1.0)).rgb;
-    float keep = pow(0.955, iTimeDelta * 60.0);
+    float keep = exp2(iTimeDelta * (60.0 * -0.06642736));
     vec3 carry = max(prev * keep - 0.004, 0.0) * vec3(1.0, 0.82, 0.86);
     col *= 0.85 + 0.35 * smoothstep(0.5, 0.1, e);
     col = max(col, carry);

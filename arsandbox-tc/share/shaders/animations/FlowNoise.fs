@@ -57,12 +57,17 @@ vec3 fnSharp(vec2 uv)
     vec2 m = (c + w2 / w12) / res;
     vec2 lo = (c - 1.0) / res;
     vec2 hi = (c + 2.0) / res;
-    vec3 r = texture2D(iChannel3, vec2(m.x, lo.y)).rgb * (w12.x * w0.y)
-           + texture2D(iChannel3, vec2(lo.x, m.y)).rgb * (w0.x * w12.y)
-           + texture2D(iChannel3, m).rgb * (w12.x * w12.y)
-           + texture2D(iChannel3, vec2(hi.x, m.y)).rgb * (w3.x * w12.y)
-           + texture2D(iChannel3, vec2(m.x, hi.y)).rgb * (w12.x * w3.y);
-    return r / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y);
+    float w12w0 = w12.x * w0.y;
+    float w0w12 = w0.x * w12.y;
+    float w12w12 = w12.x * w12.y;
+    float w3w12 = w3.x * w12.y;
+    float w12w3 = w12.x * w3.y;
+    vec3 r = texture2D(iChannel3, vec2(m.x, lo.y)).rgb * w12w0
+           + texture2D(iChannel3, vec2(lo.x, m.y)).rgb * w0w12
+           + texture2D(iChannel3, m).rgb * w12w12
+           + texture2D(iChannel3, vec2(hi.x, m.y)).rgb * w3w12
+           + texture2D(iChannel3, vec2(m.x, hi.y)).rgb * w12w3;
+    return r / (w12w0 + w0w12 + w12w12 + w3w12 + w12w3);
 }
 
 void mainImage(out vec4 fragColor, in vec2 fragCoord)
@@ -109,21 +114,33 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
        subtraction keeps it bright until it ends, rather than lingering dim.
        Nothing comes in from outside the box. */
     vec2 from = uv - v * dt * px;
-    float inside = step(0.0, from.x) * step(from.x, 1.0) * step(0.0, from.y) * step(from.y, 1.0);
-    vec3 col = max(fnSharp(from) * inside * exp(-dt / 8.0) - vec3(dt * 0.16), vec3(0.0));
+    vec3 col = vec3(0.0);
+    if (from.x >= 0.0 && from.x <= 1.0 && from.y >= 0.0 && from.y <= 1.0)
+    {
+        col = max(fnSharp(from) * exp(-dt * 0.125) - vec3(dt * 0.16), vec3(0.0));
+    }
 
     /* New sparks: sparse specks of fine noise that drift slowly and stay
        lit for a few seconds, pulsing, so brighter beads run down each
        streamline. Fewer on the peaks, none at the box walls. */
-    vec4 s = fnNoise(fragCoord.xy / 5.0 + vec2(0.19, -0.13) * t);
-    float flare = fnNoise(fragCoord.xy / 70.0 + vec2(-0.09, 0.07) * t + 23.0).z;
-    /* Slow pulses, so the beads stay well apart even on slow streams. */
-    float flicker = smoothstep(0.30, 0.80, fnNoise(vec2(t * 0.55 + s.z * 30.0, s.w * 90.0)).x);
     float rim = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    float spark = smoothstep(0.86, 0.96, s.x) * smoothstep(0.40, 0.72, flare);
-    spark *= (0.5 + 0.5 * flicker) * smoothstep(0.06, 0.12, rim) * (1.0 - 0.6 * smoothstep(0.30, 0.55, e));
-    vec3 hue = fnColour(e + (s.y - 0.5) * 0.08 + (flare - 0.5) * 0.14);
-    col = max(col, hue * spark);
+    if (rim > 0.06)
+    {
+        vec4 s = fnNoise(fragCoord.xy * 0.2 + vec2(0.19, -0.13) * t);
+        if (s.x > 0.86)
+        {
+            float flare = fnNoise(fragCoord.xy * (1.0 / 70.0) + vec2(-0.09, 0.07) * t + 23.0).z;
+            if (flare > 0.40)
+            {
+                /* Slow pulses, so the beads stay well apart even on slow streams. */
+                float flicker = smoothstep(0.30, 0.80, fnNoise(vec2(t * 0.55 + s.z * 30.0, s.w * 90.0)).x);
+                float spark = smoothstep(0.86, 0.96, s.x) * smoothstep(0.40, 0.72, flare);
+                spark *= (0.5 + 0.5 * flicker) * smoothstep(0.06, 0.12, rim) * (1.0 - 0.6 * smoothstep(0.30, 0.55, e));
+                vec3 hue = fnColour(e + (s.y - 0.5) * 0.08 + (flare - 0.5) * 0.14);
+                col = max(col, hue * spark);
+            }
+        }
+    }
 
     fragColor = vec4(col, 1.0);
 }

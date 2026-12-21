@@ -60,37 +60,22 @@ void addContourLines(in vec2 fragCoord,inout vec4 baseColor)
 	*********************************************************************/
 	
 	/* Calculate the contour line interval containing each pixel corner by evaluating the half-pixel offset elevation texture: */
-	float corner0=floor(texture(pixelCornerElevationSampler,vec2(fragCoord.x,fragCoord.y)).r*contourLineFactor);
-	float corner1=floor(texture(pixelCornerElevationSampler,vec2(fragCoord.x+1.0,fragCoord.y)).r*contourLineFactor);
-	float corner2=floor(texture(pixelCornerElevationSampler,vec2(fragCoord.x,fragCoord.y+1.0)).r*contourLineFactor);
-	float corner3=floor(texture(pixelCornerElevationSampler,vec2(fragCoord.x+1.0,fragCoord.y+1.0)).r*contourLineFactor);
+	ivec2 fc=ivec2(fragCoord);
+	float corner0=floor(texelFetch(pixelCornerElevationSampler,fc).r*contourLineFactor);
+	float corner1=floor(texelFetch(pixelCornerElevationSampler,fc+ivec2(1,0)).r*contourLineFactor);
+	float corner2=floor(texelFetch(pixelCornerElevationSampler,fc+ivec2(0,1)).r*contourLineFactor);
+	float corner3=floor(texelFetch(pixelCornerElevationSampler,fc+ivec2(1,1)).r*contourLineFactor);
 	
-	/* Find all pixel edges that cross at least one contour line: */
-	int edgeMask=0;
-	int numEdges=0;
-	if(corner0!=corner1)
-		{
-		edgeMask+=1;
-		++numEdges;
-		}
-	if(corner2!=corner3)
-		{
-		edgeMask+=2;
-		++numEdges;
-		}
-	if(corner0!=corner2)
-		{
-		edgeMask+=4;
-		++numEdges;
-		}
-	if(corner1!=corner3)
-		{
-		edgeMask+=8;
-		++numEdges;
-		}
+	/* Find all pixel edges that cross at least one contour line (branchless): */
+	int e0=int(corner0!=corner1);
+	int e1=int(corner2!=corner3);
+	int e2=int(corner0!=corner2);
+	int e3=int(corner1!=corner3);
+	int edgeMask=e0|(e1<<1)|(e2<<2)|(e3<<3);
+	int numEdges=e0+e1+e2+e3;
 	
 	/* Check for all cases in which the pixel should be colored as a topographic contour line: */
-	if(numEdges>2||edgeMask==3||edgeMask==12||(numEdges==2&&mod(floor(fragCoord.x)+floor(fragCoord.y),2.0)==0.0))
+	if(numEdges>2||edgeMask==3||edgeMask==12||(numEdges==2&&(((fc.x+fc.y)&1)==0)))
 		{
 		/* Topographic contour lines are rendered in black: */
 		baseColor=vec4(0.0,0.0,0.0,1.0);
