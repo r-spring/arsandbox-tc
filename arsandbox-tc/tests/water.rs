@@ -18,10 +18,8 @@ fn volume(dry: &[f32], wet: &[f32]) -> f64 {
 }
 
 /// Scope 04 check 3: in a closed box (edge walls, the default) with no rain, drain or evaporation, the water
-/// volume changes by less than 0.1% over 1,000 sub-steps.
-///
-/// Known to fail today, on purpose: the C++ edge walls are open boundaries (see `dry_boundary` in water.rs), and
-/// TC copies them bit for bit, so the volume grows by 3.0%. This goes green when the walls are made closed.
+/// volume changes by less than 0.1% over 1,000 sub-steps. (With `--cpp-edge-walls` it grows by 3.0%: see `Edges`
+/// in water.rs.)
 #[test]
 fn closed_box_keeps_its_water() {
     if std::env::var("ARSANDBOX_TC_GL_TESTS").as_deref() != Ok("1") {
@@ -63,6 +61,6 @@ fn closed_box_keeps_its_water() {
     let change = (vb - va) / va;
     eprintln!("closed box: volume {va:.3} -> {vb:.3} over 1000 sub-steps, change {:.4}%", change * 100.0);
     assert!(va > 1000.0, "no water was added");
-    assert!(change.abs() < 0.001, "the volume changed by {:.4}% (C++ edge walls leak; see dry_boundary in water.rs)", change * 100.0);
+    assert!(change.abs() < 0.001, "the volume changed by {:.4}%", change * 100.0);
     std::fs::remove_dir_all(&dir).ok();
 }

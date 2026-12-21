@@ -48,6 +48,8 @@ pub struct Options {
     pub frames: Option<u64>,
     pub fixed_step: Option<f64>,
     pub script: Option<PathBuf>,
+    /// `--cpp-edge-walls`: the C++ program's leaking edge walls, for the comparisons with it (tools/g1).
+    pub cpp_edge_walls: bool,
     pub screenshots: Vec<(u64, PathBuf)>,
     /// The settings file; `platform::settings_file()` when not given. A missing file means the defaults.
     pub settings: Option<PathBuf>,
@@ -169,6 +171,7 @@ fn water_settings(s: &Settings) -> WaterSettings {
         water_min_time_step: s.water_min_time_step as f32,
         water_amortize_cfl: s.water_amortize_cfl,
         water_edge_walls: s.water_edge_walls,
+        cpp_edge_walls: false,
         rain_elevation_range: (s.rain_elevation_range[0], s.rain_elevation_range[1]),
         rain_strength: s.rain_strength as f32,
         global_water_add_rate: s.global_water_add_rate as f32,
@@ -332,7 +335,7 @@ impl Sandbox {
 
         let mut terrain = Terrain::new(&gl, &opts.shaders, depth_size, &intrinsics, &layout.base_plane)?;
         terrain.set_color_map(&gl, &map, &color_plane(&s, &layout));
-        let water_settings = water_settings(&s);
+        let water_settings = WaterSettings { cpp_edge_walls: opts.cpp_edge_walls, ..water_settings(&s) };
         let water = if water_settings.water_speed > 0.0 {
             let mut w = Water::new(&gl, &opts.shaders, &water_settings, &layout, elevation)?;
             w.attenuation = (1.0 - s.water_attenuation) as f32;

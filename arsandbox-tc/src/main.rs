@@ -45,7 +45,7 @@ fn filter_dump(args: &[String]) -> Result<(), String> {
 const USAGE: &str = "Usage:
   arsandbox-tc [--source <source>] [--settings <sandbox.toml>] [--box-layout <file>] [--projector-matrix <file>]
                [--window <w>x<h>] [--display <name>] [--frames <n>] [--fixed-step <seconds>]
-               [--script <file>] [--screenshot <frame>:<file.png>]...
+               [--script <file>] [--screenshot <frame>:<file.png>]... [--cpp-edge-walls]
   arsandbox-tc --setup [--source <source>] [--window <w>x<h>] [--display <name>] [--settings-dir <folder>]
   arsandbox-tc --send '<command>' [--settings <sandbox.toml>]
   arsandbox-tc camera [--seconds <n>, default 10] [--out <folder for the pictures>]
@@ -107,6 +107,7 @@ fn parse_run(args: &[String]) -> Result<Options, String> {
                 let (f, p) = v.split_once(':').ok_or_else(|| bad(&v))?;
                 o.screenshots.push((f.parse().map_err(|_| bad(&v))?, p.into()));
             }
+            "--cpp-edge-walls" => o.cpp_edge_walls = true,
             _ => return Err(format!("Unknown argument {a}.\n{USAGE}")),
         }
     }

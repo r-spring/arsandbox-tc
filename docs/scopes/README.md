@@ -28,6 +28,8 @@ Status: scopes approved by the owner on 2026-12-20. Nothing is built yet.
 | TC lives in a new repository of its own | owner, 2026-12-20 |
 | One named Windows PC, with an NVIDIA card, is the Windows test PC | owner, 2026-12-20 |
 | The repository is `r-spring/arsandbox-tc`, public | owner, 2026-12-20 |
+| Water edge walls are closed: no water crosses the box edge, so TC's water differs from the C++ program's near the edge (`--cpp-edge-walls` keeps the C++ edges for the comparisons) | owner, 2026-12-20 |
+| Worlds next, before a scope for the fork features, with a look editor (colours, animation and fractal layers) in a window of its own | owner, 2026-12-20 |
 
 ## What already exists, and what this replaces
 

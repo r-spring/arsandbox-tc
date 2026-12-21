@@ -24,6 +24,9 @@ pub struct WaterSettings {
     pub water_min_time_step: f32,
     pub water_amortize_cfl: bool,
     pub water_edge_walls: bool,
+    /// TC only (`--cpp-edge-walls`): the C++ program's edge walls, which let water cross the box edge. For the
+    /// comparisons with its recorded output; the sandbox itself has closed walls (owner, 2026-12-20).
+    pub cpp_edge_walls: bool,
     pub rain_elevation_range: (f64, f64),
     /// cm/s of rain under the pointer while R is held (F dries at the same rate).
     pub rain_strength: f32,
@@ -153,6 +156,17 @@ fn ortho(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64) -> Mat4 {
 const MARKER_VS: &str = "uniform mat4 pmv;\nin vec4 position;\nvoid main(){gl_Position=pmv*position;}\n";
 const MARKER_FS: &str = "out vec4 fragColor;\nvoid main(){fragColor=vec4(0.0,0.0,1.0,0.333);}\n";
 
+/// The box edge. `CppWalls` runs no boundary pass, as the C++ program does with edge walls: the edge cells' clamped
+/// copies are then an open boundary and water crosses the edge at the edge cell's momentum (+3.0% of the water in
+/// 1,000 sub-steps on maui). `Walls` zeroes the edge cells' momentum instead, which keeps it within 0.003%.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Edges {
+    /// Dries the outermost cells (`waterEdgeWalls = false`).
+    Drain,
+    Walls,
+    CppWalls,
+}
+
 struct Programs {
     bathymetry: Program,
     adapt: Program,
@@ -188,11 +202,8 @@ pub struct Water {
     pub snow_melt: f32,
     /// Added to every cell per second (`evaporationRate`, the 1 and 2 keys).
     pub water_deposit: f32,
-    /// Dries the outermost cells after each step. Off with edge walls, and then the edge cells' clamped copies act as
-    /// open, not closed, boundaries: water crosses the box edge at the edge cell's momentum. That is the C++
-    /// behaviour, kept: on maui it adds 3.0% of the water in 1,000 sub-steps; zeroing the edge momentum instead
-    /// keeps it within 0.003% (tests/water.rs).
-    dry_boundary: bool,
+    /// What the outermost cells do after each step.
+    edges: Edges,
     clear_pending: bool,
     // The double-buffered grids and their current slots; quantity has a third, scratch slot for the Euler step.
     bathymetry: [glow::Texture; 2],
@@ -335,7 +346,11 @@ impl Water {
             snow_line: clamp(settings.snow_line, elevation.0, elevation.1) as f32,
             snow_melt: settings.snow_melt as f32,
             water_deposit: settings.evaporation_rate as f32,
-            dry_boundary: !settings.water_edge_walls,
+            edges: match (settings.water_edge_walls, settings.cpp_edge_walls) {
+                (false, _) => Edges::Drain,
+                (true, false) => Edges::Walls,
+                (true, true) => Edges::CppWalls,
+            },
             clear_pending: false,
             bathymetry,
             current_bathymetry: 0,
@@ -526,14 +541,17 @@ impl Water {
         Self::bind(gl, p, "derivativeSampler", 2, self.derivative);
         self.draw_quad(gl);
 
-        if self.dry_boundary {
+        if self.edges != Edges::CppWalls {
             let p = &self.programs.boundary;
             p.bind(gl);
             Self::bind(gl, p, "bathymetrySampler", 0, self.bathymetry[self.current_bathymetry]);
             unsafe {
+                // Walls keep the edge cells' water and take only their momentum: no water crosses the edge.
+                gl.color_mask(self.edges == Edges::Drain, true, true, true);
                 gl.bind_vertex_array(Some(self.border.vao));
                 gl.draw_arrays(glow::LINE_LOOP, 0, 4);
                 gl.bind_vertex_array(None);
+                gl.color_mask(true, true, true, true);
             }
         }
         self.current_quantity = 1 - cur;

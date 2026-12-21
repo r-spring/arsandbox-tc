@@ -27,7 +27,7 @@ run_tc() {
 
 for scene in maui maui2; do
     s="$g0/streams/$scene"
-    common=(--settings "$out/sandbox.toml" --source "file:$s" --box-layout "$s-boxlayout.txt" --projector-matrix "$s-matrix.dat" --window 1600x1200 --fixed-step 0.0333333)
+    common=(--cpp-edge-walls --settings "$out/sandbox.toml" --source "file:$s" --box-layout "$s-boxlayout.txt" --projector-matrix "$s-matrix.dat" --window 1600x1200 --fixed-step 0.0333333)
     d="$out/$scene-terrain"; mkdir -p "$d"
     printf '%s\n' "150 dumpFiltered $d/filtered-150.dump" "150 screenshot $d/150.png" "200 useContourLines off" \
         "210 screenshot $d/210.png" > "$d/script.txt"
