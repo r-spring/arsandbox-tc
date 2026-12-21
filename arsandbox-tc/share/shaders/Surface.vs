@@ -39,8 +39,9 @@ void main()
 	/* Get the vertex' depth image-space z coordinate from the texture: */
 	vec4 vertexDic=vec4(position,0.0,1.0);
 	/* TC: the depth of the vertex' own camera pixel; the position may have been moved by lens correction: */
-	ivec2 depthSize=textureSize(depthSampler);
-	vertexDic.z=texture(depthSampler,vec2(gl_VertexID%depthSize.x,gl_VertexID/depthSize.x)+vec2(0.5)).r;
+	int depthWidth=textureSize(depthSampler).x;
+	int depthRow=gl_VertexID/depthWidth;
+	vertexDic.z=texelFetch(depthSampler,ivec2(gl_VertexID-depthRow*depthWidth,depthRow)).r;
 	
 	/* Transform the vertex from depth image space to camera space and normalize it: */
 	vec4 vertexCc=depthProjection*vertexDic;

@@ -22,6 +22,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 ***********************************************************************/
 
 
+#ifdef LAVA
 /**********************************************************************
 Helper functions to calculate 3D simplex Perlin noise. Code from Ian
 McEwan, David Sheets, Stefan Gustavson, and Mark Richardson, according
@@ -119,6 +120,7 @@ float snoise(vec3 v)
   return 42.0 * dot( m*m, vec4( dot(p0,x0), dot(p1,x1),
                                 dot(p2,x2), dot(p3,x3) ) );
   }
+#endif
 
 /**********************
 Water shading function:
@@ -134,6 +136,9 @@ uniform vec3 waterColor; // New uniform for water color
 uniform vec3 waterReflectionColor; // New uniform for water reflection color
 
 in vec2 waterTexCoord; // Texture coordinate for water level texture
+
+/* Normalized normalize(vec3(0.075, 0.075, 1.0)). */
+const vec3 WATER_LIGHT_DIR=vec3(0.07458165,0.07458165,0.99442202);
 
 /***********************************************************************
 Water shading function using a one-component water level texture and
@@ -168,7 +173,7 @@ void addWaterColor(in vec2 fragCoord,inout vec4 baseColor)
 		float syp=texture(snowSampler,vec2(waterTexCoord.x,waterTexCoord.y+1.0)).r+texture(bathymetrySampler,vec2(waterTexCoord.x-0.5,waterTexCoord.y+0.5)).r;
 		float sym=texture(snowSampler,vec2(waterTexCoord.x,waterTexCoord.y-1.0)).r+texture(bathymetrySampler,vec2(waterTexCoord.x-0.5,waterTexCoord.y-1.5)).r;
 		vec3 sn=normalize(vec3((sxm-sxp)*waterCellSize.y,(sym-syp)*waterCellSize.x,2.0*waterCellSize.x*waterCellSize.y));
-		float colorS=pow(dot(sn,normalize(vec3(0.075,0.075,1.0))),100.0)*0.25+0.75;
+		float colorS=pow(dot(sn,WATER_LIGHT_DIR),100.0)*0.25+0.75;
 		
 		vec4 snowColor=vec4(colorS,colorS,colorS,1.0);
 		#else
@@ -181,27 +186,38 @@ void addWaterColor(in vec2 fragCoord,inout vec4 baseColor)
 	
 	if(waterLevel>snowLevel+1.0e-4)
 		{
-		/* Calculate the water color: */
-		// float colorW=max(snoise(vec3(fragCoord*0.05,waterAnimationTime*0.25)),0.0); // Simple noise function
-		
-		vec3 wn=normalize(vec3((texture(quantitySampler,vec2(waterTexCoord.x-1.0,waterTexCoord.y)).r-
-		                        texture(quantitySampler,vec2(waterTexCoord.x+1.0,waterTexCoord.y)).r)*waterCellSize.y,
-		                       (texture(quantitySampler,vec2(waterTexCoord.x,waterTexCoord.y-1.0)).r-
-		                        texture(quantitySampler,vec2(waterTexCoord.x,waterTexCoord.y+1.0)).r)*waterCellSize.x,
-		                       2.0*waterCellSize.x*waterCellSize.y));
-		float specular=pow(dot(wn,normalize(vec3(0.075,0.075,1.0))),100.0);
-
 		/* Effective water color / specular, possibly modified by the lava effect below
-		   (an exact no-op for a non-red waterColor). */
+		   (an exact no-op for a non-red waterColor, compiled out when !LAVA). */
 		vec3 effectiveWaterColor=waterColor;
-		float effectiveSpecular=specular;
+		float effectiveSpecular=0.0;
 
+		#ifdef LAVA
 		/*******************************************************************
 		Living Lava gate: a red-dominant configured waterColor switches the
 		water into lava mode. Derived purely from existing uniforms.
 		*******************************************************************/
 		float lavaness=smoothstep(0.15,0.35,waterColor.r-max(waterColor.g,waterColor.b));
+		if(lavaness<1.0)
+		#endif
+			{
+			float dx=(texture(quantitySampler,vec2(waterTexCoord.x-1.0,waterTexCoord.y)).r-
+			          texture(quantitySampler,vec2(waterTexCoord.x+1.0,waterTexCoord.y)).r)*waterCellSize.y;
+			float dy=(texture(quantitySampler,vec2(waterTexCoord.x,waterTexCoord.y-1.0)).r-
+			          texture(quantitySampler,vec2(waterTexCoord.x,waterTexCoord.y+1.0)).r)*waterCellSize.x;
+			float dz=2.0*waterCellSize.x*waterCellSize.y;
+			float invLen=inversesqrt(dx*dx+dy*dy+dz*dz);
+			/* Clamp to avoid undefined pow(negative, 100.0) on steep wave backfaces; 100 = 64 + 32 + 4. */
+			float ndl=max((dx*WATER_LIGHT_DIR.x+dy*WATER_LIGHT_DIR.y+dz*WATER_LIGHT_DIR.z)*invLen,0.0);
+			float s2=ndl*ndl;
+			float s4=s2*s2;
+			float s8=s4*s4;
+			float s16=s8*s8;
+			float s32=s16*s16;
+			float s64=s32*s32;
+			effectiveSpecular=s64*s32*s4;
+			}
 
+		#ifdef LAVA
 		/*******************************************************************
 		Feature 2: Living Lava - dark crust with incandescent cracks,
 		driven by slowly drifting turbulence. Contributes nothing when
@@ -221,9 +237,12 @@ void addWaterColor(in vec2 fragCoord,inout vec4 baseColor)
 			   Spatial phase derived from lavaPos (no extra snoise) so
 			   different cracks breathe at different offsets.
 			   TUNE: 0.8 = breath frequency, 4.7 = spatial phase scale. */
-			float spatialPhase=dot(lavaPos.xy,vec2(4.7,3.1));
-			float throb=0.75+0.25*sin(waterAnimationTime*0.8+spatialPhase);
-			incandescence*=throb;
+			if(incandescence>0.0)
+				{
+				float spatialPhase=dot(lavaPos.xy,vec2(4.7,3.1));
+				float throb=0.75+0.25*sin(waterAnimationTime*0.8+spatialPhase);
+				incandescence*=throb;
+				}
 
 			/* Dark basalt crust vs. emissive molten core: */
 			vec3 crustColor=vec3(0.15,0.02,0.0); /* TUNE: near-black red crust */
@@ -237,14 +256,16 @@ void addWaterColor(in vec2 fragCoord,inout vec4 baseColor)
 			float timeBin=floor(waterAnimationTime*4.0);
 			/* Three-step hash (Wang hash style, stays in [0,1]): */
 			float h=fract(sin(dot(emberCell,vec2(127.1,311.7))+timeBin*19.3)*43758.5453);
-			float h2=fract(sin(h*923.4+timeBin*7.7)*38491.2);
-			float emberOn=step(0.97,h);          /* ~3% of cells active */
-			/* Color: mix orange to white by a per-spark brightness roll: */
-			vec3 emberColor=mix(vec3(1.0,0.4,0.05),vec3(1.0,0.95,0.8),h2);
-			lavaColor=mix(lavaColor,emberColor,emberOn*(1.0-incandescence));
+			if(h>=0.97)
+				{
+				float h2=fract(sin(h*923.4+timeBin*7.7)*38491.2);
+				/* Color: mix orange to white by a per-spark brightness roll: */
+				vec3 emberColor=mix(vec3(1.0,0.4,0.05),vec3(1.0,0.95,0.8),h2);
+				lavaColor=mix(lavaColor,emberColor,1.0-incandescence);
+				}
 
 			/* Shore glow: hot incandescent rim where lava pool is shallow.
-			   waterLevel small → lava edge glows orange-white against sand.
+			   waterLevel small -> lava edge glows orange-white against sand.
 			   TUNE: 0.0..0.12 = thin-sheet depth range for the rim effect. */
 			float shoreGlow=1.0-smoothstep(0.0,0.12,waterLevel);
 			vec3 shoreColor=mix(waterColor*2.5,vec3(1.0,0.8,0.3),0.6);
@@ -254,6 +275,7 @@ void addWaterColor(in vec2 fragCoord,inout vec4 baseColor)
 			/* Lava is matte - suppress the specular glint proportionally: */
 			effectiveSpecular*=1.0-lavaness;
 			}
+		#endif
 
 		/* Apply water color as base with colored specular highlights */
 		vec4 finalWaterColor=vec4(effectiveWaterColor + waterReflectionColor * effectiveSpecular, 1.0);

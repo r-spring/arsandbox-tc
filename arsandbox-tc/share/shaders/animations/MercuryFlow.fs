@@ -54,6 +54,25 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
     vec4 wD = texture2D(iChannel2, uv + vec2(0.5, -4.5) * px);
     vec4 water = 0.25 * (wR + wL + wU + wD);
     float depth = water.r;
+    float rim = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    float rimFade = smoothstep(0.04, 0.09, rim);
+    if (rimFade <= 0.0)
+    {
+        fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    /* Beaded shore: the wet edge wanders with fine noise. Films thinner than
+       about 0.015 (the simulation's streaky residue) stay sand, and nothing
+       shows against the box walls. */
+    float beads = mfNoise(fragCoord.xy * (1.0 / 9.0) + vec2(-0.13, 0.11) * t + 101.0).x;
+    float wet = smoothstep(0.35, 0.65, depth * 25.0 + (beads - 0.5) * 0.7) * rimFade;
+    if (wet <= 0.0)
+    {
+        fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
     /* Still water reads as +-1/255 of flow: ignore that, or it scratches
        the surface with stripes. */
     vec2 flow = water.gb - 0.5;
@@ -68,15 +87,15 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
     float a = fract(ph);
     float b = fract(ph + 0.5);
     float wa = 1.0 - abs(2.0 * a - 1.0);
-    vec2 carry = flow * 7.0 / 0.21;
+    vec2 carry = flow * (7.0 / 0.21);
     vec2 ca = carry * a;
     vec2 cb = carry * b;
     vec2 drift = vec2(0.07, 0.04) * t;
     float h0 = mfSwell(q, ca, cb, wa, drift);
     float hx = mfSwell(q + vec2(0.04, 0.0), ca, cb, wa, drift);
     float hy = mfSwell(q + vec2(0.0, 0.04), ca, cb, wa, drift);
-    vec2 grad = vec2(hx - h0, hy - h0) / 0.04;
-    grad /= sqrt(wa * wa + (1.0 - wa) * (1.0 - wa));
+    vec2 grad = vec2(hx - h0, hy - h0) * 25.0;
+    grad *= inversesqrt(wa * wa + (1.0 - wa) * (1.0 - wa));
 
     /* The swell strength breathes; faster water is choppier. */
     float swell = 0.55 + 0.65 * warp.w + 3.0 * length(flow);
@@ -84,33 +103,26 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
 
     /* The mirrored room: a dark floor; a silver sky, brightest at its edge
        and warmer to one side; a hot lamp; a soft violet fill; a cyan glint
-       on the steepest faces. Edges are smoothed over a pixel or two. */
+       on the steepest faces. Analytical AA avoids fwidth in non-uniform wet branch. */
     vec2 win = normalize(vec2(-0.55, 0.85));
     float k = dot(s, win);
     float side = dot(s, vec2(win.y, -win.x));
-    float aa = fwidth(k) + 0.006;
+    float aa = 0.006 + 0.006 * swell + 0.12 * length(menisc);
     vec3 floorCol = vec3(0.02, 0.03, 0.07) + vec3(0.08, 0.09, 0.13) * smoothstep(-0.30, 0.10, k);
     vec3 sky = mix(vec3(0.62, 0.70, 0.84), vec3(0.80, 0.76, 0.70), smoothstep(-0.25, 0.25, side));
-    sky *= 0.48 + 0.72 * exp(-max(k - 0.10, 0.0) / 0.045) - 0.18 * smoothstep(0.20, 0.50, k);
+    sky *= 0.48 + 0.72 * exp(-max(k - 0.10, 0.0) * (1.0 / 0.045)) - 0.18 * smoothstep(0.20, 0.50, k);
     vec3 env = mix(floorCol, sky, smoothstep(0.10 - aa, 0.10 + aa, k));
     vec2 lamp = s - vec2(-0.20, 0.30);
     env += vec3(1.00, 0.95, 0.86) * smoothstep(0.006, 0.002, dot(lamp, lamp));
     vec2 fill = s - vec2(0.30, -0.22);
-    env += vec3(0.30, 0.16, 0.58) * exp(-dot(fill, fill) / 0.012);
+    env += vec3(0.30, 0.16, 0.58) * exp(-dot(fill, fill) * (1.0 / 0.012));
     env += vec3(0.10, 0.50, 0.60) * smoothstep(0.40, 0.62, length(s)) * 0.4;
 
-    /* Beaded shore: the wet edge wanders with fine noise. Films thinner than
-       about 0.015 (the simulation's streaky residue) stay sand, and nothing
-       shows against the box walls. */
-    float beads = mfNoise(fragCoord.xy / 9.0 + vec2(-0.13, 0.11) * t + 101.0).x;
-    float wet = smoothstep(0.35, 0.65, depth / 0.04 + (beads - 0.5) * 0.7);
-    float rim = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    wet *= smoothstep(0.04, 0.09, rim);
     vec3 col = env * wet;
 
     /* Short trails: last frame's picture, carried by the flow and faded. */
     vec3 prev = texture2D(iChannel3, uv - flow * 6.0 * px).rgb;
-    col = max(col, prev * wet * exp(-dt / 0.12) - vec3(dt * 0.1));
+    col = max(col, prev * wet * exp(-dt * (1.0 / 0.12)) - vec3(dt * 0.1));
 
     col = min(col, vec3(0.92, 0.96, 1.0));
     fragColor = vec4(col, 1.0);

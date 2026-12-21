@@ -7,6 +7,7 @@
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
 use crate::geom::Plane;
+use std::borrow::Cow;
 use std::path::Path;
 
 pub const NUM_ENTRIES: usize = 256;
@@ -80,9 +81,19 @@ pub fn parse_stops(text: &str, cpt: bool) -> Result<Vec<Stop>, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
         let err = || format!("line {} is not a colour map entry", n + 1);
-        let line = if cpt { line.to_string() } else { line.split_once(',').map(|(k, rest)| format!("{k} {rest}")).ok_or_else(err)? };
-        let v: Vec<f64> = line.split_whitespace().map(vrui_number).collect::<Option<_>>().ok_or_else(err)?;
-        if v.len() != 4 {
+        let line: Cow<'_, str> = if cpt {
+            Cow::Borrowed(line)
+        } else {
+            Cow::Owned(line.split_once(',').map(|(k, rest)| format!("{k} {rest}")).ok_or_else(err)?)
+        };
+        let mut it = line.split_whitespace();
+        let v = [
+            vrui_number(it.next().ok_or_else(err)?).ok_or_else(err)?,
+            vrui_number(it.next().ok_or_else(err)?).ok_or_else(err)?,
+            vrui_number(it.next().ok_or_else(err)?).ok_or_else(err)?,
+            vrui_number(it.next().ok_or_else(err)?).ok_or_else(err)?,
+        ];
+        if it.next().is_some() {
             return Err(err());
         }
         let s = if cpt { 255.0 } else { 1.0 };
@@ -117,29 +128,27 @@ impl ColorMap {
         if stops.is_empty() {
             return Err("the colour map has no entries".into());
         }
-        if stops.windows(2).any(|s| s[1].0 < s[0].0) {
+        if stops.windows(2).any(|s| !(s[1].0 >= s[0].0)) {
             return Err("the colour map keys do not go up".into());
         }
         // The colours are spread from the first height to the last: with no distance between them, every one is NaN.
-        if stops[stops.len() - 1].0 <= stops[0].0 {
+        if !(stops[stops.len() - 1].0 > stops[0].0) {
             return Err("the colour map needs two different heights".into());
         }
-        let keys: Vec<f64> = stops.iter().map(|s| s.0).collect();
-        let colors: Vec<[f32; 4]> = stops.iter().map(|s| [s.1[0], s.1[1], s.1[2], 1.0]).collect();
-        Ok(Self::from_keys(&keys, &colors))
+        Ok(Self::from_keys(stops))
     }
 
     /// Vrui's `GLColorMap::setColors`: piecewise-linear colours sampled at 256 even steps.
-    fn from_keys(keys: &[f64], colors: &[[f32; 4]]) -> ColorMap {
-        let (min, max) = (keys[0], keys[keys.len() - 1]);
-        let n = keys.len();
+    fn from_keys(stops: &[Stop]) -> ColorMap {
+        let (min, max) = (stops[0].0, stops[stops.len() - 1].0);
+        let n = stops.len();
         let entries = (0..NUM_ENTRIES)
             .map(|i| {
                 let val = i as f64 * (max - min) / (NUM_ENTRIES - 1) as f64 + min;
                 let (mut l, mut r) = (0, n);
                 while r - l > 1 {
                     let m = (l + r) >> 1;
-                    if keys[m] <= val {
+                    if stops[m].0 <= val {
                         l = m;
                     } else {
                         r = m;
@@ -147,10 +156,12 @@ impl ColorMap {
                 }
                 // Past the last key there is nothing to blend with (Vrui reads past its array here; the weight is 0).
                 if r < n {
-                    let w = ((val - keys[l]) / (keys[r] - keys[l])) as f32;
-                    std::array::from_fn(|j| colors[l][j] * (1.0 - w) + colors[r][j] * w)
+                    let w = ((val - stops[l].0) / (stops[r].0 - stops[l].0)) as f32;
+                    let (cl, cr) = (stops[l].1, stops[r].1);
+                    [cl[0] * (1.0 - w) + cr[0] * w, cl[1] * (1.0 - w) + cr[1] * w, cl[2] * (1.0 - w) + cr[2] * w, 1.0]
                 } else {
-                    colors[n - 1]
+                    let cl = stops[n - 1].1;
+                    [cl[0], cl[1], cl[2], 1.0]
                 }
             })
             .collect();
@@ -193,6 +204,8 @@ mod tests {
         // One height, once or twice: nothing to spread the colours over.
         assert!(ColorMap::parse("5 0 0 0\n", true).is_err());
         assert!(ColorMap::parse("5 0 0 0\n5 255 0 0\n", true).is_err());
+        assert!(ColorMap::from_stops(&[(f64::NAN, [0.0; 3]), (1.0, [1.0; 3])]).is_err());
+        assert!(ColorMap::from_stops(&[(0.0, [0.0; 3]), (f64::NAN, [1.0; 3])]).is_err());
         assert!(ColorMap::parse("\u{feff}0 0 0 0\n1 255 0 0\n", true).is_ok());
     }
 

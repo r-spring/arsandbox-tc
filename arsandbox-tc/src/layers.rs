@@ -15,7 +15,6 @@ use crate::terrain::Terrain;
 use crate::water::{base_transform, ortho};
 use glow::HasContext;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Layers drawn at once; more in a world are left out.
@@ -146,6 +145,68 @@ pub struct WaterGrids {
     pub size: (usize, usize),
 }
 
+struct LayerProgram {
+    program: Program,
+    uses_sand: bool,
+    uses_water: bool,
+    uses_prev: bool,
+    i_time: Option<glow::UniformLocation>,
+    i_time_delta: Option<glow::UniformLocation>,
+    i_frame_rate: Option<glow::UniformLocation>,
+    i_frame: Option<glow::UniformLocation>,
+    i_date: Option<glow::UniformLocation>,
+    sandbox_params0: Option<glow::UniformLocation>,
+}
+
+impl LayerProgram {
+    fn new(gl: &glow::Context, program: Program) -> LayerProgram {
+        let (w, h) = SIZE;
+        program.bind(gl);
+        unsafe {
+            if let Some(l) = program.uniform_location("iResolution") {
+                gl.uniform_3_f32(Some(l), w as f32, h as f32, 1.0);
+            }
+            if let Some(l) = program.uniform_location("iMouse") {
+                gl.uniform_4_f32(Some(l), w as f32 / 2.0, h as f32 / 2.0, 0.0, 0.0);
+            }
+            if let Some(l) = program.uniform_location("iSampleRate") {
+                gl.uniform_1_f32(Some(l), 44100.0);
+            }
+            if let Some(l) = program.uniform_location("iChannelResolution") {
+                let res = [256.0, 256.0, 1.0, w as f32, h as f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+                gl.uniform_3_f32_slice(Some(l), &res);
+            }
+            for (unit, name) in [(0, "iChannel0"), (1, "iChannel1"), (2, "iChannel2"), (3, "iChannel3")] {
+                if let Some(l) = program.uniform_location(name) {
+                    gl.uniform_1_i32(Some(l), unit);
+                }
+            }
+        }
+        let u = |n: &str| program.uniform_location(n).cloned();
+        let uses_sand = program.uniform_location("iChannel1").is_some();
+        let uses_water = program.uniform_location("iChannel2").is_some();
+        let uses_prev = program.uniform_location("iChannel3").is_some();
+        LayerProgram {
+            i_time: u("iTime"),
+            i_time_delta: u("iTimeDelta"),
+            i_frame_rate: u("iFrameRate"),
+            i_frame: u("iFrame"),
+            i_date: u("iDate"),
+            sandbox_params0: u("sandboxParams0"),
+            program,
+            uses_sand,
+            uses_water,
+            uses_prev,
+        }
+    }
+}
+
+struct PreviousSlot {
+    tex: glow::Texture,
+    /// Index into `Layers::programs` of the animation currently stored here, so switching animations clears stale trails.
+    program_idx: usize,
+}
+
 /// The layer pictures and what draws them. The animations' channels are fixed, as every animation of the fork
 /// expects them: 0 noise, 1 the sand's height, 2 the water, 3 the layer's own previous picture.
 pub struct Layers {
@@ -160,19 +221,24 @@ pub struct Layers {
     sand: glow::Texture,
     sand_fb: glow::Framebuffer,
     sand_program: Program,
+    sand_range_loc: Option<glow::UniformLocation>,
+    sand_key: Option<(u64, [u32; 2])>,
     water: glow::Texture,
     water_fb: glow::Framebuffer,
     water_program: Program,
+    water_size_loc: Option<glow::UniformLocation>,
+    water_norm_loc: Option<glow::UniformLocation>,
+    water_cleared: bool,
     /// The water channel's full depth and flow, in cm and cm²/s (the fork's defaults).
     water_norm: [f32; 2],
-    /// Each layer slot's previous picture, and the frame buffer that copies it.
-    previous: Vec<glow::Texture>,
+    /// Each layer slot's previous picture (allocated lazily only for animations that read `iChannel3`).
+    previous: [Option<PreviousSlot>; MAX_LAYERS],
     previous_fb: glow::Framebuffer,
     height_pmv: Mat4,
     transform: Mat4,
     floor: f32,
     /// Compiled animations by lower-case name; a missing or failed one keeps its error until `reload`.
-    programs: HashMap<String, Result<Program, String>>,
+    programs: Vec<(String, Result<LayerProgram, String>)>,
     last_time: Option<f64>,
     frame: i32,
 }
@@ -198,16 +264,10 @@ fn framebuffer(gl: &glow::Context, attach: impl Fn(&glow::Context)) -> Result<gl
         let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         if status != glow::FRAMEBUFFER_COMPLETE {
+            gl.delete_framebuffer(fb);
             return Err(format!("The graphics driver cannot draw the animation layers (frame buffer status {status:#x})."));
         }
         Ok(fb)
-    }
-}
-
-/// Sets a uniform the animation may have left out (the compiler drops unused ones).
-fn uniform(gl: &glow::Context, p: &Program, name: &str, set: impl Fn(&glow::UniformLocation)) {
-    if let Some(l) = unsafe { gl.get_uniform_location(p.id, name) } {
-        set(&l);
     }
 }
 
@@ -258,12 +318,19 @@ impl Layers {
         };
         let fb = framebuffer(gl, |gl| unsafe { gl.framebuffer_texture_layer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, Some(array), 0, 0) })?;
         let sand_program = Program::new(gl, "animation height", &[gl::GLSL_VERSION, FULL_SCREEN_VS], &[gl::GLSL_VERSION, SAND_FS])?;
+        sand_program.bind(gl);
+        sand_program.int(gl, "heightSampler", 0);
+        let sand_range_loc = sand_program.uniform_location("range").cloned();
         let water = texture_2d(gl, w, h, None, glow::CLAMP_TO_EDGE)?;
         let water_fb = framebuffer(gl, |gl| unsafe { gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(water), 0) })?;
         let water_program = Program::new(gl, "animation water", &[gl::GLSL_VERSION, FULL_SCREEN_VS], &[gl::GLSL_VERSION, WATER_FS])?;
-        let zero = vec![0u8; w * h * 4];
-        let previous = (0..MAX_LAYERS).map(|_| texture_2d(gl, w, h, Some(&zero), glow::CLAMP_TO_EDGE)).collect::<Result<Vec<_>, _>>()?;
-        let previous_fb = framebuffer(gl, |gl| unsafe { gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(previous[0]), 0) })?;
+        water_program.bind(gl);
+        water_program.int(gl, "quantitySampler", 0);
+        water_program.int(gl, "bathymetrySampler", 1);
+        water_program.vec2(gl, "outSize", [w as f32, h as f32]);
+        let water_size_loc = water_program.uniform_location("waterSize").cloned();
+        let water_norm_loc = water_program.uniform_location("norm").cloned();
+        let previous_fb = unsafe { gl.create_framebuffer()? };
         let vao = unsafe { gl.create_vertex_array()? };
         Ok(Layers {
             array,
@@ -275,16 +342,21 @@ impl Layers {
             sand,
             sand_fb,
             sand_program,
+            sand_range_loc,
+            sand_key: None,
             water,
             water_fb,
             water_program,
+            water_size_loc,
+            water_norm_loc,
+            water_cleared: false,
             water_norm: [1.0, 1.0],
-            previous,
+            previous: std::array::from_fn(|_| None),
             previous_fb,
             height_pmv,
             transform,
             floor: elevation.0 as f32,
-            programs: HashMap::new(),
+            programs: Vec::new(),
             last_time: None,
             frame: 0,
         })
@@ -298,12 +370,57 @@ impl Layers {
         }
     }
 
+    fn program_index(&mut self, gl: &glow::Context, name: &str, find: &impl Fn(&str) -> Option<PathBuf>) -> usize {
+        if let Some(idx) = self.programs.iter().position(|(k, _)| {
+            if name.is_ascii() && k.is_ascii() {
+                k.eq_ignore_ascii_case(name)
+            } else {
+                *k == name.to_lowercase()
+            }
+        }) {
+            return idx;
+        }
+        let key = name.to_lowercase();
+        let res = (|| {
+            let path = find(name).ok_or_else(|| format!("There is no animation called {name}."))?;
+            let source = std::fs::read_to_string(&path).map_err(|e| format!("Cannot read the animation {}: {e}", path.display()))?;
+            compile(gl, name, &source).map(|p| LayerProgram::new(gl, p))
+        })();
+        self.programs.push((key, res));
+        self.programs.len() - 1
+    }
+
     /// Forgets the compiled animations, so changed files are read again.
     pub fn reload(&mut self, gl: &glow::Context) {
-        for (_, p) in self.programs.drain() {
-            if let Ok(p) = p {
-                p.delete(gl);
+        for (_, p) in self.programs.drain(..) {
+            if let Ok(lp) = p {
+                lp.program.delete(gl);
             }
+        }
+        for slot in &mut self.previous {
+            if let Some(prev) = slot.take() {
+                unsafe { gl.delete_texture(prev.tex) };
+            }
+        }
+    }
+
+    /// Releases all OpenGL resources owned by the layer renderer.
+    pub fn delete(&mut self, gl: &glow::Context) {
+        self.reload(gl);
+        self.height_fb.delete(gl);
+        self.sand_program.delete(gl);
+        self.water_program.delete(gl);
+        unsafe {
+            gl.delete_framebuffer(self.fb);
+            gl.delete_framebuffer(self.sand_fb);
+            gl.delete_framebuffer(self.water_fb);
+            gl.delete_framebuffer(self.previous_fb);
+            gl.delete_texture(self.array);
+            gl.delete_texture(self.noise);
+            gl.delete_texture(self.height);
+            gl.delete_texture(self.sand);
+            gl.delete_texture(self.water);
+            gl.delete_vertex_array(self.vao);
         }
     }
 
@@ -321,9 +438,14 @@ impl Layers {
         range: (f64, f64),
         find: impl Fn(&str) -> Option<PathBuf>,
     ) -> (Option<LayerLook>, Vec<String>) {
-        let active: Vec<&Layer> = layers.iter().filter(|l| l.on && l.opacity > 0.0).take(MAX_LAYERS).collect();
+        let mut active: [Option<&Layer>; MAX_LAYERS] = [None; MAX_LAYERS];
+        let mut active_count = 0usize;
+        for l in layers.iter().filter(|l| l.on && l.opacity > 0.0).take(MAX_LAYERS) {
+            active[active_count] = Some(l);
+            active_count += 1;
+        }
         let mut errors = Vec::new();
-        if active.is_empty() {
+        if active_count == 0 {
             self.last_time = None;
             return (None, errors);
         }
@@ -331,52 +453,84 @@ impl Layers {
         let delta = self.last_time.map_or(0.0, |t| (time - t).max(0.0));
         self.last_time = Some(time);
         self.frame += 1;
+
+        // Resolve/compile active programs first so we can skip unused sand/water channel passes.
+        let mut prog_indices = [0usize; MAX_LAYERS];
+        let mut needs_sand = false;
+        let mut needs_water = false;
+        for i in 0..active_count {
+            let layer = active[i].unwrap();
+            let idx = self.program_index(gl, &layer.animation, &find);
+            prog_indices[i] = idx;
+            if let Ok(lp) = &self.programs[idx].1 {
+                needs_sand |= lp.uses_sand;
+                needs_water |= lp.uses_water;
+            }
+        }
+
         unsafe {
             gl.disable(glow::DEPTH_TEST);
             gl.viewport(0, 0, w as i32, h as i32);
-            // The sand's height, then as grey for the animations.
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.height_fb.id));
-            gl.clear_buffer_f32_slice(glow::COLOR, 0, &[self.floor, 0.0, 0.0, 1.0]);
         }
-        terrain.draw_elevation(gl, &self.height_pmv);
-        let p = &self.sand_program;
-        unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.sand_fb)) };
-        p.bind(gl);
-        p.texture(gl, "heightSampler", 0, glow::TEXTURE_RECTANGLE, self.height);
-        p.vec2(gl, "range", [range.0 as f32, range.1 as f32]);
-        self.draw_full(gl);
-        unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.water_fb)) };
-        match water {
-            Some(g) => {
-                let p = &self.water_program;
-                p.bind(gl);
-                p.texture(gl, "quantitySampler", 0, glow::TEXTURE_RECTANGLE, g.quantity);
-                p.texture(gl, "bathymetrySampler", 1, glow::TEXTURE_RECTANGLE, g.bathymetry);
-                p.vec2(gl, "waterSize", [g.size.0 as f32, g.size.1 as f32]);
-                p.vec2(gl, "outSize", [w as f32, h as f32]);
-                p.vec2(gl, "norm", self.water_norm);
+        if needs_sand {
+            let sand_key = (terrain.depth_version(), [(range.0 as f32).to_bits(), (range.1 as f32).to_bits()]);
+            if self.sand_key != Some(sand_key) {
+                unsafe {
+                    // The sand's height, then as grey for the animations.
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.height_fb.id));
+                    gl.clear_buffer_f32_slice(glow::COLOR, 0, &[self.floor, 0.0, 0.0, 1.0]);
+                }
+                terrain.draw_elevation(gl, &self.height_pmv);
+                unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.sand_fb)) };
+                self.sand_program.bind(gl);
+                unsafe {
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(self.height));
+                    gl.uniform_2_f32_slice(self.sand_range_loc.as_ref(), &[range.0 as f32, range.1 as f32]);
+                }
                 self.draw_full(gl);
+                self.sand_key = Some(sand_key);
             }
-            None => unsafe { gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 1.0]) },
+        }
+        if needs_water {
+            match water {
+                Some(g) => {
+                    unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.water_fb)) };
+                    self.water_program.bind(gl);
+                    unsafe {
+                        gl.active_texture(glow::TEXTURE0);
+                        gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(g.quantity));
+                        gl.active_texture(glow::TEXTURE1);
+                        gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(g.bathymetry));
+                        gl.uniform_2_f32_slice(self.water_size_loc.as_ref(), &[g.size.0 as f32, g.size.1 as f32]);
+                        gl.uniform_2_f32_slice(self.water_norm_loc.as_ref(), &self.water_norm);
+                    }
+                    self.draw_full(gl);
+                    self.water_cleared = false;
+                }
+                None if !self.water_cleared => {
+                    unsafe {
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.water_fb));
+                        gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 1.0]);
+                    }
+                    self.water_cleared = true;
+                }
+                None => {}
+            }
         }
 
-        let mut params = Vec::new();
-        let tex = |v: f64| ((v - range.0) / (range.1 - range.0)) as f32;
+        let mut params = Vec::with_capacity(active_count);
+        let inv_range = 1.0 / (range.1 - range.0);
+        let tex = |v: f64| ((v - range.0) * inv_range) as f32;
+        let fps = if delta > 0.0 { (1.0 / delta) as f32 } else { 30.0 };
         unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fb)) };
-        for (i, layer) in active.iter().enumerate() {
-            unsafe {
-                gl.framebuffer_texture_layer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, Some(self.array), 0, i as i32);
-                gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 1.0]);
-            }
+        for i in 0..active_count {
+            let layer = active[i].unwrap();
+            let idx = prog_indices[i];
             let band = layer.heights.map_or([-1.0e9, 1.0e9], |[a, b]| [tex(a), tex(b)]);
             params.push([layer.opacity.clamp(0.0, 1.0), Blend::ALL.iter().position(|b| *b == layer.blend).unwrap_or(0) as f32, band[0], band[1]]);
-            let program = self.programs.entry(layer.animation.to_lowercase()).or_insert_with(|| {
-                let path = find(&layer.animation).ok_or_else(|| format!("There is no animation called {}.", layer.animation))?;
-                let source = std::fs::read_to_string(&path).map_err(|e| format!("Cannot read the animation {}: {e}", path.display()))?;
-                compile(gl, &layer.animation, &source)
-            });
-            let p = match program {
-                Ok(p) => p,
+            let lp = match &self.programs[idx].1 {
+                Ok(lp) => lp,
                 Err(e) => {
                     errors.push(e.clone());
                     // Not drawn, so not blended either: a black slice would still bend the colours in warp mode.
@@ -384,33 +538,80 @@ impl Layers {
                     continue;
                 }
             };
-            p.bind(gl);
+            unsafe {
+                gl.framebuffer_texture_layer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, Some(self.array), 0, i as i32);
+            }
+            let prev_tex = if lp.uses_prev {
+                let slot = &mut self.previous[i];
+                let need_clear = slot.as_ref().is_none_or(|p| p.program_idx != idx);
+                if slot.is_none() {
+                    if let Ok(tex) = texture_2d(gl, w, h, None, glow::CLAMP_TO_EDGE) {
+                        *slot = Some(PreviousSlot { tex, program_idx: idx });
+                    }
+                }
+                if let Some(p) = slot.as_mut() {
+                    if need_clear {
+                        p.program_idx = idx;
+                        unsafe {
+                            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.previous_fb));
+                            gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(p.tex), 0);
+                            gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 1.0]);
+                            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fb));
+                        }
+                    }
+                    Some(p.tex)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            lp.program.bind(gl);
             let speed = layer.speed as f64;
             unsafe {
-                uniform(gl, p, "iResolution", |l| gl.uniform_3_f32(Some(l), w as f32, h as f32, 1.0));
-                uniform(gl, p, "iTime", |l| gl.uniform_1_f32(Some(l), (time * speed) as f32));
-                uniform(gl, p, "iTimeDelta", |l| gl.uniform_1_f32(Some(l), (delta * speed) as f32));
-                uniform(gl, p, "iFrameRate", |l| gl.uniform_1_f32(Some(l), if delta > 0.0 { (1.0 / delta) as f32 } else { 30.0 }));
-                uniform(gl, p, "iFrame", |l| gl.uniform_1_i32(Some(l), self.frame));
-                uniform(gl, p, "iMouse", |l| gl.uniform_4_f32(Some(l), w as f32 / 2.0, h as f32 / 2.0, 0.0, 0.0));
-                uniform(gl, p, "iDate", |l| gl.uniform_4_f32(Some(l), 0.0, 0.0, 0.0, time as f32));
-                uniform(gl, p, "iSampleRate", |l| gl.uniform_1_f32(Some(l), 44100.0));
-                uniform(gl, p, "sandboxParams0", |l| gl.uniform_4_f32(Some(l), params[i][0], params[i][1], 0.0, 0.0));
-                let res = [256.0, 256.0, 1.0, w as f32, h as f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
-                uniform(gl, p, "iChannelResolution", |l| gl.uniform_3_f32_slice(Some(l), &res));
-                for (unit, (name, t)) in [("iChannel0", self.noise), ("iChannel1", self.sand), ("iChannel2", self.water), ("iChannel3", self.previous[i])].into_iter().enumerate() {
-                    gl.active_texture(glow::TEXTURE0 + unit as u32);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(t));
-                    uniform(gl, p, name, |l| gl.uniform_1_i32(Some(l), unit as i32));
+                if let Some(l) = &lp.i_time {
+                    gl.uniform_1_f32(Some(l), (time * speed) as f32);
+                }
+                if let Some(l) = &lp.i_time_delta {
+                    gl.uniform_1_f32(Some(l), (delta * speed) as f32);
+                }
+                if let Some(l) = &lp.i_frame_rate {
+                    gl.uniform_1_f32(Some(l), fps);
+                }
+                if let Some(l) = &lp.i_frame {
+                    gl.uniform_1_i32(Some(l), self.frame);
+                }
+                if let Some(l) = &lp.i_date {
+                    gl.uniform_4_f32(Some(l), 0.0, 0.0, 0.0, time as f32);
+                }
+                if let Some(l) = &lp.sandbox_params0 {
+                    gl.uniform_4_f32(Some(l), params[i][0], params[i][1], 0.0, 0.0);
+                }
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.noise));
+                if lp.uses_sand {
+                    gl.active_texture(glow::TEXTURE1);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(self.sand));
+                }
+                if lp.uses_water {
+                    gl.active_texture(glow::TEXTURE2);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(self.water));
+                }
+                if let Some(pt) = prev_tex {
+                    gl.active_texture(glow::TEXTURE3);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(pt));
                 }
             }
             self.draw_full(gl);
-            // Kept for the next frame's channel 3.
-            unsafe {
-                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.previous_fb));
-                gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(self.previous[i]), 0);
-                gl.blit_framebuffer(0, 0, w as i32, h as i32, 0, 0, w as i32, h as i32, glow::COLOR_BUFFER_BIT, glow::NEAREST);
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fb));
+            // Kept for the next frame's channel 3 only if this animation reads it.
+            if let Some(pt) = prev_tex {
+                unsafe {
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.previous_fb));
+                    gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(pt), 0);
+                    gl.blit_framebuffer(0, 0, w as i32, h as i32, 0, 0, w as i32, h as i32, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fb));
+                }
             }
         }
         unsafe {

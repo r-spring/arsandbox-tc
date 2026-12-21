@@ -41,7 +41,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
     float hc = texture2D(iChannel1, uv - o).r;
     float hd = texture2D(iChannel1, uv + vec2(-o.x, o.y)).r;
     float e = (ha + hb + hc + hd) * 0.25;
-    vec2 grad = vec2(ha + hb - hc - hd, ha + hd - hb - hc) * (res.y / 26.0);
+    vec2 grad = vec2(ha + hb - hc - hd, ha + hd - hb - hc) * (res.y * (1.0 / 26.0));
     float slope = length(grad);
     vec2 up = grad / max(slope, 1e-4);
     vec2 around = vec2(-up.y, up.x);
@@ -62,55 +62,71 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
     float inside = smoothstep(3.0, -30.0, dist);
     float deep = clamp((level - e) / 0.18, 0.0, 1.0);
     float rimFade = smoothstep(0.02, 0.12, slope) * band;
+    float fill = inside * (1.0 - 0.85 * smoothstep(0.55, 1.0, deep));
+
+    if (fill <= 0.0 && rimFade <= 0.0)
+    {
+        fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
 
     /* Swirl: round the contours (so round the dig, whatever its shape), sinking inward, faster deeper and
        when flooded. Drawn as two copies of a pattern carried along it, each restarting while the other
        shows, their beats offset across the box so nothing restarts all at once. */
     float spin = (0.05 + 0.10 * deep) * (1.0 + 0.7 * wet);
     vec2 vel = (around * spin - up * 0.02) * smoothstep(0.03, 0.25, slope) + flow * 0.2;
-    float phase = t / 2.4 + rn.g * 1.7;
+    float phase = t * (1.0 / 2.4) + rn.g * 1.7;
     float f0 = fract(phase);
     float f1 = fract(phase + 0.5);
     float wA = 1.0 - abs(2.0 * f0 - 1.0);
+    float f0t = f0 * 2.4;
+    float f1t = f1 * 2.4;
     vec2 sp = p * 6.0;
-    vec4 neb = mix(vpNoise(sp - vel * 6.0 * f1 * 2.4 + 71.0), vpNoise(sp - vel * 6.0 * f0 * 2.4 + 13.0), wA);
-    vec2 sq = p * 42.0;
-    float starA = vpNoise(sq - vel * 42.0 * f0 * 2.4 + 5.0).a;
-    float starB = vpNoise(sq - vel * 42.0 * f1 * 2.4 + 37.0).a;
-    float stars = smoothstep(0.90, 0.99, starA) * wA + smoothstep(0.90, 0.99, starB) * (1.0 - wA);
+    vec4 neb = mix(vpNoise(sp - vel * (6.0 * f1t) + 71.0), vpNoise(sp - vel * (6.0 * f0t) + 13.0), wA);
 
-    /* Inside, a window onto the void: indigo nebula swirling round the dig (black cannot be drawn, so the
-       void is this colour), whirlpool arcs on the dig's walls, bands of the depth sinking inward, broken and
-       bent by the swirl so they travel round the dig's own shape (let go where they would crowd closer
-       than a few pixels, or spread on flat sand), and stars; all fading out at the bottom, where the void
-       swallows the light. */
-    float fill = inside * (1.0 - 0.85 * smoothstep(0.55, 1.0, deep));
-    vec3 col = mix(vec3(0.20, 0.03, 0.55), vec3(0.46, 0.07, 0.88), smoothstep(0.30, 0.80, neb.r));
-    col = mix(col, vec3(0.04, 0.50, 0.58), smoothstep(0.62, 0.92, neb.g) * 0.6);
-    col *= (0.7 + 0.5 * neb.b) * fill;
-    float bands = e * 22.0 + (neb.r - 0.5) * 2.2 + t * 0.21;
-    float arcs = smoothstep(0.35, 1.0, 0.5 + 0.5 * cos(6.2832 * bands)) * (1.0 - smoothstep(0.10, 0.30, fwidth(bands)));
-    arcs *= smoothstep(0.25, 0.75, neb.b) * smoothstep(0.08, 0.30, slope);
-    col += vpPalette(neb.g * 0.6 + deep * 0.4 + t * 0.013) * arcs * 0.8 * fill;
-    col += vec3(0.85, 1.0, 0.90) * stars * fill;
+    vec3 col = vec3(0.0);
+    if (fill > 0.0)
+    {
+        vec2 sq = p * 42.0;
+        float starA = vpNoise(sq - vel * (42.0 * f0t) + 5.0).a;
+        float starB = vpNoise(sq - vel * (42.0 * f1t) + 37.0).a;
+        float stars = smoothstep(0.90, 0.99, starA) * wA + smoothstep(0.90, 0.99, starB) * (1.0 - wA);
 
-    /* The rim, thick and thin by turns, its bright knots carried round it by the swirl. */
-    float knot = neb.a;
-    float wide = 1.8 + 5.0 * knot * knot;
-    float rim = exp(-dist * dist / (wide * wide)) * rimFade;
-    float halo = exp(-abs(dist) / (9.0 + 16.0 * knot)) * rimFade;
-    vec3 rimCol = vpPalette(knot * 0.8 + rn.b * 0.6 + t * 0.021);
-    col += rimCol * halo * 0.35 + mix(rimCol, vec3(0.92, 1.0, 0.78), knot * knot) * rim * (0.55 + 0.6 * knot);
+        /* Inside, a window onto the void: indigo nebula swirling round the dig (black cannot be drawn, so the
+           void is this colour), whirlpool arcs on the dig's walls, bands of the depth sinking inward, broken and
+           bent by the swirl so they travel round the dig's own shape (analytical width avoids fwidth in branch),
+           and stars; all fading out at the bottom, where the void swallows the light. */
+        col = mix(vec3(0.20, 0.03, 0.55), vec3(0.46, 0.07, 0.88), smoothstep(0.30, 0.80, neb.r));
+        col = mix(col, vec3(0.04, 0.50, 0.58), smoothstep(0.62, 0.92, neb.g) * 0.6);
+        col *= (0.7 + 0.5 * neb.b) * fill;
+        float bands = e * 22.0 + (neb.r - 0.5) * 2.2 + t * 0.21;
+        float bandWidth = (22.0 * (abs(grad.x) + abs(grad.y)) + 14.0) / res.y;
+        float arcs = smoothstep(0.35, 1.0, 0.5 + 0.5 * cos(6.2832 * bands)) * (1.0 - smoothstep(0.10, 0.30, bandWidth));
+        arcs *= smoothstep(0.25, 0.75, neb.b) * smoothstep(0.08, 0.30, slope);
+        col += vpPalette(neb.g * 0.6 + deep * 0.4 + t * 0.013) * arcs * 0.8 * fill;
+        col += vec3(0.85, 1.0, 0.90) * stars * fill;
+    }
 
-    /* Corona: streaks up the slope outside the rim. Noise read at the point's foot on the rim is the same
-       all along its slope line, so streaks follow the sand; each reaches its own length and flickers. */
-    vec2 foot = p - up * (dist / res.y);
-    vec4 cn = vpNoise(foot * 16.0 + vec2(t * 0.11, t * 0.07));
-    vec4 wf = vec4(cos(t * 0.9), sin(t * 0.9), cos(t * 0.6 + 2.0), sin(t * 0.6 + 2.0));
-    float lick = clamp(0.5 + 1.2 * dot(cn - 0.5, wf), 0.0, 1.0);
-    float reach = 6.0 + 55.0 * lick * lick * (0.7 + 0.3 * breath);
-    float corona = smoothstep(-2.0, 4.0, dist) * exp(-max(dist, 0.0) / reach) * lick * rimFade;
-    col += vpPalette(lick * 0.5 + rn.b * 0.6 + t * 0.021 + 0.3) * corona * 0.45;
+    if (rimFade > 0.0)
+    {
+        /* The rim, thick and thin by turns, its bright knots carried round it by the swirl. */
+        float knot = neb.a;
+        float wide = 1.8 + 5.0 * knot * knot;
+        float rim = exp(-dist * dist / (wide * wide)) * rimFade;
+        float halo = exp(-abs(dist) / (9.0 + 16.0 * knot)) * rimFade;
+        vec3 rimCol = vpPalette(knot * 0.8 + rn.b * 0.6 + t * 0.021);
+        col += rimCol * halo * 0.35 + mix(rimCol, vec3(0.92, 1.0, 0.78), knot * knot) * rim * (0.55 + 0.6 * knot);
+
+        /* Corona: streaks up the slope outside the rim. Noise read at the point's foot on the rim is the same
+           all along its slope line, so streaks follow the sand; each reaches its own length and flickers. */
+        vec2 foot = p - up * (dist / res.y);
+        vec4 cn = vpNoise(foot * 16.0 + vec2(t * 0.11, t * 0.07));
+        vec4 wf = vec4(cos(t * 0.9), sin(t * 0.9), cos(t * 0.6 + 2.0), sin(t * 0.6 + 2.0));
+        float lick = clamp(0.5 + 1.2 * dot(cn - 0.5, wf), 0.0, 1.0);
+        float reach = 6.0 + 55.0 * lick * lick * (0.7 + 0.3 * breath);
+        float corona = smoothstep(-2.0, 4.0, dist) * exp(-max(dist, 0.0) / reach) * lick * rimFade;
+        col += vpPalette(lick * 0.5 + rn.b * 0.6 + t * 0.021 + 0.3) * corona * 0.45;
+    }
 
     fragColor = vec4(min(col, vec3(1.0)), 1.0);
 }

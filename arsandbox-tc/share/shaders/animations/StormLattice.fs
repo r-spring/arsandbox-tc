@@ -67,48 +67,62 @@ vec3 slStrike(vec2 p, float t, float period, float slot, vec2 res)
     s = hm > max(ha, hb) ? m : s;
     vec2 lp = p - (s - 0.5) * vec2(res.x / res.y, 1.0);
     float rr = length(lp);
-
-    /* Arms: level lines of the angle round the strike point, wandering more the further out they go, with
-       a jagged jitter of a few pixels; a branch peels off each arm at its own distance and side. */
-    float arms = 3.0 + floor(r.z * 3.0);
-    vec4 wa = slNoise(lp * 4.5 + r.xy * 211.0);
-    /* Read straight through the texture's linear filter, this noise has kinks: lightning zigzags. */
-    vec4 wb = texture2D(iChannel0, (lp * 22.0 + r.zw * 197.0) / 256.0);
-    vec4 wj = texture2D(iChannel0, (lp * 61.0 + r.xy * 151.0) / 256.0);
-    float ang = atan(lp.y, lp.x);
-    /* Unevenly spaced arms: the angle is bent by two slow waves round the point (never folding back). */
-    float bend = 1.0 + 0.55 * cos(ang + r2.y * 6.2832) + 0.44 * cos(2.0 * ang + r2.w * 6.2832);
-    ang += 0.55 * sin(ang + r2.y * 6.2832) + 0.22 * sin(2.0 * ang + r2.w * 6.2832);
-    float wobble = (wa.r - 0.5) * 2.2 * min(rr * 18.0, 1.0)
-                 + ((wb.g - 0.5) * 0.060 + (wj.b - 0.5) * 0.020) / max(rr, 0.03);
-    float F = (ang + wobble) * arms / 6.2832;
-    /* Arm widths from the angle alone: fwidth of the kinked jitter would jump at its texels. */
-    float perPx = arms / 6.2832 * bend / (res.y * max(rr, 0.004)) * 1.3;
-
     float reachMax = 0.14 + 0.16 * r2.x;
-    float reach = reachMax * (1.0 - exp(-age * 22.0)) * (0.8 + 0.4 * wa.a);
-    float tip = 1.0 - smoothstep(reach * 0.55, reach, rr);
+    float boltCore = 0.0;
+    float boltGlow = 0.0;
+    if (rr < reachMax * 1.2)
+    {
+        /* Arms: level lines of the angle round the strike point, wandering more the further out they go, with
+           a jagged jitter of a few pixels; a branch peels off each arm at its own distance and side. */
+        float arms = 3.0 + floor(r.z * 3.0);
+        vec4 wa = slNoise(lp * 4.5 + r.xy * 211.0);
+        /* Read straight through the texture's linear filter, this noise has kinks: lightning zigzags. */
+        vec4 wb = texture2D(iChannel0, (lp * 22.0 + r.zw * 197.0) / 256.0);
+        vec4 wj = texture2D(iChannel0, (lp * 61.0 + r.xy * 151.0) / 256.0);
+        float ang = atan(lp.y, lp.x);
+        /* Unevenly spaced arms: the angle is bent by two slow waves round the point (never folding back). */
+        float ang1 = ang + r2.y * 6.2832;
+        float ang2 = 2.0 * ang + r2.w * 6.2832;
+        float bend = 1.0 + 0.55 * cos(ang1) + 0.44 * cos(ang2);
+        ang += 0.55 * sin(ang1) + 0.22 * sin(ang2);
+        float wobble = (wa.r - 0.5) * 2.2 * min(rr * 18.0, 1.0)
+                     + ((wb.g - 0.5) * 0.060 + (wj.b - 0.5) * 0.020) / max(rr, 0.03);
+        float F = (ang + wobble) * arms * (1.0 / 6.2832);
+        /* Arm widths from the angle alone: fwidth of the kinked jitter would jump at its texels. */
+        float perPx = arms * (1.0 / 6.2832) * bend / (res.y * max(rr, 0.004)) * 1.3;
 
-    float dArm = abs(fract(F + 0.5) - 0.5) / perPx;
-    float id = floor(F + 0.5) + n * 7.0;
-    float r0 = reachMax * (0.2 + 0.45 * slHash(id));
-    float side = slHash(id + 3.1) > 0.5 ? 1.0 : -1.0;
-    float Fb = F - side * (0.55 + 0.5 * slHash(id + 7.7)) * max(rr - r0, 0.0) * arms / (6.2832 * max(rr, 0.004));
-    float dBranch = abs(fract(Fb + 0.5) - 0.5) / perPx;
-    float branchOn = smoothstep(r0, r0 + 0.01, rr) * 0.6;
+        float reach = reachMax * (1.0 - exp(-age * 22.0)) * (0.8 + 0.4 * wa.a);
+        float tip = 1.0 - smoothstep(reach * 0.55, reach, rr);
+        if (tip > 0.0)
+        {
+            float dArm = abs(fract(F + 0.5) - 0.5) / perPx;
+            float id = floor(F + 0.5) + n * 7.0;
+            float r0 = reachMax * (0.2 + 0.45 * slHash(id));
+            float side = slHash(id + 3.1) > 0.5 ? 1.0 : -1.0;
+            float Fb = F - side * (0.55 + 0.5 * slHash(id + 7.7)) * max(rr - r0, 0.0) * arms / (6.2832 * max(rr, 0.004));
+            float dBranch = abs(fract(Fb + 0.5) - 0.5) / perPx;
+            float branchOn = smoothstep(r0, r0 + 0.01, rr) * 0.6;
 
-    float width = mix(1.7, 0.7, clamp(rr / reachMax, 0.0, 1.0));
-    float core = exp(-dArm * dArm / (width * width)) + branchOn * exp(-dBranch * dBranch / (0.5 * width * width));
-    float glow = exp(-dArm / (3.0 + 5.0 * tip)) + branchOn * exp(-dBranch / 3.0) * 0.6;
-    float fade = pow(1.0 - clamp(rr / reachMax, 0.0, 1.0), 0.6) * tip;
+            float rn = clamp(rr / reachMax, 0.0, 1.0);
+            float width = mix(1.7, 0.7, rn);
+            float invW2 = 1.0 / (width * width);
+            float core = exp(-dArm * dArm * invW2) + branchOn * exp(-dBranch * dBranch * (2.0 * invW2));
+            float glow = exp(-dArm / (3.0 + 5.0 * tip)) + branchOn * exp(-dBranch * (1.0 / 3.0)) * 0.6;
+            float fade = pow(1.0 - rn, 0.6) * tip;
+            boltCore = core * fade;
+            boltGlow = glow * fade;
+        }
+    }
 
     /* The stroke, then return strokes at random moments, all fading within a second. */
     float a2 = 0.10 + 0.18 * r2.z;
     float a3 = a2 + 0.08 + 0.20 * r2.w;
-    float stroke = exp(-age * 6.0) + 0.9 * exp(-pow((age - a2) * 26.0, 2.0)) + 0.7 * exp(-pow((age - a3) * 30.0, 2.0));
+    float da2 = (age - a2) * 26.0;
+    float da3 = (age - a3) * 30.0;
+    float stroke = exp(-age * 6.0) + 0.9 * exp(-da2 * da2) + 0.7 * exp(-da3 * da3);
     stroke *= smoothstep(0.0, 0.02, age);
 
-    return vec3(core * fade, glow * fade, exp(-rr / (0.08 + 0.06 * r2.y))) * stroke;
+    return vec3(boltCore, boltGlow, exp(-rr / (0.08 + 0.06 * r2.y))) * stroke;
 }
 
 void mainImage(out vec4 fragColor, in vec2 fragCoord)
@@ -173,7 +187,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
 
     /* Scars: last frame, drifting on the wind (and the water's flow), its blue fading slowest. */
     vec3 prev = texture2D(iChannel3, uv - (wind * 0.6 + flow * 0.3) * dt * vec2(res.y / res.x, 1.0)).rgb;
-    vec3 scar = max(prev * pow(vec3(0.85, 0.82, 0.935), vec3(k)) - (1.0 / 255.0) * k, vec3(0.0));
+    vec3 scar = max(prev * exp2(k * vec3(-0.23446525, -0.28630419, -0.09696173)) - (1.0 / 255.0) * k, vec3(0.0));
 
     fragColor = vec4(min(max(col, scar), vec3(1.0)), 1.0);
 }

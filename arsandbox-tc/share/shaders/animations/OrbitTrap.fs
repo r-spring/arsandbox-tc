@@ -42,7 +42,8 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
     /* The plane breathes, turns unevenly, is warped by drifting noise and bent down the slope
        (saturated, so the box's steep walls cannot fling it about). */
     float turn = t * 0.02 + 2.5 * s2.r;
-    mat2 r = mat2(cos(turn), sin(turn), -sin(turn), cos(turn));
+    float ct = cos(turn), st = sin(turn);
+    mat2 r = mat2(ct, st, -st, ct);
     float zoom = 0.70 + 0.18 * s1.g + 0.20 * e;
     vec2 w = otNoise4(p * 0.8 + vec2(t * 0.045, -t * 0.033)).rg - 0.5;
     float gl = length(g);
@@ -53,12 +54,15 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
        turn wander, and height nudges the shift, so the web regrows differently over the sand. */
     vec2 c = vec2(-0.80, -0.56) + 0.16 * (vec2(s2.g, s1.b) - 0.5) + vec2(0.05, -0.08) * e;
     float spin = 0.22 + 0.22 * s2.b;
-    mat2 sr = mat2(cos(spin), sin(spin), -sin(spin), cos(spin));
+    float cs = cos(spin), ss = sin(spin);
+    mat2 sr = mat2(cs, ss, -ss, cs);
 
     /* Traps: a breathing ring and a wandering point. Each pass of the orbit near one lights a curve;
        a curve thinner than about a pixel fades out, so nothing aliases. */
     float ringR = 0.55 + 0.30 * s2.a;
     vec2 trapP = vec2(0.35, 0.25) + 0.5 * (vec2(s1.a, s2.r) - 0.5);
+    float pinkPhase = 5.0 * s1.r + e * 4.0;
+    float goldPhase = 4.0 * s2.r;
     vec3 col = vec3(0.0);
     float wgt = 1.0;
     for(int i = 0; i < 8; ++i)
@@ -66,12 +70,26 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
         float m = max(dot(z, z), 1.0e-4);
         z = sr * (abs(z) / m) + c;
         span /= m;
-        float ring = exp(-26.0 * abs(length(z) - ringR)) * smoothstep(0.07, 0.02, span);
-        float point = exp(-7.0 * length(z - trapP)) * smoothstep(0.20, 0.06, span);
-        float fi = float(i);
-        vec3 pink = mix(vec3(1.0, 0.12, 0.55), vec3(0.72, 0.20, 1.0), 0.5 + 0.5 * sin(fi * 0.9 + 5.0 * s1.r + e * 4.0));
-        vec3 gold = mix(vec3(1.0, 0.48, 0.06), vec3(1.0, 0.84, 0.40), 0.5 + 0.5 * sin(fi * 1.3 + 4.0 * s2.r));
-        col += (pink * ring * 0.9 + gold * point * point * 1.6) * wgt;
+        float ringFade = smoothstep(0.07, 0.02, span);
+        float pointFade = smoothstep(0.20, 0.06, span);
+        if (ringFade > 0.0 || pointFade > 0.0)
+        {
+            float fi = float(i);
+            vec3 add = vec3(0.0);
+            if (ringFade > 0.0)
+            {
+                float ring = exp(-26.0 * abs(length(z) - ringR)) * ringFade;
+                vec3 pink = mix(vec3(1.0, 0.12, 0.55), vec3(0.72, 0.20, 1.0), 0.5 + 0.5 * sin(fi * 0.9 + pinkPhase));
+                add += pink * ring * 0.9;
+            }
+            if (pointFade > 0.0)
+            {
+                float point = exp(-7.0 * length(z - trapP)) * pointFade;
+                vec3 gold = mix(vec3(1.0, 0.48, 0.06), vec3(1.0, 0.84, 0.40), 0.5 + 0.5 * sin(fi * 1.3 + goldPhase));
+                add += gold * point * point * 1.6;
+            }
+            col += add * wgt;
+        }
         wgt *= 0.74;
     }
 
