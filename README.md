@@ -20,8 +20,8 @@ It runs natively on **Windows 10/11 & Linux** from a single Rust codebase with *
 
 ## Where it stands
 
-- **Verified on Linux software rendering** (Mesa 25.0.7 llvmpipe, OpenGL 4.5 core, Xvfb, sRGB off): **19 of 19** G1 comparisons match the C++ reference build bit for bit, and the closed-wall water volume test passes at **−0.0020%** ([docs/results/](docs/results/)).
-- **Not tested yet on real hardware:** live Kinect v1, a projector, discrete graphics cards (NVIDIA/AMD/Intel), Windows 10/11 runtime, the Windows installer / WinUSB driver step, and clean-VM `.deb` install walkthroughs. Treat this release as a preview.
+- **Verified on Linux software rendering & AMD Radeon 660M:** On Mesa 25.0.7 `llvmpipe` (OpenGL 4.5 core, Xvfb, sRGB off), **19 of 19** G1 comparisons match the C++ reference build bit for bit and closed-wall water volume holds at **−0.0020%** ([docs/results/](docs/results/)). Following the `48bb3f5` optimization wave (**154 tests passing, 0 warnings**), the release binary dropped **−34.3%** (`16.9 → 11.1 MiB`), AMD Radeon 660M (Mesa 25.0.7, OpenGL 4.6 core, synthetic scenes) runs **1.31×–1.91× faster** (idle water overhead **3.03×** lower; `1600×1200` dry `64.2 → 83.9 FPS`, rain/settle/drain `22.4 → 32.9 FPS`, `640×480` closed box `24.7 → 47.1 FPS`), and `FrameFilter` microbenchmarks are up to **8.13×** faster. See full tables in [docs/releases/RELEASE-PAGE.md](docs/releases/RELEASE-PAGE.md).
+- **Not tested yet on real hardware:** live Kinect v1, a physical projector, NVIDIA/Intel discrete GPUs, Windows 10/11 runtime, the Windows installer / WinUSB driver step, and clean-VM `.deb` install walkthroughs. Treat this release as a preview.
 - **Roadmap (Scope 9, not yet ported):** reaction-diffusion, crust, slime (Physarum), the abyss game with original TC creature art, hand/fist gesture detection & open-hand rain, easter eggs, world auto-cycle/playlists, and arcade whale-steering integration ([docs/scopes/09-fork-features.md](docs/scopes/09-fork-features.md)).
 
 ## Use

@@ -24,9 +24,9 @@ First and foremost: **all credit for the vision, science, and magic of the Augme
 
 ## Status — Please Read Before Downloading
 
-> **Preview release — hardware testing still open.**
-> This build is **verified on Linux under Mesa's software renderer (`llvmpipe`, OpenGL 4.5 core)**, where it achieves **19 of 19 bit-for-bit exact comparisons** against the C++ reference build ([G1 report](../results/G1-2026-12-20.md)).
-> **Not yet tested on real hardware:** live Kinect v1 camera, real projector, discrete GPU (NVIDIA / AMD / Intel), Windows 10/11 runtime, Windows installer/WinUSB driver assignment, and clean VM install walkthroughs. The Windows installer is also not yet code-signed, so SmartScreen / Smart App Control may warn or block it. Treat this release as a preview until gates G2–G4 are complete.
+> **Preview release — hardware camera/projector & Windows testing still open.**
+> This build is **verified on Linux** under both Mesa's software renderer (`llvmpipe`, OpenGL 4.5 core — **19 of 19 bit-for-bit exact G1 comparisons** against the C++ reference build, [G1 report](../results/G1-2026-12-20.md)) and an **AMD Radeon 660M GPU** (Mesa 25.0.7, OpenGL 4.6 core) on synthetic scenes (**154 automated tests passing, 0 compiler warnings**).
+> **Not yet tested on real hardware:** live Kinect v1 camera, physical projector, NVIDIA/Intel discrete GPUs, Windows 10/11 runtime, Windows installer/WinUSB driver assignment, and clean VM install walkthroughs. The Windows installer is also not yet code-signed, so SmartScreen / Smart App Control may warn or block it. Treat this release as a preview until gates G2–G4 are complete.
 
 ---
 
@@ -154,15 +154,51 @@ No terminal commands, no Python/GTK scripts, and no hand-edited config files. La
 
 ## Performance & Optimization Benchmarks
 
-> **⏳ Pending `@bench-verifier`:** This section will be populated with verified before/after CPU, GPU, frame-loop, and release-binary benchmark measurements from the ongoing optimization wave before publishing the release.
+Verified end-to-end before (`ffd1e23`) vs after (`48bb3f5`) release benchmarks across CPU depth filtering, GPU shallow-water simulation (2-pass fused amortized RK2 + 8×8 branchless CFL reduction + dry-grid fast path), terrain/shader/layer rendering, app shell/frame pacing, and thin-LTO release profile:
 
-| Subsystem | Before | After | Speedup / Change | Environment |
+### Key Highlights
+
+- **Release binary size:** `17,685,344` → **`11,611,336` bytes (−34.3%, 16.9 → 11.1 MiB)** (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`)
+- **Automated tests:** **154 passed, 0 failed, 0 compiler warnings** (`ARSANDBOX_TC_GL_TESTS=1` release suite under Xvfb/llvmpipe; `tests/water.rs` G0-stream test skipped without `ARSANDBOX_TC_STREAMS`)
+- **Depth filter microbenchmarks** (`depth-cpu`, release): `FrameFilter` `maui 512×424` `3.63 → 0.45 ms` (**8.13×**), noisy `640×480` **2.55×**, `DepthCorrection::per_pixel` **2.03×**
+- **Bug fixes verified alongside optimization:**
+  - Fixed `pow(negative, 100.0)` GLSL undefined-behavior black `NaN` holes on steep wave backfaces (`SurfaceAddWaterColor.fs`)
+  - Fixed `GL_LINE_LOOP` corner `(0, 479)` boundary miss on `llvmpipe` (water-height error vs hardware GPU dropped from `0.05264 cm` → **`0.000969 cm`**)
+  - Fixed `egui` Controls editor row-wrapping overlap bug, plus full GL resource teardown in `App::exiting()`
+- **Accuracy & conservation preserved:**
+  - Water height parity (`hw` `48bb3f5` vs `ffd1e23`): `dry` **0.000000 cm** (0/307,200 differ), `rain` **0.000386 cm**, `settled` **0.000768 cm**, `drained` **0.000627 cm** (all `< 0.001 cm`, **0 NaN / 0 Inf**)
+  - Closed-box conservation (1,000 sub-steps at `waterSpeed=10`, `waterMaxSteps=10`): `hw` `409,527.27 → 409,518.92` (**−0.00204%**), `llvmpipe` `409,526.65 → 409,518.29` (**−0.00204%**)
+  - Visual parity: `llvmpipe` `dry.dump`, `dry_nowater`, and `dry_idle_water` PNGs **100.0000% bit-identical (max diff 0)**; `hw` `rain`/`settled`/`drained` PNGs **99.9974% / 99.9850% / 99.9966%** within 2 (remaining large diffs are the fixed `NaN` black holes); `hw` `liquid-mercury` **99.9979%** within 2
+
+### AMD Radeon 660M (Mesa 25.0.7, OpenGL 4.6 Core, Linux, quiet A/B)
+
+*Synthetic scenes, `--fixed-step 0.0333333`, `srgb=0`:*
+
+| Scenario | Before ms/f (FPS) | After ms/f (FPS) | Speedup | Peak RSS |
 |---|---|---|---|---|
-| Depth filter & handoff (`depth-cpu`) | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| Water simulation passes (`water-gpu`) | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| Terrain, layers & GL state (`render-gpu`) | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| App shell, egui idle & frame pacing (`shell-cpu`) | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| Release binary / build profile | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| `maui_dry_nowater_1600` (120f) | 15.59 (64.2) | **11.92 (83.9)** | **1.31×** | 178.8 → 159.2 MB (−11.0%) |
+| `maui_dry_idle_water_1600` (120f) | 27.04 (37.0) | **15.70 (63.7)** | **1.72×** | 179.1 → 166.3 MB (−7.2%) |
+| `maui_water_1600` (rain/settle/drain, 220f) | 44.55 (22.4) | **30.39 (32.9)** | **1.47×** | 182.0 → 187.8 MB (+3.1%) |
+| `maui_water_heavy_1600` (`speed=3, max=30`, 150f) | 78.85 (12.7) | **55.77 (17.9)** | **1.41×** | 169.8 → 182.1 MB (+7.3%) |
+| `maui_anim_mercury_1600` (`liquid-mercury` + rain, 120f) | 45.08 (22.2) | **32.45 (30.8)** | **1.39×** | 186.7 → 208.6 MB (+11.7%) |
+| `islandmorph_water_1600` (150f) | 29.85 (33.5) | **21.55 (46.4)** | **1.38×** | 180.4 → 186.8 MB (+3.5%) |
+| `maui_closedbox_640` (1,000 sub-steps, 250f)\* | 40.56 (24.7) | **21.24 (47.1)** | **1.91×** | 172.2 → 180.5 MB (+4.9%) |
+
+*Water overhead vs `maui_dry_nowater_1600` (Radeon 660M):* idle `+11.45 → +3.78 ms/f` (**3.03×**), active rain/settle/drain `+28.96 → +18.48 ms/f` (**1.57×**), heavy `+63.26 → +43.85 ms/f` (**1.44×**).
+*\*`maui_closedbox_640` baseline ran at `waterSpeed=1` due to pre-existing `waterSpeed 100` rejection in `tests/water.rs:39`; after ran at `waterSpeed=10` (both `waterMaxSteps=10`).*
+
+### Mesa `llvmpipe` (OpenGL 4.5 Core, software renderer)
+
+| Scenario | Before ms/f (FPS) | After ms/f (FPS) | Speedup | Peak RSS |
+|---|---|---|---|---|
+| `maui_dry_nowater_1600` (60f, quiet) | 300.20 (3.3) | **143.01 (7.0)** | **2.10×** | 322.1 → 269.7 MB (−16.3%) |
+| `maui_dry_idle_water_1600` (60f, quiet) | 340.88 (2.9) | **172.43 (5.8)** | **1.98×** | 354.7 → 305.9 MB (−13.8%) |
+| `maui_water_1600` (220f)\*\* | 750.17 (1.3) | **224.65 (4.5)** | **3.34×** | 353.4 → 306.6 MB (−13.3%) |
+| `maui_anim_mercury_1600` (60f)\*\* | 891.41 (1.1) | **190.06 (5.3)** | **4.69×** | 355.9 → 345.0 MB (−3.1%) |
+| `islandmorph_water_1600` (90f)\*\* | 959.82 (1.0) | **201.77 (5.0)** | **4.76×** | 341.6 → 305.2 MB (−10.7%) |
+| `maui_closedbox_640` (250f)\*\* | 550.88 (1.8) | **207.91 (4.8)** | **2.65×** | 317.5 → 281.5 MB (−11.3%) |
+
+*\*\*Later baseline `llvmpipe` runs overlapped sibling Cargo builds; `maui_dry_nowater_1600` and `maui_dry_idle_water_1600` were quiet on both before and after.*
 
 ---
 

@@ -5,8 +5,8 @@ comments do not show on the page. -->
 
 > **Not tried yet.** No step on this page has yet been carried out on a clean system, on Windows or on Linux. The
 > words on buttons and in warnings are written from what Windows and Linux usually show, and may differ. The sandbox
-> has been verified on Linux software rendering (Mesa llvmpipe, G1 exact match), but has not yet been tested on real
-> hardware (Kinect v1, projector, GPU, or Windows).
+> has been verified on Linux software rendering (Mesa llvmpipe, G1 exact match) and AMD Radeon 660M (synthetic scenes),
+> but has not yet been tested on a live Kinect v1, a physical projector, NVIDIA/Intel GPUs, or Windows.
 
 # AR Sandbox TC: download and install
 
