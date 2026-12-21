@@ -151,8 +151,11 @@ impl ProjectorStep {
 
     /// The mean height of the first round's discs above the base plane.
     fn first_height(&self) -> Option<f64> {
-        let h: Vec<f64> = self.points[..ROUND].iter().flatten().map(|tp| self.height(tp.camera)).collect();
-        (!h.is_empty()).then(|| h.iter().sum::<f64>() / h.len() as f64)
+        let (sum, count) = self.points[..ROUND]
+            .iter()
+            .flatten()
+            .fold((0.0, 0usize), |(s, n), tp| (s + self.height(tp.camera), n + 1));
+        (count > 0).then(|| sum / count as f64)
     }
 
     /// Points made for a window of another size are wrong for this one.
@@ -377,6 +380,9 @@ impl Setup {
 
     /// One depth frame from the camera. Frames of another size are skipped, as CaptureDepth skips them.
     pub fn frame(&mut self, mut frame: RawFrame) {
+        if !matches!(self.step, Step::Box(BoxStep::Capturing(_)) | Step::Projector(_)) {
+            return;
+        }
         crate::depth::mark_no_reading(&mut frame.data, self.valid);
         if (frame.width, frame.height) != self.size || frame.data.len() != self.size.0 * self.size.1 {
             return;
@@ -644,33 +650,35 @@ fn note(ui: &mut Ui, note: &Option<String>) {
 
 fn screen_page(ui: &mut Ui, s: &mut Setup, v: &mut View) {
     egui::CentralPanel::default().show(ui, |ui| {
-        ui.heading("Which screen is the projector?");
-        ui.label("Click \"Show here\" to put a big number on a screen for 3 seconds. Then choose the screen whose number shows on the sand.");
-        if s.screens.is_empty() {
-            ui.label("No screens were found.");
-        }
-        for i in 0..s.screens.len() {
-            let m = &s.screens[i];
-            let text = format!("{}. {}: {} x {} pixels, at {}, {}.", i + 1, m.name, m.size.0, m.size.1, m.position.0, m.position.1);
-            let chosen = s.chosen.as_deref() == Some(m.name.as_str());
-            ui.horizontal(|ui| {
-                if ui.radio(chosen, text).clicked() {
-                    s.choose_screen(i);
-                }
-                if ui.button("Show here").clicked() {
-                    v.show_here = Some((i, Instant::now()));
-                }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Which screen is the projector?");
+            ui.label("Click \"Show here\" to put a big number on a screen for 3 seconds. Then choose the screen whose number shows on the sand.");
+            if s.screens.is_empty() {
+                ui.label("No screens were found.");
+            }
+            for i in 0..s.screens.len() {
+                let m = &s.screens[i];
+                let text = format!("{}. {}: {} x {} pixels, at {}, {}.", i + 1, m.name, m.size.0, m.size.1, m.position.0, m.position.1);
+                let chosen = s.chosen.as_deref() == Some(m.name.as_str());
+                ui.horizontal(|ui| {
+                    if ui.radio(chosen, text).clicked() {
+                        s.choose_screen(i);
+                    }
+                    if ui.button("Show here").clicked() {
+                        v.show_here = Some((i, Instant::now()));
+                    }
+                });
+            }
+            ui.label(match &s.chosen {
+                Some(n) if s.screens.iter().any(|m| &m.name == n) => format!("The projector is {n}."),
+                Some(n) => format!("The projector was {n}, which is not connected now. Choose a screen."),
+                None => "No screen is chosen yet.".into(),
             });
-        }
-        ui.label(match &s.chosen {
-            Some(n) if s.screens.iter().any(|m| &m.name == n) => format!("The projector is {n}."),
-            Some(n) => format!("The projector was {n}, which is not connected now. Choose a screen."),
-            None => "No screen is chosen yet.".into(),
+            note(ui, &s.note);
+            if ui.add(big_button("Next: the box")).clicked() {
+                s.open_box();
+            }
         });
-        note(ui, &s.note);
-        if ui.add(big_button("Next: the box")).clicked() {
-            s.open_box();
-        }
     });
 }
 
@@ -927,7 +935,7 @@ fn projector_page(ui: &mut Ui, s: &mut Setup, v: &mut View) {
                     }
                 });
             }
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::ScrollArea::both().show(ui, |ui| {
                 egui::Grid::new("errors").show(ui, |ui| {
                     for k in 0..ROUND {
                         ui.label(format!("Point {}:", k + 1));
@@ -1076,6 +1084,7 @@ impl App {
             self.applied = want;
         }
         unsafe {
+            win.gl.disable(glow::SCISSOR_TEST);
             win.gl.clear_color(0.0, 0.0, 0.0, 1.0);
             win.gl.clear(glow::COLOR_BUFFER_BIT);
         }
@@ -1101,22 +1110,30 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(win) = self.win.as_mut() else { return };
-        let _ = win.egui.on_window_event(&win.window, &event);
+        let repaint = !matches!(event, WindowEvent::RedrawRequested) && win.egui.on_window_event(&win.window, &event).repaint;
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(size) => {
                 if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
                     win.surface.resize(&win.context, w, h);
                 }
+                win.window.request_redraw();
             }
+            WindowEvent::Focused(_) => win.window.request_redraw(),
             WindowEvent::RedrawRequested => self.redraw(el),
+            _ if repaint => win.window.request_redraw(),
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
-        if let Some(w) = &self.win {
-            w.window.request_redraw();
+        let live = self.driver.is_some()
+            || self.view.show_here.is_some()
+            || matches!(self.setup.step, Step::Box(BoxStep::Capturing(_)) | Step::Projector(_));
+        if live {
+            if let Some(w) = &self.win {
+                w.window.request_redraw();
+            }
         }
     }
 
