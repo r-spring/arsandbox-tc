@@ -26,7 +26,7 @@ use crate::world::{self, World};
 use crate::{dump, log, platform};
 use glow::HasContext;
 use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
-use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, NotCurrentGlContext, PossiblyCurrentContext, Version};
+use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, NotCurrentGlContext, PossiblyCurrentContext, PossiblyCurrentGlContext, Version};
 use glutin::display::{GetGlDisplay, GlDisplay};
 use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use glutin_winit::{DisplayBuilder, GlWindow};
@@ -992,11 +992,18 @@ impl Sandbox {
         }
     }
 
-    /// Stops the camera. The GL objects go with the context.
+    /// Stops the camera and frees GL objects owned by the sandbox (caller keeps the GL context current).
     fn stop(&mut self) {
         if let Feed::Live { source, .. } = &mut self.feed {
             source.stop();
         }
+        if let Some(w) = self.water.take() {
+            w.delete(&self.gl);
+        }
+        if let Some(mut l) = self.layer_gpu.take() {
+            l.delete(&self.gl);
+        }
+        self.terrain.delete(&self.gl);
     }
 }
 
@@ -1394,15 +1401,24 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
+        let current = self.win.as_ref().is_some_and(|w| w.context.make_current(&w.surface).is_ok());
         if let Some(ed) = self.editor.take() {
-            ed.close();
+            if current {
+                ed.close();
+            }
         }
         if let Some(mut s) = self.sandbox.take() {
-            s.stop();
+            if current {
+                s.stop();
+            } else if let Feed::Live { source, .. } = &mut s.feed {
+                source.stop();
+            }
         }
         if let Some(mut win) = self.win.take() {
-            if let Some(mut egui) = win.egui.take() {
-                egui.destroy();
+            if current {
+                if let Some(mut egui) = win.egui.take() {
+                    egui.destroy();
+                }
             }
         }
     }

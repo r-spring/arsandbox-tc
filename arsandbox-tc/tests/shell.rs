@@ -118,7 +118,8 @@ fn a_test_run_ends_by_itself_and_writes_its_picture() {
     }
     let dir = temp_dir("frames");
     let shot = dir.join("60.png");
-    let out = sandbox(&dir, &["--frames", "60", "--screenshot"]).arg(format!("60:{}", shot.display())).output().unwrap();
+    // Fixed step runs SyntheticLockstep deterministically so fast frames never outrun the 30 Hz live thread.
+    let out = sandbox(&dir, &["--frames", "60", "--fixed-step", "0.0333333", "--screenshot"]).arg(format!("60:{}", shot.display())).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let pic = arsandbox_tc::picture::Picture::read(&shot).unwrap();
     assert_eq!((pic.width, pic.height), (320, 240));

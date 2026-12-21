@@ -614,7 +614,7 @@ impl Water {
         })
     }
 
-    /// Releases GL objects owned directly by `Water` (`quad`'s VBO is owned by `gl::Mesh`).
+    /// Releases GL objects owned by `Water`.
     pub fn delete(&self, gl: &glow::Context) {
         self.programs.delete(gl);
         self.bathymetry_fb.delete(gl);
@@ -629,8 +629,8 @@ impl Water {
             }
             gl.delete_buffer(self.add_vbo);
             gl.delete_vertex_array(self.add_vao);
-            gl.delete_vertex_array(self.quad.vao);
         }
+        self.quad.delete(gl);
     }
 
     pub fn size(&self) -> (usize, usize) {

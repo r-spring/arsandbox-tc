@@ -11,7 +11,7 @@
 // shows. `draw` puts it on an egui page, and `run` opens the window that feeds both.
 
 use super::boxfit::{self, Capture, Dot, Fit, Line, SEA_DEFAULT_CM, SEA_MAX_CM, SEA_MIN_CM};
-use super::disk::{Background, Disk, DiskFinder, DISK_RADIUS, NUM_BACKGROUND_FRAMES};
+use super::disk::{Background, Disk, DiskFinder, Scratch as DiskScratch, DISK_RADIUS, NUM_BACKGROUND_FRAMES};
 use super::projector::{self, Calibration, TiePoint, GRID};
 use crate::boxlayout::BoxLayout;
 use crate::depth::{DepthSource, Intrinsics, PixelCorrection, RawFrame};
@@ -117,6 +117,7 @@ impl BoxPicture {
 /// The projector step: the empty box as background, then two rounds of the crosshair grid, then the result.
 pub struct ProjectorStep {
     finder: DiskFinder,
+    disk_scratch: DiskScratch,
     background: Background,
     /// Frames of the empty box taken; the background is complete at `NUM_BACKGROUND_FRAMES`.
     pub background_frames: u32,
@@ -194,7 +195,7 @@ impl ProjectorStep {
         }
         self.background_frames = NUM_BACKGROUND_FRAMES;
         self.check_window(window);
-        self.discs = self.finder.find(&data);
+        self.finder.find_into(&data, &mut self.disk_scratch, &mut self.discs);
         let Some(i) = self.target() else { return };
         let t = frame.time;
         if t - self.hold_times.1 > GAP_SECONDS {
@@ -357,6 +358,7 @@ impl Setup {
                 self.note = None;
                 self.step = Step::Projector(Box::new(ProjectorStep {
                     finder,
+                    disk_scratch: DiskScratch::default(),
                     background: Background::new(w, h),
                     background_frames: 0,
                     plane,
