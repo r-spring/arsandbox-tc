@@ -89,7 +89,7 @@ pub fn average_frames(
     }
     let depth: Vec<f32> = (0..n)
         .map(|i| {
-            if counts[i] * 2 < used {
+            if counts[i] == 0 || counts[i] * 2 < used {
                 return f32::NAN;
             }
             let mean = (sums[i] / f64::from(counts[i])) as f32;
@@ -233,19 +233,23 @@ fn fit_inside(cap: &Capture, dots: &[Dot; 4], margin: f64) -> Option<Fit> {
     let step = (area / MAX_POINTS).sqrt().ceil().max(1.0) as usize;
     let y_lo = quad.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
     let y_hi = quad.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
-    let mut points = Vec::new();
+    let mut points = Vec::with_capacity(MAX_POINTS as usize);
     for y in ((y_lo as i64).max(0)..(h as i64).min(y_hi as i64 + 1)).step_by(step) {
         let v = y as f64 + 0.5;
-        let xs: Vec<f64> = (0..4)
-            .map(|i| (quad[i], quad[(i + 1) % 4]))
-            .filter(|(a, b)| (a[1] <= v && v < b[1]) || (b[1] <= v && v < a[1]))
-            .map(|(a, b)| a[0] + (v - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
-            .collect();
-        if xs.len() < 2 {
+        let mut xs = [0.0f64; 4];
+        let mut xs_len = 0usize;
+        for i in 0..4 {
+            let (a, b) = (quad[i], quad[(i + 1) % 4]);
+            if (a[1] <= v && v < b[1]) || (b[1] <= v && v < a[1]) {
+                xs[xs_len] = a[0] + (v - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+                xs_len += 1;
+            }
+        }
+        if xs_len < 2 {
             continue;
         }
-        let x_lo = xs.iter().copied().fold(f64::INFINITY, f64::min);
-        let x_hi = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let x_lo = xs[..xs_len].iter().copied().fold(f64::INFINITY, f64::min);
+        let x_hi = xs[..xs_len].iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let row = y as usize * w;
         for x in (((x_lo - 0.5).ceil() as i64).max(0)..(w as i64 - 1).min((x_hi - 0.5).floor() as i64) + 1).step_by(step) {
             let d = cap.depth[row + x as usize];
@@ -257,11 +261,12 @@ fn fit_inside(cap: &Capture, dots: &[Dot; 4], margin: f64) -> Option<Fit> {
     let off = |pl: &Plane, p: &Vec3| pl.normal[0] * p[0] + pl.normal[1] * p[1] + pl.normal[2] * p[2] - pl.offset;
     let enough = |pts: &[Vec3]| if pts.len() >= MIN_POINTS { fit_plane(pts) } else { None };
     let mut plane = enough(&points);
-    let mut near = Vec::new();
+    let mut near = Vec::with_capacity(points.len());
     for _ in 0..3 {
         // More than one round: wall pixels inside the dots can move the first fit over 1 cm.
         let pl = plane?;
-        near = points.iter().copied().filter(|p| off(&pl, p).abs() <= OUTLIER_CM).collect();
+        near.clear();
+        near.extend(points.iter().copied().filter(|p| off(&pl, p).abs() <= OUTLIER_CM));
         plane = enough(&near);
     }
     let plane = plane?;
@@ -379,6 +384,10 @@ fn order_corners(corners: [Vec3; 4], n: Vec3) -> Result<[Vec3; 4], String> {
 /// lower-right, lower-left), which the sandbox also accepts and which turns the projected picture round. `Err`
 /// holds what the tool says about a bad shape.
 pub fn to_layout(projection: &Mat4, plane: &Plane, dots: &[Dot; 4], sea_cm: i32, turn: bool) -> Result<BoxLayout, String> {
+    let n_len = norm(plane.normal);
+    if !(n_len > 0.0 && n_len.is_finite()) {
+        return Err(LOOKS_ALONG.into());
+    }
     let plane = normalise_plane(plane.normal, plane.offset);
     let mut seen = [[0.0; 3]; 4];
     for (c, u) in seen.iter_mut().zip(dots) {

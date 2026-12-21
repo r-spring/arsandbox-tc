@@ -135,18 +135,20 @@ impl World {
 /// The files with the extension in the folders, by name (the file name without it), each name once: an earlier
 /// folder's file wins. Sorted by name, ignoring case.
 pub fn named_files(dirs: &[PathBuf], ext: &str) -> Vec<(String, PathBuf)> {
-    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut found: Vec<(String, String, PathBuf)> = Vec::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
         for p in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext))) {
             let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
-            if !found.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
-                found.push((name, p));
+            let key = name.to_lowercase();
+            if seen.insert(key.clone()) {
+                found.push((key, name, p));
             }
         }
     }
-    found.sort_by_key(|(n, _)| n.to_lowercase());
-    found
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found.into_iter().map(|(_, name, p)| (name, p)).collect()
 }
 
 /// A file name for a world or colour map from what a person typed: letters, digits, spaces, `-` and `_` kept. Not

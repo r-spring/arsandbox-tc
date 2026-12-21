@@ -99,7 +99,7 @@ fn parse_run(args: &[String]) -> Result<Options, String> {
             }
             "--fixed-step" => {
                 let v = val()?;
-                o.fixed_step = Some(v.parse().ok().filter(|s: &f64| *s > 0.0).ok_or_else(|| bad(&v))?);
+                o.fixed_step = Some(v.parse().ok().filter(|s: &f64| s.is_finite() && *s > 0.0).ok_or_else(|| bad(&v))?);
             }
             "--script" => o.script = Some(val()?.into()),
             "--screenshot" => {
@@ -137,7 +137,7 @@ fn parse_setup(args: &[String]) -> Result<setup::ui::Options, String> {
 }
 
 fn compare_pictures(args: &[String]) -> Result<(), String> {
-    let num = |s: &String| s.parse::<f64>().map_err(|_| format!("{s} is not a number.\n{USAGE}"));
+    let num = |s: &String| s.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("{s} is not a number.\n{USAGE}"));
     let (a, b, tol, need) = match args {
         [a, b] => (a, b, 2.0, 99.5),
         [a, b, t] => (a, b, num(t)?, 99.5),
@@ -153,7 +153,7 @@ fn compare_pictures(args: &[String]) -> Result<(), String> {
 fn compare_dumps(args: &[String]) -> Result<(), String> {
     let (a, b, limit) = match args {
         [a, b] => (a, b, 0.001f32),
-        [a, b, l] => (a, b, l.parse().map_err(|_| format!("{l} is not a number.\n{USAGE}"))?),
+        [a, b, l] => (a, b, l.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).ok_or_else(|| format!("{l} is not a number.\n{USAGE}"))?),
         _ => return Err(USAGE.into()),
     };
     let (da, db) = (dump::read(Path::new(a)).map_err(|e| e.to_string())?, dump::read(Path::new(b)).map_err(|e| e.to_string())?);
@@ -199,11 +199,13 @@ fn camera(args: &[String]) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(e) = log::init(&platform::log_file()) {
-        eprintln!("Cannot write the log {}: {e}", platform::log_file().display());
-    }
-    // The sandbox, the set-up and the camera check say in the log what started; the quick tools stay quiet.
+    // The sandbox, the set-up and the camera check open the log and say what started; the quick tools stay quiet.
     let tool = matches!(args.first().map(String::as_str), Some("filter-dump" | "compare-pictures" | "compare-dumps" | "--send" | "--version" | "--help" | "-h"));
+    if !tool {
+        if let Err(e) = log::init(&platform::log_file()) {
+            eprintln!("Cannot write the log {}: {e}", platform::log_file().display());
+        }
+    }
     if !tool && args.first().map(String::as_str) != Some("camera") {
         platform::leave_own_console();
     }

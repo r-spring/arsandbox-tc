@@ -91,13 +91,23 @@ pub struct Disk {
     pub num_pixels: u32,
 }
 
-/// Weighted sums over one blob's pixels in depth-image space `(x + 0.5, y + 0.5, depth)`.
+/// Weighted sums over one blob's pixels in depth-image space `(x + 0.5, y + 0.5, depth)`, shifted relative to `origin`
+/// to avoid catastrophic cancellation in the covariance matrix.
 #[derive(Default)]
 struct Blob {
+    origin: [f64; 3],
     num_pixels: u32,
     weights: f64,
     p: [f64; 3],
     pp: [[f64; 3]; 3],
+}
+
+/// Reusable working buffers for `DiskFinder::find_into`, avoiding per-frame allocations during projector calibration.
+#[derive(Default)]
+pub struct Scratch {
+    seen: Vec<bool>,
+    stack: Vec<usize>,
+    resampled: Vec<u16>,
 }
 
 pub struct DiskFinder {
@@ -142,19 +152,30 @@ impl DiskFinder {
     /// The discs in a raw frame whose background was removed (`DiskExtractor::processFrame`): patches of
     /// 4-connected pixels at most `MAX_BLOB_MERGE_DIST` apart in depth, fitted as discs in camera space.
     pub fn find(&self, depth: &[u16]) -> Vec<Disk> {
+        let mut scratch = Scratch::default();
+        let mut disks = Vec::new();
+        self.find_into(depth, &mut scratch, &mut disks);
+        disks
+    }
+
+    /// Same as `find`, reusing `scratch` and writing found discs into `out`.
+    pub fn find_into(&self, depth: &[u16], scratch: &mut Scratch, out: &mut Vec<Disk>) {
+        out.clear();
         let (w, h) = (self.width, self.height);
         assert_eq!(depth.len(), w * h);
-        let resampled;
         let depth = match &self.lookup {
             Some(table) => {
-                resampled = resample(table, depth, NO_READING);
-                &resampled[..]
+                scratch.resampled.clear();
+                scratch.resampled.extend(table.iter().map(|&idx| depth.get(idx).copied().unwrap_or(NO_READING)));
+                &scratch.resampled[..]
             }
             None => depth,
         };
-        let mut seen = vec![false; depth.len()];
-        let mut stack = Vec::new();
-        let mut disks = Vec::new();
+        scratch.seen.clear();
+        scratch.seen.resize(depth.len(), false);
+        scratch.stack.clear();
+        let seen = &mut scratch.seen;
+        let stack = &mut scratch.stack;
         for start in 0..depth.len() {
             if seen[start] || depth[start] >= NO_READING {
                 continue;
@@ -163,32 +184,62 @@ impl DiskFinder {
             stack.push(start);
             let mut blob = Blob::default();
             while let Some(i) = stack.pop() {
-                self.add_pixel(&mut blob, i, depth[i]);
+                let d_i = depth[i];
                 let (x, y) = (i % w, i / w);
-                let next =
-                    [(x > 0, i.wrapping_sub(1)), (x + 1 < w, i + 1), (y > 0, i.wrapping_sub(w)), (y + 1 < h, i + w)];
-                for (_, j) in next.into_iter().filter(|n| n.0) {
-                    if !seen[j] && depth[j] < NO_READING && depth[i].abs_diff(depth[j]) <= MAX_BLOB_MERGE_DIST {
+                self.add_pixel(&mut blob, i, x, y, d_i);
+                if x > 0 {
+                    let j = i - 1;
+                    if !seen[j] && depth[j] < NO_READING && d_i.abs_diff(depth[j]) <= MAX_BLOB_MERGE_DIST {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+                if x + 1 < w {
+                    let j = i + 1;
+                    if !seen[j] && depth[j] < NO_READING && d_i.abs_diff(depth[j]) <= MAX_BLOB_MERGE_DIST {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+                if y > 0 {
+                    let j = i - w;
+                    if !seen[j] && depth[j] < NO_READING && d_i.abs_diff(depth[j]) <= MAX_BLOB_MERGE_DIST {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+                if y + 1 < h {
+                    let j = i + w;
+                    if !seen[j] && depth[j] < NO_READING && d_i.abs_diff(depth[j]) <= MAX_BLOB_MERGE_DIST {
                         seen[j] = true;
                         stack.push(j);
                     }
                 }
             }
             if blob.num_pixels >= MIN_NUM_PIXELS {
-                disks.extend(self.fit(&blob).filter(|d| inside_corners(&self.layout, d.center)));
+                out.extend(self.fit(&blob).filter(|d| inside_corners(&self.layout, d.center)));
             }
         }
-        disks
     }
 
-    fn add_pixel(&self, blob: &mut Blob, i: usize, raw: u16) {
+    fn add_pixel(&self, blob: &mut Blob, i: usize, x: usize, y: usize, raw: u16) {
         let z = if self.correction.is_empty() { raw as f64 } else { self.correction[i].correct(raw as f32) as f64 };
-        let p = [(i % self.width) as f64 + 0.5, (i / self.width) as f64 + 0.5, z];
+        let abs_p = [x as f64 + 0.5, y as f64 + 0.5, z];
         // DiskExtractor weights each pixel by its camera-space z to the fourth.
         let m = &self.depth_projection;
-        let cz = (m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3])
-            / (m[3][0] * p[0] + m[3][1] * p[1] + m[3][2] * p[2] + m[3][3]);
+        let denom = m[3][0] * abs_p[0] + m[3][1] * abs_p[1] + m[3][2] * abs_p[2] + m[3][3];
+        if !(denom.abs() > 1e-12 && denom.is_finite()) {
+            return;
+        }
+        let cz = (m[2][0] * abs_p[0] + m[2][1] * abs_p[1] + m[2][2] * abs_p[2] + m[2][3]) / denom;
         let weight = (cz * cz) * (cz * cz);
+        if !weight.is_finite() {
+            return;
+        }
+        if blob.num_pixels == 0 {
+            blob.origin = abs_p;
+        }
+        let p = [abs_p[0] - blob.origin[0], abs_p[1] - blob.origin[1], abs_p[2] - blob.origin[2]];
         for r in 0..3 {
             for c in 0..3 {
                 blob.pp[r][c] += p[r] * p[c] * weight;
@@ -201,7 +252,11 @@ impl DiskFinder {
 
     /// Principal axes of the blob, measured in camera space: two give the disc's radius, the third its thickness.
     fn fit(&self, b: &Blob) -> Option<Disk> {
-        let centroid = b.p.map(|s| s / b.weights);
+        if !(b.weights > 0.0 && b.weights.is_finite()) {
+            return None;
+        }
+        let mean_rel = b.p.map(|s| s / b.weights);
+        let centroid = [b.origin[0] + mean_rel[0], b.origin[1] + mean_rel[1], b.origin[2] + mean_rel[2]];
         let cov = Matrix3::from_fn(|r, c| (b.pp[r][c] - b.p[r] * b.p[c] / b.weights) / b.weights);
         // nalgebra instead of Kreylos's closed-form cubic: a round disc has two equal eigenvalues, where that cubic
         // can take its one-root branch or return the same eigenvector twice.
@@ -221,7 +276,11 @@ impl DiskFinder {
             return None;
         }
         let n = cross(axes[0], axes[1]);
-        let n_len = if n[2] > 0.0 { -mag(n) } else { mag(n) };
+        let n_mag = mag(n);
+        if !(n_mag > 0.0 && n_mag.is_finite()) {
+            return None;
+        }
+        let n_len = if n[2] > 0.0 { -n_mag } else { n_mag };
         Some(Disk {
             center: t(centroid),
             normal: n.map(|v| v / n_len),

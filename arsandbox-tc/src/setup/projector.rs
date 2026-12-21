@@ -56,10 +56,40 @@ pub fn solve(points: &[TiePoint], window: (u32, u32)) -> Result<Calibration, Str
     if window.0 == 0 || window.1 == 0 {
         return Err("The projector window has no size.".into());
     }
-    // Each point gives two linear equations in the 12 entries of a 3x4 homography; their least-squares system.
+    if points.iter().any(|tp| !tp.projector.iter().chain(tp.camera.iter()).all(|v| v.is_finite())) {
+        return Err("Some calibration points are not valid numbers. Start the set-up again.".into());
+    }
+    // Hartley isotropic normalization before forming normal equations: keeps condition number low even for 4K projectors.
+    let n = points.len() as f64;
+    let (mut pmx, mut pmy) = (0.0, 0.0);
+    let (mut cmx, mut cmy, mut cmz) = (0.0, 0.0, 0.0);
+    for tp in points {
+        pmx += tp.projector[0];
+        pmy += tp.projector[1];
+        cmx += tp.camera[0];
+        cmy += tp.camera[1];
+        cmz += tp.camera[2];
+    }
+    (pmx, pmy) = (pmx / n, pmy / n);
+    (cmx, cmy, cmz) = (cmx / n, cmy / n, cmz / n);
+    let (mut pd, mut cd) = (0.0, 0.0);
+    for tp in points {
+        pd += (tp.projector[0] - pmx).hypot(tp.projector[1] - pmy);
+        let (dx, dy, dz) = (tp.camera[0] - cmx, tp.camera[1] - cmy, tp.camera[2] - cmz);
+        cd += (dx * dx + dy * dy + dz * dz).sqrt();
+    }
+    (pd, cd) = (pd / n, cd / n);
+    if !(pd > 1e-12 && pd.is_finite() && cd > 1e-12 && cd.is_finite()) {
+        return Err("The calibration points are too close together. Start the set-up again.".into());
+    }
+    let sp = std::f64::consts::SQRT_2 / pd;
+    let sc = 3.0_f64.sqrt() / cd;
+
+    // Each point gives two linear equations in the 12 entries of a normalized 3x4 homography; their least-squares system.
     let mut a = SMatrix::<f64, 12, 12>::zeros();
     for tp in points {
-        let ([px, py], [ox, oy, oz]) = (tp.projector, tp.camera);
+        let (px, py) = ((tp.projector[0] - pmx) * sp, (tp.projector[1] - pmy) * sp);
+        let (ox, oy, oz) = ((tp.camera[0] - cmx) * sc, (tp.camera[1] - cmy) * sc, (tp.camera[2] - cmz) * sc);
         let eqs = [
             [ox, oy, oz, 1.0, 0.0, 0.0, 0.0, 0.0, -px * ox, -px * oy, -px * oz, -px],
             [0.0, 0.0, 0.0, 0.0, ox, oy, oz, 1.0, -py * ox, -py * oy, -py * oz, -py],
@@ -74,7 +104,18 @@ pub fn solve(points: &[TiePoint], window: (u32, u32)) -> Result<Calibration, Str
     }
     let eig = a.symmetric_eigen();
     let k = eig.eigenvalues.iamin();
-    let mut hom: [[f64; 4]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| eig.eigenvectors[(i * 4 + j, k)]));
+    let hn: [[f64; 4]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| eig.eigenvectors[(i * 4 + j, k)]));
+    // Unnormalize: H = T_p^-1 * H_norm * T_c.
+    let inv_sp = 1.0 / sp;
+    let tp_inv = [[inv_sp, 0.0, pmx], [0.0, inv_sp, pmy], [0.0, 0.0, 1.0]];
+    let tc: Mat4 = [
+        [sc, 0.0, 0.0, -sc * cmx],
+        [0.0, sc, 0.0, -sc * cmy],
+        [0.0, 0.0, sc, -sc * cmz],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let tmp: [[f64; 4]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|m| tp_inv[i][m] * hn[m][j]).sum()));
+    let mut hom: [[f64; 4]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| (0..4).map(|m| tmp[i][m] * tc[m][j]).sum()));
 
     // Scale it so that each point's weight is its positive distance from the projector.
     let weight = |o: Vec3| hom[2][3] + hom[2][0] * o[0] + hom[2][1] * o[1] + hom[2][2] * o[2];
@@ -83,6 +124,9 @@ pub fn solve(points: &[TiePoint], window: (u32, u32)) -> Result<Calibration, Str
         return Err("The points do not fit one projector: some lie behind it. Start the set-up again.".into());
     }
     let mut w_len = (hom[2][0] * hom[2][0] + hom[2][1] * hom[2][1] + hom[2][2] * hom[2][2]).sqrt();
+    if !(w_len > 1e-12 && w_len.is_finite()) {
+        return Err("The points do not define a projector perspective. Start the set-up again.".into());
+    }
     if negative > 0 {
         w_len = -w_len;
     }
@@ -95,12 +139,19 @@ pub fn solve(points: &[TiePoint], window: (u32, u32)) -> Result<Calibration, Str
     let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
     for tp in points {
         let pp = transform(&projection, [tp.camera[0], tp.camera[1], tp.camera[2], 1.0]);
-        z_min = z_min.min(pp[2] / pp[3]);
-        z_max = z_max.max(pp[2] / pp[3]);
+        if !(pp[3].abs() > 1e-12 && pp[3].is_finite()) {
+            return Err("A calibration point falls on the projector plane. Start the set-up again.".into());
+        }
+        let z = pp[2] / pp[3];
+        z_min = z_min.min(z);
+        z_max = z_max.max(z);
     }
     // Widened to cover half the nearest point's distance to twice the farthest's.
     let (z_min, z_max) = (z_min * 2.0, z_max * 0.5);
     let z_size = z_max - z_min;
+    if !(z_size > 1e-12 && z_size.is_finite() && z_min.is_finite() && z_max.is_finite()) {
+        return Err("The calibration points do not span a valid depth range. Start the set-up again.".into());
+    }
     let inv_viewport: Mat4 = [
         [2.0 / window.0 as f64, 0.0, 0.0, -1.0],
         [0.0, 2.0 / window.1 as f64, 0.0, -1.0],
@@ -117,6 +168,9 @@ pub fn solve(points: &[TiePoint], window: (u32, u32)) -> Result<Calibration, Str
         })
         .collect();
     let rms = (errors.iter().map(|e| e * e).sum::<f64>() / errors.len() as f64).sqrt();
+    if !rms.is_finite() {
+        return Err("The calibration could not produce a stable projector matrix. Start the set-up again.".into());
+    }
     let (n, largest) = (points.len(), errors.iter().cloned().fold(0.0, f64::max));
     log::info(&format!(
         "projector calibration: {n} points, window {}x{}, RMS {rms:.3} px, largest {largest:.3}, z [{z_min}, {z_max}]",
@@ -142,7 +196,10 @@ pub fn read_matrix(path: &Path) -> io::Result<Mat4> {
 
 /// Writes ProjectorMatrix.dat, keeping the earlier one as the box set-up keeps its layouts (`dump::save_keeping_old`).
 pub fn write_matrix(path: &Path, m: &Mat4) -> io::Result<()> {
-    let bytes: Vec<u8> = m.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+    let mut bytes = [0u8; 128];
+    for (k, v) in m.iter().flatten().enumerate() {
+        bytes[k * 8..(k + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
     crate::dump::save_keeping_old(path, &bytes, "projector matrix", crate::dump::now())?;
     log::info(&format!("wrote the projector matrix {}", path.display()));
     Ok(())
@@ -246,6 +303,32 @@ mod tests {
         let pts = pairs(&true_projector());
         assert!(solve(&pts[..5], WINDOW).is_err());
         assert!(solve(&pts, (0, 768)).is_err());
+    }
+
+    #[test]
+    fn handles_4k_window_and_degenerate_inputs() {
+        // 4K projector coordinates stress unnormalized DLT; Hartley normalization stays sub-pixel accurate.
+        let (f, u0, v0) = (3200.0, 1920.0, 1080.0);
+        let h = [[f, 0.0, -u0, 6.0 * f], [0.0, f, -v0, -4.0 * f], [0.0, 0.0, -1.0, 2.0]];
+        let win4k = (3840, 2160);
+        let pts: Vec<TiePoint> = (0..2 * GRID.0 * GRID.1)
+            .map(|i| {
+                let p = crosshair(i, GRID, win4k);
+                let z = if i < GRID.0 * GRID.1 { -100.0 } else { -80.0 };
+                let r: [[f64; 4]; 2] = [0, 1].map(|k| std::array::from_fn(|j| h[k][j] - p[k] * h[2][j]));
+                let b = r.map(|r| -(r[2] * z + r[3]));
+                let det = r[0][0] * r[1][1] - r[0][1] * r[1][0];
+                TiePoint { projector: p, camera: [(b[0] * r[1][1] - r[0][1] * b[1]) / det, (r[0][0] * b[1] - b[0] * r[1][0]) / det, z] }
+            })
+            .collect();
+        let cal = solve(&pts, win4k).unwrap();
+        assert!(cal.rms < 0.01, "4K RMS {}", cal.rms);
+
+        let same = vec![TiePoint { projector: [100.0, 100.0], camera: [0.0, 0.0, -100.0] }; 6];
+        assert!(solve(&same, WINDOW).is_err());
+        let mut bad = pts[..6].to_vec();
+        bad[0].camera[0] = f64::NAN;
+        assert!(solve(&bad, win4k).is_err());
     }
 
     #[test]

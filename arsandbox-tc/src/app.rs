@@ -97,7 +97,8 @@ pub fn top_down_view(layout: &BoxLayout, elevation: (f64, f64), aspect: f64) -> 
         hx = hx.max(geom::dot(d, x).abs());
         hy = hy.max(geom::dot(d, y).abs());
     }
-    if hx / hy > aspect {
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+    if hy > 0.0 && hx / hy > aspect {
         hy = hx / aspect;
     } else {
         hx = hy * aspect;
@@ -206,6 +207,17 @@ enum Feed {
     Live { filter: FilterThread, source: Box<dyn DepthSource> },
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DumpKind {
+    Screenshot,
+    Filtered,
+    Water,
+}
+
+fn same_bits(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
 struct Sandbox {
     gl: Arc<glow::Context>,
     terrain: Terrain,
@@ -220,6 +232,7 @@ struct Sandbox {
     feed: Feed,
     depth_size: (usize, usize),
     last_depth: Vec<f32>,
+    depth_uploaded: bool,
     frame: u64,
     started: Instant,
     script: BTreeMap<u64, Vec<String>>,
@@ -227,7 +240,7 @@ struct Sandbox {
     frames: Option<u64>,
     fixed_step: Option<f64>,
     etc: PathBuf,
-    pending_dumps: Vec<(String, PathBuf)>,
+    pending_dumps: Vec<(DumpKind, PathBuf)>,
     /// Lines shown on screen over the sand, such as "no camera".
     notices: Vec<String>,
     quit: bool,
@@ -257,6 +270,7 @@ struct Sandbox {
     layer_gpu: Option<Layers>,
     /// The latest animation errors, for the editor.
     layer_errors: Vec<String>,
+    had_active_layers: bool,
     /// The user's folder first, then the program's.
     world_dirs: Vec<PathBuf>,
     animation_dirs: Vec<PathBuf>,
@@ -420,7 +434,8 @@ impl Sandbox {
                     notices.push("The projector is not set up yet: showing the box from above. Run the set-up to line the picture up with the sand.".into());
                 }
                 log::info("No projector calibration: showing the box from above.");
-                top_down_view(&layout, elevation, viewport.0 as f64 / viewport.1 as f64)
+                let aspect = if viewport.1 > 0 && viewport.0 > 0 { viewport.0 as f64 / viewport.1 as f64 } else { 1.0 };
+                top_down_view(&layout, elevation, aspect)
             }
         };
         for n in &notices {
@@ -461,6 +476,7 @@ impl Sandbox {
             feed,
             depth_size,
             last_depth: vec![0.0; depth_size.0 * depth_size.1],
+            depth_uploaded: false,
             frame: 0,
             started: Instant::now(),
             script,
@@ -487,6 +503,7 @@ impl Sandbox {
             layers: Vec::new(),
             layer_gpu,
             layer_errors: Vec::new(),
+            had_active_layers: false,
             world_dirs: vec![dir.join("worlds"), opts.etc.join("worlds")],
             animation_dirs: vec![dir.join("animations"), opts.shaders.join("animations")],
             world: None,
@@ -532,7 +549,15 @@ impl Sandbox {
     /// it there, with the error.
     fn show_world(&mut self, name: &str, path: &Path) -> Result<(), String> {
         let w = World::load(path)?;
-        for (n, v) in w.look_values(&self.start_settings) {
+        let values = w.look_values(&self.start_settings);
+        // Check the colour map exists before mutating settings partway through.
+        if let Some((_, map_name)) = values.iter().find(|(n, _)| *n == "heightColorMap") {
+            let map_path = find_color_map(&self.settings_dir, &self.etc, map_name);
+            if !map_path.is_file() {
+                return Err(format!("the world {name}: cannot find colour map {map_name}"));
+            }
+        }
+        for (n, v) in values {
             if self.settings.get(n)? != v {
                 self.set(n, &v).map_err(|e| format!("the world {name}: {e}"))?;
             }
@@ -651,14 +676,14 @@ impl Sandbox {
 
     /// Runs one command (script or control port) and returns its answer line.
     fn execute(&mut self, cmd: Command) -> String {
-        let mut queue = |kind: &str, file: String| {
-            self.pending_dumps.push((kind.to_string(), PathBuf::from(file)));
+        let mut queue = |kind: DumpKind, file: String| {
+            self.pending_dumps.push((kind, PathBuf::from(file)));
             "ok".to_string()
         };
         match cmd {
-            Command::Screenshot(f) => queue("screenshot", f),
-            Command::DumpFiltered(f) => queue("dumpFiltered", f),
-            Command::DumpWater(f) => queue("dumpWater", f),
+            Command::Screenshot(f) => queue(DumpKind::Screenshot, f),
+            Command::DumpFiltered(f) => queue(DumpKind::Filtered, f),
+            Command::DumpWater(f) => queue(DumpKind::Water, f),
             Command::Set { name, value } => match self.set(name, &value) {
                 Ok(()) => "ok".into(),
                 Err(e) => format!("error {e}"),
@@ -727,13 +752,19 @@ impl Sandbox {
     }
 
     /// One frame, in the fixed order of the shell scope: new depth, commands, water, drawing.
-    fn frame(&mut self, requests: Vec<Request>) -> Result<bool, String> {
+    fn frame(&mut self, requests: &mut Vec<Request>) -> Result<bool, String> {
         self.frame += 1;
-        let new_depth = match &mut self.feed {
+        let fresh = match &mut self.feed {
             Feed::Lockstep { file, filter, valid } => match file.reader.next_frame().map_err(|e| e.to_string())? {
                 Some(mut raw) => {
                     mark_no_reading(&mut raw.data, *valid);
-                    Some(filter.process(&raw.data).to_vec())
+                    let processed = filter.process(&raw.data);
+                    if !self.depth_uploaded || !same_bits(processed, &self.last_depth) {
+                        self.last_depth.copy_from_slice(processed);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 None => {
                     log::warn(&format!("Depth stream ended before frame {}; stopping", self.frame));
@@ -743,15 +774,22 @@ impl Sandbox {
             Feed::SyntheticLockstep { generator, filter, valid } => {
                 let mut data = generator.next_frame();
                 mark_no_reading(&mut data, *valid);
-                Some(filter.process(&data).to_vec())
+                let processed = filter.process(&data);
+                if !self.depth_uploaded || !same_bits(processed, &self.last_depth) {
+                    self.last_depth.copy_from_slice(processed);
+                    true
+                } else {
+                    false
+                }
             }
-            Feed::Live { filter, .. } => filter.take_new(),
+            Feed::Live { filter, .. } => match filter.take_new() {
+                Some(d) if !self.depth_uploaded || !same_bits(&d, &self.last_depth) => {
+                    self.last_depth = d;
+                    true
+                }
+                _ => false,
+            },
         };
-        let fresh = new_depth.is_some();
-        if let Some(d) = new_depth {
-            self.last_depth = d;
-            self.sand_changed = true;
-        }
         let held = f64::from(u8::from(self.sculpt_buttons[0])) - f64::from(u8::from(self.sculpt_buttons[1]));
         let at = self.pointer.filter(|_| held != 0.0).and_then(|p| water::pointer_on_plane(&self.projection, &self.layout.base_plane, self.viewport, p));
         // At most a tenth of a second at once, so a stalled frame does not throw up a mountain.
@@ -765,6 +803,7 @@ impl Sandbox {
                 Some(s) => self.terrain.set_depth_image(&self.gl, &s.apply(&self.last_depth)),
                 None => self.terrain.set_depth_image(&self.gl, &self.last_depth),
             }
+            self.depth_uploaded = true;
             self.sand_changed = true;
         }
         if let Some(lines) = self.script.remove(&self.frame) {
@@ -778,7 +817,7 @@ impl Sandbox {
                 }
             }
         }
-        for (mut cmd, reply) in requests {
+        for (mut cmd, reply) in requests.drain(..) {
             let answer = match cmd.file_mut().map(|f| port_file(&self.settings_dir, f)) {
                 Some(Err(e)) => format!("error {e}"),
                 _ => self.execute(cmd),
@@ -786,7 +825,8 @@ impl Sandbox {
             let _ = reply.send(answer);
         }
         let now = Instant::now();
-        let frame_time = self.last_frame.map_or(0.0, |t| now.duration_since(t).as_secs_f64());
+        // Clamp live frame deltas to avoid spiral-of-death or giant surges after a stall or sleep.
+        let frame_time = self.last_frame.map_or(0.0, |t| now.duration_since(t).as_secs_f64()).min(0.1);
         self.last_frame = Some(now);
         let ws = &self.water_settings;
         let rain = self.pointer_rain().filter(|r| r.strength.is_finite() && r.strength != 0.0);
@@ -803,8 +843,9 @@ impl Sandbox {
         }
         // Into the shaders as 32-bit floats, which lose the fractions of a second after days: one jump every 4.5 hours.
         let time = self.app_time() % 16384.0;
+        let any_layer = self.layer_gpu.is_some() && self.layers.iter().any(|l| l.on && l.opacity > 0.0);
         let layer_look = match self.layer_gpu.as_mut() {
-            Some(g) => {
+            Some(g) if any_layer || self.had_active_layers => {
                 let dirs = &self.animation_dirs;
                 let find = |name: &str| world::named_files(dirs, "fs").into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, p)| p);
                 let water = self.water.as_ref().map(|w| {
@@ -817,12 +858,15 @@ impl Sandbox {
                     errors.iter().for_each(|e| log::warn(e));
                     self.layer_errors = errors;
                 }
+                self.had_active_layers = any_layer;
                 look
             }
-            None => None,
+            _ => None,
         };
-        unsafe {
-            self.gl.viewport(0, 0, self.viewport.0 as i32, self.viewport.1 as i32);
+        if any_layer {
+            unsafe {
+                self.gl.viewport(0, 0, self.viewport.0 as i32, self.viewport.1 as i32);
+            }
         }
         let s = &self.settings;
         let contour = s.use_contour_lines.then(|| 1.0 / s.contour_line_spacing as f32);
@@ -831,7 +875,7 @@ impl Sandbox {
         let (color, reflection_color) = (rgb(s.water_color), rgb(s.water_reflection_color));
         let look = self.water.as_mut().map(|w| WaterLook { color, reflection_color, ..w.look(&self.gl, opacity, time) });
         self.terrain.draw(&self.gl, self.viewport, &self.projection, contour, look.as_ref(), layer_look.as_ref())?;
-        if let (Some(w), Some(rain)) = (&self.water, self.pointer_rain()) {
+        if let (Some(w), Some(rain)) = (&self.water, rain) {
             w.draw_marker(&self.gl, &self.projection, rain.center, rain.radius);
         }
         self.write_dumps();
@@ -860,23 +904,29 @@ impl Sandbox {
     /// Writes the screenshots and dumps of this frame. One that cannot be written is logged and the sandbox goes on;
     /// the runs that need the files (tests, comparisons) check that they are there.
     fn write_dumps(&mut self) {
-        let shots: Vec<PathBuf> = self.screenshots.iter().filter(|(f, _)| *f == self.frame).map(|(_, p)| p.clone()).collect();
+        if self.pending_dumps.is_empty() && !self.screenshots.iter().any(|(f, _)| *f == self.frame) {
+            return;
+        }
         let mut dumps = std::mem::take(&mut self.pending_dumps);
-        dumps.extend(shots.into_iter().map(|p| ("screenshot".to_string(), p)));
+        for (f, p) in &self.screenshots {
+            if *f == self.frame {
+                dumps.push((DumpKind::Screenshot, p.clone()));
+            }
+        }
         for (kind, path) in dumps {
-            let written = match kind.as_str() {
-                "screenshot" => {
+            let written = match kind {
+                DumpKind::Screenshot => {
                     let (w, h) = self.viewport;
                     Picture { width: w, height: h, rgb: crate::gl::read_window_rgb(&self.gl, w, h) }.write_png(&path)
                 }
-                "dumpWater" => match &self.water {
+                DumpKind::Water => match &self.water {
                     Some(w) => {
                         let (ww, wh) = w.size();
                         dump::write(&path, "water", ww, wh, self.frame, &w.read_levels(&self.gl)).map_err(|e| e.to_string())
                     }
                     None => Err("no water in this run".into()),
                 },
-                _ => {
+                DumpKind::Filtered => {
                     let (w, h) = self.depth_size;
                     dump::write(&path, "filtered", w, h, self.frame, &self.last_depth).map_err(|e| e.to_string())
                 }
@@ -897,7 +947,8 @@ impl Sandbox {
 
 /// Dropped in this order: the window goes last, after the GL surface on it.
 struct Win {
-    egui: egui_glow::EguiGlow,
+    /// Created lazily only when notices, a start error, or the overlay editor must be drawn.
+    egui: Option<egui_glow::EguiGlow>,
     gl: Arc<glow::Context>,
     /// The GL configuration, for the editor's window.
     config: Config,
@@ -913,6 +964,7 @@ struct App {
     opts: Options,
     settings: Settings,
     port: Option<ControlPort>,
+    requests: Vec<Request>,
     win: Option<Win>,
     sandbox: Option<Sandbox>,
     /// Something that stopped the start, shown in the window until Esc.
@@ -1003,8 +1055,7 @@ impl App {
             )
         };
         say(&line);
-        let egui = egui_glow::EguiGlow::new(el, gl.clone(), None, Some(window.scale_factor() as f32), false);
-        Ok(Win { egui, gl, config, srgb, surface, interval, context, window })
+        Ok(Win { egui: None, gl, config, srgb, surface, interval, context, window })
     }
 
     fn start(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
@@ -1054,17 +1105,18 @@ impl App {
 
     /// The notices over the sand, or the start error filling the window, and the editor when it is over the sand, drawn
     /// with egui on top of the frame.
-    fn overlay(&mut self) {
+    fn overlay(&mut self, el: &ActiveEventLoop) {
         let Some(win) = self.win.as_mut() else { return };
         let mut sandbox = self.sandbox.as_mut();
         let mut editor = self.editor.as_mut().filter(|e| e.over_sand());
         if self.message.is_none() && sandbox.as_ref().is_none_or(|s| s.notices.is_empty()) && editor.is_none() {
             return;
         }
+        let egui = win.egui.get_or_insert_with(|| egui_glow::EguiGlow::new(el, win.gl.clone(), None, Some(win.window.scale_factor() as f32), false));
         let text = |s: &str, size: f32| egui::RichText::new(s).size(size).color(egui::Color32::WHITE);
         let message = self.message.as_deref();
         let (mut open, mut used) = (true, 0.0);
-        win.egui.run(&win.window, |ui| {
+        egui.run(&win.window, |ui| {
             let notices = sandbox.as_deref().map_or(&[][..], |s| &s.notices[..]);
             if message.is_some() || !notices.is_empty() {
                 let frame = egui::Frame::new().fill(egui::Color32::from_black_alpha(210)).inner_margin(16.0);
@@ -1094,12 +1146,9 @@ impl App {
         if message.is_some() && used > 0.0 && (used.ceil() - now).abs() > 1.0 {
             let _ = win.window.request_inner_size(winit::dpi::LogicalSize::new(MESSAGE_WIDTH, used.ceil()));
         }
-        if !open {
-            self.editor = None;
-        }
         // egui paints its own sRGB colours; the sandbox's state is set back for the next frame.
         unsafe { win.gl.disable(glow::FRAMEBUFFER_SRGB) };
-        win.egui.paint(&win.window);
+        egui.paint(&win.window);
         unsafe {
             if win.srgb {
                 win.gl.enable(glow::FRAMEBUFFER_SRGB);
@@ -1108,12 +1157,20 @@ impl App {
             win.gl.disable(glow::SCISSOR_TEST);
             win.gl.enable(glow::DEPTH_TEST);
         }
+        if !open {
+            if let Some(ed) = self.editor.take() {
+                ed.close();
+            }
+        }
     }
 
     fn redraw(&mut self, el: &ActiveEventLoop) {
-        let requests: Vec<Request> = self.port.as_ref().map(|p| p.pending().collect()).unwrap_or_default();
+        self.requests.clear();
+        if let Some(p) = &self.port {
+            self.requests.extend(p.pending());
+        }
         if let Some(s) = self.sandbox.as_mut() {
-            match s.frame(requests) {
+            match s.frame(&mut self.requests) {
                 Ok(true) => {}
                 Ok(false) => el.exit(),
                 Err(e) => {
@@ -1122,7 +1179,7 @@ impl App {
                 }
             }
         } else {
-            for (_, reply) in requests {
+            for (_, reply) in self.requests.drain(..) {
                 let _ = reply.send("error the sandbox did not start".into());
             }
             if let Some(win) = &self.win {
@@ -1132,7 +1189,7 @@ impl App {
                 }
             }
         }
-        self.overlay();
+        self.overlay(el);
         if let Some(win) = &self.win {
             if let Err(e) = win.surface.swap_buffers(&win.context) {
                 log::warn(&format!("Cannot show the frame: {e}"));
@@ -1167,10 +1224,11 @@ impl ApplicationHandler for App {
             // key or button stays held.
             let press = matches!(&event, WindowEvent::MouseInput { state: ElementState::Pressed, .. })
                 || matches!(&event, WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed);
-            if ed.over_sand() {
-                let consumed = win.egui.on_window_event(&win.window, &event).consumed;
+            if ed.over_sand() && !matches!(&event, WindowEvent::RedrawRequested) {
+                let egui = win.egui.get_or_insert_with(|| egui_glow::EguiGlow::new(el, win.gl.clone(), None, Some(win.window.scale_factor() as f32), false));
+                let consumed = egui.on_window_event(&win.window, &event).consumed;
                 // egui knows the pointer from its last frame; a click right after arriving is judged where it is now.
-                let c = &win.egui.egui_ctx;
+                let c = &egui.egui_ctx;
                 let at = self.sandbox.as_ref().and_then(|s| s.pointer).map(|p| egui::pos2(p.0 as f32, p.1 as f32) / c.pixels_per_point());
                 let on_editor = at.and_then(|p| c.layer_id_at(p)).is_some_and(|l| l.order != egui::Order::Background);
                 if press && (consumed || on_editor) {
@@ -1248,6 +1306,10 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
         let Some(win) = &self.win else { return };
+        // Do not burn CPU redrawing a static start-error window waiting for Esc.
+        if self.sandbox.is_none() {
+            return;
+        }
         let idle = self.last_move.elapsed().as_secs_f64() > self.settings.pointer_hide_seconds;
         if idle && !self.pointer_hidden && self.message.is_none() {
             win.window.set_cursor_visible(false);
@@ -1262,6 +1324,11 @@ impl ApplicationHandler for App {
         }
         if let Some(mut s) = self.sandbox.take() {
             s.stop();
+        }
+        if let Some(mut win) = self.win.take() {
+            if let Some(mut egui) = win.egui.take() {
+                egui.destroy();
+            }
         }
     }
 }
@@ -1293,7 +1360,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     };
     let _screen = (!opts.test_run() && message.is_none()).then(platform::keep_screen_on);
     let el = EventLoop::new().map_err(|e| format!("Cannot open a window on this display: {e}"))?;
-    let mut app = App { opts, settings, port, win: None, sandbox: None, message, error: None, last_move: Instant::now(), pointer_hidden: false, start_notices, editor: None };
+    let mut app = App { opts, settings, port, requests: Vec::new(), win: None, sandbox: None, message, error: None, last_move: Instant::now(), pointer_hidden: false, start_notices, editor: None };
     el.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.error {
         Some(e) => Err(e),
@@ -1347,5 +1414,15 @@ mod tests {
         assert!(window_mismatch("window 1600 1200\n", (1920, 1080)).unwrap().contains("1600x1200 window, but this one is 1920x1080"));
         assert_eq!(window_mismatch("", (1920, 1080)), None);
         assert!(is_camera("kinect:1") && !is_camera("synthetic:maui") && !is_camera("File:x"));
+        assert!(same_bits(&[1.0, 2.0, f32::NAN], &[1.0, 2.0, f32::NAN]));
+        assert!(!same_bits(&[0.0], &[-0.0]));
+        assert!(!same_bits(&[1.0], &[1.0, 2.0]));
+    }
+
+    #[test]
+    fn top_down_view_handles_zero_aspect() {
+        let layout = BoxLayout::parse("(0.0, 0.0, 1.0), -100.0\n(-50, -40, -100)\n(50, -40, -100)\n(-50, 40, -100)\n(50, 40, -100)\n").unwrap();
+        let m = top_down_view(&layout, (-10.0, 20.0), 0.0);
+        assert!(m.iter().flatten().all(|v| v.is_finite()));
     }
 }

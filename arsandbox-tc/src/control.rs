@@ -10,9 +10,10 @@
 use crate::settings;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Longest command line accepted, in bytes, without its line end (the C++ pipe's limit).
@@ -21,6 +22,8 @@ pub const MAX_LINE: usize = 16 * 1024;
 const MAX_CLIENTS: usize = 4;
 /// How long a connection may stay silent: there are only `MAX_CLIENTS` places.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a connection waits for a response write to complete before giving up its slot.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a connection waits for the main loop, which answers within a frame while it runs.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -98,24 +101,26 @@ pub fn parse(line: &str) -> Result<Command, String> {
     let line = line.trim();
     let (word, rest) = line.split_once(char::is_whitespace).map_or((line, ""), |(w, r)| (w, r.trim()));
     let is = |w: &str| word.eq_ignore_ascii_case(w);
-    let args: Vec<&str> = rest.split_whitespace().collect();
+    let mut args = rest.split_whitespace();
+    let first_arg = args.next();
+    let second_arg = args.next();
     let file = || if rest.is_empty() { err(format!("{word} takes a file name")) } else { Ok(rest.to_string()) };
     if let Some((_, name)) = SETTING_WORDS.iter().find(|(w, _)| is(w)) {
         return settings::check(name, rest).map(|name| Command::Set { name, value: rest.to_string() }).or_else(err);
     }
     if is("addWater") || is("addWaterGentle") {
         // As in C++, words after the rate are ignored.
-        let Some(rate) = args.first().and_then(|a| a.parse::<f64>().ok()).filter(|r| r.is_finite()) else {
+        let Some(rate) = first_arg.and_then(|a| a.parse::<f64>().ok()).filter(|r| r.is_finite()) else {
             return err(format!("{word} takes a rate in cm per second"));
         };
         Ok(if is("addWater") { Command::AddWater(rate) } else { Command::AddWaterGentle(rate) })
     } else if is("waterClear") {
         Ok(Command::WaterClear)
     } else if is("ping") {
-        Ok(Command::Ping((args.len() == 1).then(|| args[0].to_string())))
+        Ok(Command::Ping(first_arg.filter(|_| second_arg.is_none()).map(str::to_string)))
     } else if is("get") {
-        match args[..] {
-            [name] => settings::find(name).map(|d| Command::Get(d.name)).ok_or(format!("error unknown setting {name}")),
+        match (first_arg, second_arg) {
+            (Some(name), None) => settings::find(name).map(|d| Command::Get(d.name)).ok_or(format!("error unknown setting {name}")),
             _ => err("get takes one setting name".into()),
         }
     } else if is("set") {
@@ -142,10 +147,21 @@ pub fn parse(line: &str) -> Result<Command, String> {
     }
 }
 
+/// Releases a client slot even if the connection thread unwinds.
+struct ClientGuard(Arc<AtomicUsize>);
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// The control port: a listener on 127.0.0.1 with a thread per connection; the main loop takes the requests.
 pub struct ControlPort {
     requests: Receiver<Request>,
     port: u16,
+    stop: Arc<AtomicBool>,
+    listener: Option<JoinHandle<()>>,
 }
 
 impl ControlPort {
@@ -161,25 +177,35 @@ impl ControlPort {
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let (tx, requests) = mpsc::channel();
         let clients = Arc::new(AtomicUsize::new(0));
-        std::thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let thread = std::thread::spawn(move || {
             for stream in listener.incoming() {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
                 let Ok(mut stream) = stream else {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 };
-                if clients.load(Ordering::SeqCst) >= MAX_CLIENTS {
+                if clients.load(Ordering::Acquire) >= MAX_CLIENTS {
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let _ = writeln!(stream, "error too many connections");
                     continue;
                 }
-                clients.fetch_add(1, Ordering::SeqCst);
-                let (tx, clients) = (tx.clone(), clients.clone());
+                clients.fetch_add(1, Ordering::AcqRel);
+                let guard = ClientGuard(clients.clone());
+                let tx = tx.clone();
                 std::thread::spawn(move || {
+                    let _guard = guard;
                     let _ = serve(stream, &tx);
-                    clients.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
-        Ok(ControlPort { requests, port })
+        Ok(ControlPort { requests, port, stop, listener: Some(thread) })
     }
 
     pub fn port(&self) -> u16 {
@@ -192,10 +218,24 @@ impl ControlPort {
     }
 }
 
+impl Drop for ControlPort {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Wake the blocking accept() cleanly without busy-polling.
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(50));
+        if let Some(t) = self.listener.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// Answers one connection's lines in order; a line that parses goes to the main loop and waits for its answer.
 fn serve(stream: TcpStream, requests: &Sender<Request>) -> io::Result<()> {
     // A client that keeps a connection open and says nothing gives its place back after this long.
     stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    let _ = stream.set_nodelay(true);
     let mut out = stream.try_clone()?;
     let mut input = BufReader::new(stream);
     let mut buf = Vec::new();
@@ -217,7 +257,11 @@ fn serve(stream: TcpStream, requests: &Sender<Request>) -> io::Result<()> {
                 Err(answer) => answer,
             }
         };
-        writeln!(out, "{}", answer.replace(['\r', '\n'], " "))?;
+        if answer.contains(['\r', '\n']) {
+            writeln!(out, "{}", answer.replace(['\r', '\n'], " "))?;
+        } else {
+            writeln!(out, "{answer}")?;
+        }
     }
     Ok(())
 }
@@ -232,7 +276,8 @@ fn ask(requests: &Sender<Request>, command: Command) -> String {
 
 /// `GET / HTTP/1.1` and the like: a method word, a path and the HTTP version.
 fn looks_like_http(line: &str) -> bool {
-    matches!(line.split_whitespace().collect::<Vec<_>>()[..], [_, _, version] if version.starts_with("HTTP/"))
+    let mut it = line.split_whitespace();
+    matches!((it.next(), it.next(), it.next(), it.next()), (Some(_), Some(_), Some(version), None) if version.starts_with("HTTP/"))
 }
 
 /// Reads one line into `buf` without its line end: `None` at the end of the stream, `Some(false)` for a line longer
@@ -284,10 +329,13 @@ pub fn send(port: u16, line: &str) -> Result<String, String> {
         io::ErrorKind::ConnectionRefused => format!("The sandbox is not running (nothing listens on 127.0.0.1:{port})."),
         _ => format!("The sandbox cannot be reached on 127.0.0.1:{port}: {e}"),
     })?;
+    let _ = stream.set_nodelay(true);
     let mut answer = String::new();
     stream
         .set_read_timeout(Some(ANSWER_TIMEOUT + Duration::from_secs(5)))
-        .and_then(|_| (&stream).write_all(format!("{line}\n").as_bytes()))
+        .and_then(|_| stream.set_write_timeout(Some(Duration::from_secs(5))))
+        .and_then(|_| (&stream).write_all(line.as_bytes()))
+        .and_then(|_| (&stream).write_all(b"\n"))
         .and_then(|_| BufReader::new(&stream).read_line(&mut answer))
         .map_err(|e| format!("The sandbox did not answer: {e}"))?;
     match answer.trim_end() {
@@ -430,5 +478,10 @@ mod tests {
         let e = send(free, "ping").unwrap_err();
         assert!(e.starts_with("The sandbox is not running"), "{e}");
         assert_eq!(send(first.port(), "ping\nquit"), Err("Give one command, on one line.".into()));
+        // Dropping ControlPort stops the listener thread and frees the port immediately.
+        let port = first.port();
+        drop(first);
+        let rebound = ControlPort::start(port).expect("port freed on drop");
+        assert_eq!(rebound.port(), port);
     }
 }
