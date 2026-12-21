@@ -1,72 +1,80 @@
 # AR Sandbox TC
 
-AR Sandbox TC ("total conversion") is a from-scratch Rust version of the AR Sandbox, for Windows 10 and 11 and for
-Linux, from one code base. The first version covers sand colours, contour lines, water and the set-up of the box and
-the projector. It has its own camera code for the Kinect v1 (Xbox 360 Kinect) and draws with OpenGL.
+**AR Sandbox TC** (*"total conversion"*) is a 100% open-source, from-scratch **Rust** rewrite of the original — and still the best — Augmented Reality Sandbox (**[SARndbox](https://github.com/vrui-vr/arsandbox)**) created by **Dr. Oliver Kreylos** at UC Davis, built on his **[Vrui VR Development Toolkit](https://github.com/vrui-vr/vrui)**.
+
+It runs on **Linux** and **Windows 10/11 (x64)** from a single codebase, drops the Linux-only Vrui and Kinect SDK dependencies, keeps full backwards compatibility with existing calibration files, and adds curated worlds, organic GPU animation layers, a live look editor, mouse sand sculpting, a built-in setup wizard, and a cross-platform control port.
+
+## Features
+
+- **Cross-platform single codebase:** Linux (`.deb` packages for Debian 13, Ubuntu 24.04 / Linux Mint 22) and Windows 10/11 x64 (Inno Setup installer & portable `.zip`), installing side-by-side with the legacy `arsandbox` package.
+- **Native Kinect v1 driver + pluggable sensors:** Built-in Xbox 360 Kinect & Kinect for Windows depth driver over `libusb1-sys` (no vendor SDK, auto-fetches factory calibration without root), `.depth` file replay, and **11 built-in synthetic landscapes** (`maui`, `maui2`, `islandmorph`, `islands`, `abyss`, `volcano`, `crater`, `twinpeaks`, `flat`, `deeppit`, `ramp`) so anyone can run it without a camera. Add new sensors in one module ([docs/guide/adding-a-sensor.md](docs/guide/adding-a-sensor.md)).
+- **Existing calibration files work unchanged:** Reads `BoxLayout.txt`, `ProjectorMatrix.dat`, `IntrinsicParameters-<serial>.dat`, and optional `DepthCorrection-<serial>.dat`.
+- **Realistic shallow-water physics:** 2nd-order Kurganov–Petrova RK2 GPU fluid solver (`WaterTable2` port, OpenGL core GLSL), amortized CFL stepping, **closed edge walls** by default (holding closed-box volume within **−0.0020%** over 1,000 sub-steps; `--cpp-edge-walls` preserves legacy C++ edges for comparison), global/local rain & drain, and animated surface water shading.
+- **14 curated Worlds & 20 color maps (`.cpt`):** Switch live with `PageUp`/`PageDown` (worlds) or `3`/`4` (color maps), via `sandbox.toml`, or over the control port.
+- **12 organic GPU animation layers:** `AuroraCrown`, `ContourFlow`, `EmberStorm`, `FlowNoise`, `GalaxyBasin`, `Hearts`, `MercuryFlow`, `OrbitTrap`, `Popcorn`, `StormLattice`, `VoidPortal`, and `WarpMarble` — terrain- and water-aware GLSL 3.30 shaders stackable up to **8 layers** with **7 blend modes** (`Add`, `Screen`, `Mix`, `Multiply`, `Portal`, `SoftLight`, `Warp`), opacity, speed, elevation masks, and hot-reload for custom user shaders.
+- **Live Look Editor (`egui`):** Press `E` (or `--editor`) for an overlay on single-screen setups or a dedicated window on dual-screen setups — edit worlds, sand color stops, contours, water styling, and animation layers in real time ([docs/guide/worlds-and-editor.md](docs/guide/worlds-and-editor.md)).
+- **Interactive mouse sand sculpting:** Hold left-click to raise sand and right-click to dig, with smooth undo in the editor.
+- **Built-in GUI setup & calibration wizard (`--setup`):** Three-step `egui` workflow for projector screen selection, box corner fitting (`BoxLayout.txt`), and two-height disc projector calibration (`ProjectorMatrix.dat`), with lens-distortion resampling.
+- **TCP control port, TOML config & diagnostics:** Localhost-only control port (`127.0.0.1:7263`, `--send`), validated `sandbox.toml` config, rotating `arsandbox-tc.log`, cross-platform screen keep-awake, single-instance lock, and `arsandbox-tc camera` diagnostics.
 
 ## Where it stands
 
-- The sandbox runs: sand colours, contour lines, water, rain and drain keys, colour maps, a settings file and a
-  control port for commands.
-- Worlds: 14 looks from the C++ fork, and a look editor for sand colours, water colours and up to eight animation
-  layers (fractals and other patterns) over the sand: on top of the sand picture on one screen, in a window of its
-  own with two ([docs/guide/worlds-and-editor.md](docs/guide/worlds-and-editor.md)).
-- Sculpting: hold the left mouse button over the sand to raise it, the right button to dig; on built-in landscapes
-  this stands in for the hands in the sand.
-- The set-up screens find the box and calibrate the projector.
-- Depth comes from a Kinect v1, from a recording, or from built-in landscapes when no camera is plugged in. Other
-  depth cameras can be added in one module ([docs/guide/adding-a-sensor.md](docs/guide/adding-a-sensor.md)).
-- On Mesa's software renderer, its pictures and its depth and water dumps match the C++ program's bit for bit
-  ([docs/results/](docs/results/)).
-- Not tried yet on real hardware: the Kinect, a projector, a graphics card, and Windows. Until that is done, treat it
-  as a test version.
+- **Verified on Linux software rendering** (Mesa 25.0.7 llvmpipe, OpenGL 4.5 core, Xvfb, sRGB off): **19 of 19** G1 comparisons match the C++ reference build bit for bit, and the closed-wall water volume test passes at **−0.0020%** ([docs/results/](docs/results/)).
+- **Not tested yet on real hardware:** live Kinect v1, a projector, discrete graphics cards (NVIDIA/AMD/Intel), Windows 10/11 runtime, the Windows installer / WinUSB driver step, and clean-VM `.deb` install walkthroughs. Treat this release as a preview.
+- **Roadmap (Scope 9, not yet ported):** reaction-diffusion, crust, slime (Physarum), the abyss game with original TC creature art, hand/fist gesture detection & open-hand rain, easter eggs, world auto-cycle/playlists, and built-in arcade button controller support ([docs/scopes/09-fork-features.md](docs/scopes/09-fork-features.md)).
 
 ## Use
 
 | Command | Does |
 |---|---|
 | `arsandbox-tc` | The sandbox, full screen on the projector. `Esc` closes it. |
-| `arsandbox-tc --setup` | The set-up: choose the projector's screen, find the box, calibrate the projector. |
-| `arsandbox-tc --send "<command>"` | One command to the running sandbox, such as `waterSpeed 2` or `get colorMode`. |
-| `arsandbox-tc camera` | Checks the Kinect and saves a few depth pictures. |
-| `arsandbox-tc --source synthetic:maui` | A built-in landscape, full screen, without a camera. Add `--window 1280x800` for a window. |
-| `arsandbox-tc --help` | Every option. |
+| `arsandbox-tc --setup` | The set-up wizard: choose the projector's screen, find the box, calibrate the projector. |
+| `arsandbox-tc --send "<command>"` | Send one command to the running sandbox, such as `waterSpeed 2`, `world coral-lagoon`, or `get colorMode`. |
+| `arsandbox-tc camera` | Check the Kinect v1 and save a few diagnostic depth pictures. |
+| `arsandbox-tc --source synthetic:maui` | Run a built-in landscape without a camera. Add `--window 1280x800` for a window and `--editor` for the look editor. |
+| `arsandbox-tc --help` | Every command-line option. |
 
-Keys: `1` rain everywhere and `2` drain, while held; `R` rain and `F` dry under the mouse pointer, while held; `3` and
-`4` step through the colour maps; `PageUp` and `PageDown` step through the worlds; `E` opens the look editor; `Esc`
-quits. Mouse: the left button raises the sand under the pointer and the right button digs it, while held.
+**Keys:** `1` rain everywhere and `2` drain (held) · `R` rain and `F` dry under the mouse pointer (held) · `3` and `4` step through the 20 colour maps · `PageUp` and `PageDown` step through the 14 worlds · `E` toggles the look editor · `Esc` quits.
+**Mouse:** left button raises the sand under the pointer, right button digs it (held).
 
-Settings are in `sandbox.toml` in `~/.config/arsandbox` (Linux) or `%APPDATA%\arsandbox` (Windows). The file is
-optional; each setting it leaves out keeps its default. The log, `arsandbox-tc.log`, is in the same folder.
+Settings live in `sandbox.toml` in `~/.config/arsandbox` (Linux) or `%APPDATA%\arsandbox` (Windows); every setting is optional and keeps its default if omitted. The log, `arsandbox-tc.log`, is in the same folder.
 
-Installing: [docs/guide/install.md](docs/guide/install.md).
+Installing: [docs/guide/install.md](docs/guide/install.md) · Release notes: [docs/releases/RELEASE-PAGE.md](docs/releases/RELEASE-PAGE.md).
 
 ## Building
 
 You need Rust (stable) and, on Linux, `pkg-config` and `libudev-dev`.
 
-```
+```sh
 cargo build --release
 cargo test --workspace
 ```
 
 The tests that open a window run only on request, on a virtual screen:
-`ARSANDBOX_TC_GL_TESTS=1 xvfb-run -a cargo test --release --workspace`. The comparison with the C++ program needs its
-recorded output and runs with [tools/g1/run-g1.sh](tools/g1/run-g1.sh).
+
+```sh
+ARSANDBOX_TC_GL_TESTS=1 xvfb-run -a cargo test --release --workspace
+```
+
+The comparison with the C++ program needs its recorded G0 output and runs with [tools/g1/run-g1.sh](tools/g1/run-g1.sh).
 
 ## Documents
 
+- Release page draft: [docs/releases/RELEASE-PAGE.md](docs/releases/RELEASE-PAGE.md)
 - Scopes, one per part: [docs/scopes/](docs/scopes/README.md)
 - Plan for step 0: [docs/plans/2026-12-20-step-0-proofs.md](docs/plans/2026-12-20-step-0-proofs.md)
 - Results of proof and comparison runs: [docs/results/](docs/results/)
-- Guides: [installing](docs/guide/install.md), [worlds and the look editor](docs/guide/worlds-and-editor.md),
-  [adding a depth camera](docs/guide/adding-a-sensor.md)
+- Guides: [installing](docs/guide/install.md), [worlds and the look editor](docs/guide/worlds-and-editor.md), [adding a depth camera](docs/guide/adding-a-sensor.md)
 
 ## Licence
 
-GNU General Public License, version 2 or (at your option) any later version. See [COPYING](COPYING).
+Source code: GNU General Public License, version 2 or (at your option) any later version. See [COPYING](COPYING).
+Distributed release binaries: GPL version 3 (`packaging/windows/GPL-3.txt`), with third-party crate licence notices in `packaging/THIRD-PARTY.txt`.
 
 ## Credit
 
-Based on the Augmented Reality Sandbox (SARndbox) by Oliver Kreylos, UC Davis, through the fork
-https://github.com/r-spring/arsandbox.
+AR Sandbox TC is a full open-source Rust rewrite of the **Augmented Reality Sandbox (SARndbox)** created by **Dr. Oliver Kreylos** at UC Davis, built on his **Vrui VR Development Toolkit**:
+
+- Original **SARndbox**: <https://github.com/vrui-vr/arsandbox> (project page: <https://web.cs.ucdavis.edu/~okreylos/ResDev/SARndbox/> / <https://arsandbox.ucdavis.edu>)
+- **Vrui VR Toolkit**: <https://github.com/vrui-vr/vrui> (project page: <https://web.cs.ucdavis.edu/~okreylos/ResDev/Vrui/> — formerly [KeckCAVES/Vrui](https://github.com/KeckCAVES/Vrui))
+- C++ fork heritage: `r-spring/arsandbox`
