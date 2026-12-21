@@ -75,10 +75,17 @@ wanders, spouts, dives to a squid and wins the fight; the squid count follows th
 (`etc/SARndbox.cfg:42-79`), commands and keys `U`, `I`, `B` as today. Code the fork never runs (the dig hint, whale
 respawn, `findNearestGap`) is not ported.
 
+Creature art of our own (owner, 2026-12-21): the fork's sprite sheet is not used. The same 12 animations, 62 frames
+in all: whale swimming and attacking, squid idle, attacking and dying (8 frames each), green and blue fish, dark and
+brown ray, crab and turtle (3 each), gull (4). Drawn for TC, with the drawings and the script that builds the sheet
+in the repository under its licence. TC reads the sheet's layout file instead of tables compiled into the program.
+Until the art is done, the creatures are the shader's drawn silhouettes, its path from before the sprites.
+
 **Stage 5: hands.** The hand finder with the fork's fist path, the hand tracker, the fist bump with its ring, wave
 bursts (`waveBurst`, key `W`), hand halos (off, as shipped), the hearts gesture (four fists together: the Hearts
-animation for 12 s), and rain under hands, which upstream and the exhibit have today. The C++ unit tests come
-across first, case for case, then the code.
+animation for 12 s), and rain under open hands, as upstream has it. Closed fists only make gestures and no longer rain
+(owner, 2026-12-21); today they rain as a side effect of the fork's fist path. The C++ unit tests come across first,
+case for case, then the code.
 
 ## Out of scope
 
@@ -115,10 +122,9 @@ These answer `error not in this version`, as today.
 
 ## Risks and unknowns
 
-- **The sprite art cannot go into TC as it is.** The fish and turtle are cut from a paid art pack whose terms say
-  nothing about passing it on; the whale is either from a CC BY-NC-SA model or re-rendered from another one, and the
-  fork's notes disagree; the gulls have no recorded source (`assets/sprites-src/SOURCES.md`). TC's repository is
-  public under the GPL. See decision 1.
+- **The fork's sprite art cannot go into TC**, hence our own (stage 4). The fish and turtle are cut from a paid art
+  pack whose terms say nothing about passing it on; the whale is from a CC BY-NC-SA model or re-rendered from
+  another, and the fork's notes disagree; the gulls have no recorded source (`assets/sprites-src/SOURCES.md`).
 - **The gestures have never been seen working on the rig.** The shipped `handMaxFgDepth 0` probably stops the fist
   bump from firing at all (the settings file says so). Stage 5 needs rig time for tuning.
 - **Exact comparison is possible for few of these.** On top of wall-clock time, the C++ shares one unseeded `rand()`
@@ -140,11 +146,11 @@ These answer `error not in this version`, as today.
 - Order: the stages above, by what the exhibit shows most and what it needs to run unattended. Hands come last
   because they need the rig.
 
+## Decided
+
+- The fork's sprite art is dropped; TC gets creature art of its own (owner, 2026-12-21).
+- Only open hands make rain (owner, 2026-12-21).
+
 ## Decisions for the owner
 
-1. **Sprite art.** (a) TC draws the creatures as the shader's drawn silhouettes, its path from before the sprites (`abyssSprites off`), and uses a sprite
-   sheet only if the exhibit puts its own copy in the settings folder; (b) new art under a licence that allows
-   sharing; (c) written permission from the pack's seller and the model's author. I recommend (a) now, (b) later.
-2. **Rain from fists.** Today closed fists rain too, as a side effect of the fork's fist path feeding upstream's
-   rain. Keep it, or let only open hands rain? I recommend open hands only.
-3. **Easter eggs and sculpting out**, as above?
+1. **Easter eggs, sculpting and the dipping bed out**, as above?

@@ -31,6 +31,8 @@ still open. Scope 9 (the fork features) written 2026-12-21, waiting for the owne
 | The repository is `r-spring/arsandbox-tc`, public | owner, 2026-12-20 |
 | Water edge walls are closed: no water crosses the box edge, so TC's water differs from the C++ program's near the edge (`--cpp-edge-walls` keeps the C++ edges for the comparisons) | owner, 2026-12-20 |
 | Worlds next, before a scope for the fork features, with a look editor (colours, animation and fractal layers) in a window of its own | owner, 2026-12-20 |
+| The fork's abyss sprite art is dropped; TC makes creature art of its own | owner, 2026-12-21 |
+| Only open hands make rain; closed fists only make gestures | owner, 2026-12-21 |
 
 ## What already exists, and what this replaces
 
