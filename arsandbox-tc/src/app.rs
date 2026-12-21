@@ -274,6 +274,9 @@ struct Sandbox {
     feed: Feed,
     depth_size: (usize, usize),
     last_depth: Vec<f32>,
+    raw_scratch: Vec<u16>,
+    depth_scratch: Vec<f32>,
+    sculpt_scratch: Vec<f32>,
     depth_uploaded: bool,
     frame: u64,
     started: Instant,
@@ -519,6 +522,9 @@ impl Sandbox {
             feed,
             depth_size,
             last_depth: vec![0.0; depth_size.0 * depth_size.1],
+            raw_scratch: Vec::new(),
+            depth_scratch: Vec::new(),
+            sculpt_scratch: Vec::new(),
             depth_uploaded: false,
             frame: 0,
             started: Instant::now(),
@@ -798,10 +804,10 @@ impl Sandbox {
     fn frame(&mut self, requests: &mut Vec<Request>) -> Result<bool, String> {
         self.frame += 1;
         let fresh = match &mut self.feed {
-            Feed::Lockstep { file, filter, valid } => match file.reader.next_frame().map_err(|e| e.to_string())? {
-                Some(mut raw) => {
-                    mark_no_reading(&mut raw.data, *valid);
-                    let processed = filter.process(&raw.data);
+            Feed::Lockstep { file, filter, valid } => match file.reader.next_frame_into(&mut self.raw_scratch).map_err(|e| e.to_string())? {
+                Some(_) => {
+                    mark_no_reading(&mut self.raw_scratch, *valid);
+                    let processed = filter.process(&self.raw_scratch);
                     if !self.depth_uploaded || !same_bits(processed, &self.last_depth) {
                         self.last_depth.copy_from_slice(processed);
                         true
@@ -815,9 +821,9 @@ impl Sandbox {
                 }
             },
             Feed::SyntheticLockstep { generator, filter, valid } => {
-                let mut data = generator.next_frame();
-                mark_no_reading(&mut data, *valid);
-                let processed = filter.process(&data);
+                generator.next_frame_into(&mut self.raw_scratch);
+                mark_no_reading(&mut self.raw_scratch, *valid);
+                let processed = filter.process(&self.raw_scratch);
                 if !self.depth_uploaded || !same_bits(processed, &self.last_depth) {
                     self.last_depth.copy_from_slice(processed);
                     true
@@ -825,13 +831,16 @@ impl Sandbox {
                     false
                 }
             }
-            Feed::Live { filter, .. } => match filter.take_new() {
-                Some(d) if !self.depth_uploaded || !same_bits(&d, &self.last_depth) => {
-                    self.last_depth = d;
+            Feed::Live { filter, .. } => {
+                if filter.take_new_into(&mut self.depth_scratch)
+                    && (!self.depth_uploaded || !same_bits(&self.depth_scratch, &self.last_depth))
+                {
+                    std::mem::swap(&mut self.last_depth, &mut self.depth_scratch);
                     true
+                } else {
+                    false
                 }
-                _ => false,
-            },
+            }
         };
         let held = f64::from(u8::from(self.sculpt_buttons[0])) - f64::from(u8::from(self.sculpt_buttons[1]));
         let at = self.pointer.filter(|_| held != 0.0).and_then(|p| water::pointer_on_plane(&self.projection, &self.layout.base_plane, self.viewport, p));
@@ -843,7 +852,10 @@ impl Sandbox {
         let sculpted = self.sculpt.as_mut().is_some_and(|s| std::mem::take(&mut s.changed));
         if fresh || sculpted {
             match self.sculpt.as_ref().filter(|s| s.active()) {
-                Some(s) => self.terrain.set_depth_image(&self.gl, &s.apply(&self.last_depth)),
+                Some(s) => {
+                    s.apply_into(&self.last_depth, &mut self.sculpt_scratch);
+                    self.terrain.set_depth_image(&self.gl, &self.sculpt_scratch);
+                }
                 None => self.terrain.set_depth_image(&self.gl, &self.last_depth),
             }
             self.depth_uploaded = true;
