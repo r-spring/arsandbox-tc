@@ -10,6 +10,7 @@ use super::{bindings, Sandbox, Win, ACTIONS};
 use crate::colormap::{ColorMap, Stop};
 use crate::gl::glow;
 use crate::layers::{Blend, Layer, MAX_LAYERS};
+use crate::settings::Settings;
 use crate::world::{self, World};
 use egui::{Color32, ComboBox, DragValue, RichText, Slider, Ui};
 use glow::HasContext;
@@ -18,12 +19,20 @@ use glutin::display::{GetGlDisplay, GlDisplay};
 use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use glutin_winit::GlWindow;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowLevel};
 
 /// The editor's width in points; its height follows what it shows, up to most of the screen.
 const WIDTH: f32 = 480.0;
+/// Minimum editor height so small or transient window sizes never produce negative scroll heights.
+const MIN_HEIGHT: f32 = 120.0;
+/// How often open dropdowns re-scan the user's folders for newly added files.
+const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+/// Width of the action label column in Controls before wrapping, leaving generous room for binding chips.
+const CONTROL_LABEL_WIDTH: f32 = 165.0;
 
 pub(super) struct Editor {
     form: Form,
@@ -47,11 +56,20 @@ struct Form {
     /// The colours being edited, and the colour map they were read from.
     stops: Vec<Stop>,
     stops_of: Option<String>,
+    gradient_tex: Option<egui::TextureHandle>,
+    gradient_range: String,
+    gradient_dirty: bool,
+    worlds: Vec<(String, PathBuf)>,
+    own_color_maps: Vec<String>,
     animations: Vec<String>,
+    anim_hint: String,
+    last_world_scan: Option<Instant>,
+    last_map_scan: Option<Instant>,
     message: String,
     /// The control setting waiting for a press to add to it.
     capturing: Option<&'static str>,
     controls_message: String,
+    controls_is_warning: bool,
 }
 
 fn blend_text(b: Blend) -> (&'static str, &'static str) {
@@ -66,12 +84,55 @@ fn blend_text(b: Blend) -> (&'static str, &'static str) {
     }
 }
 
+/// A collapsible section whose open state persists under a global ID (so resizing the over-sand window does not
+/// close it), and whose full label text toggles it just like the arrow icon.
+fn collapsing_section(ui: &mut Ui, id: egui::Id, title: impl Into<egui::WidgetText>, add_body: impl FnOnce(&mut Ui)) {
+    let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    let mut clicked = false;
+    let mut header = state.show_header(ui, |ui| {
+        let lbl = ui.add(egui::Label::new(title).selectable(false).sense(egui::Sense::click()));
+        if lbl.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        clicked = lbl.clicked();
+    });
+    if clicked {
+        header.toggle();
+    }
+    header.body(add_body);
+}
+
+/// Direct field read for control settings, avoiding `Settings::get()`'s full TOML round-trip every frame.
+fn control_value<'a>(s: &'a Settings, setting: &str) -> &'a str {
+    match setting {
+        "keyEditor" => &s.key_editor,
+        "keyNextWorld" => &s.key_next_world,
+        "keyPreviousWorld" => &s.key_previous_world,
+        "keyNextColorMap" => &s.key_next_color_map,
+        "keyPreviousColorMap" => &s.key_previous_color_map,
+        "keyRain" => &s.key_rain,
+        "keyDrain" => &s.key_drain,
+        "keyRainAtPointer" => &s.key_rain_at_pointer,
+        "keyDryAtPointer" => &s.key_dry_at_pointer,
+        "keyRaiseSand" => &s.key_raise_sand,
+        "keyDigSand" => &s.key_dig_sand,
+        "keyQuit" => &s.key_quit,
+        _ => "",
+    }
+}
+
 impl Editor {
     /// Over the sand when the sandbox fills the only screen, else in a window of its own.
     pub(super) fn open(el: &ActiveEventLoop, win: &Win, s: &Sandbox) -> Result<Editor, String> {
-        let mut form = Form::default();
-        form.shown(s);
+        let mut form = Form {
+            anim_hint: format!("Your own animations: put .fs files in {}", s.animation_dirs[0].display()),
+            gradient_dirty: true,
+            ..Form::default()
+        };
+        form.reload_worlds(s);
+        form.reload_own_color_maps(s);
         form.reload_animations(s);
+        form.shown(s);
         let own = match win.window.fullscreen().is_some() && el.available_monitors().count() < 2 {
             true => None,
             false => Some(Own::open(el, win)?),
@@ -86,7 +147,9 @@ impl Editor {
     /// A key, mouse button or controller button pressed: taken when Controls waits for one, true then.
     pub(super) fn capture(&mut self, input: &str, s: &mut Sandbox) -> bool {
         let Some(setting) = self.form.capturing.take() else { return false };
-        self.form.controls_message = bind(&mut s.settings, setting, input);
+        let (msg, warned) = bind(&mut s.settings, setting, input);
+        self.form.controls_message = msg;
+        self.form.controls_is_warning = warned;
         true
     }
 
@@ -97,14 +160,22 @@ impl Editor {
     /// Draws the editor over the sand, inside the sandbox's frame; false when it was closed.
     pub(super) fn draw_over_sand(&mut self, ui: &mut Ui, s: &mut Sandbox) -> bool {
         let mut open = true;
+        let rect = ui.ctx().content_rect();
         // As tall as what it shows, up to the screen less its title bar and margins; scrolls beyond that.
-        let tall = ui.ctx().content_rect().height() - 90.0;
-        // Its own state for each screen height: egui never lets a window grow back once a smaller screen shrank it.
+        let tall = (rect.height() - 90.0).max(MIN_HEIGHT);
+        let wide = WIDTH.min((rect.width() - 48.0).max(240.0));
+        // Its own window state for each screen height: egui never lets a window grow back once a smaller screen shrank it.
+        // Collapsing sections inside use global IDs so resizing does not shut open sections.
         let id = egui::Id::unique(("look editor", tall as i32));
-        egui::Window::new("Look editor").id(id).open(&mut open).default_pos([16.0, 16.0]).auto_sized().show(ui.ctx(), |ui| {
-            ui.set_max_width(WIDTH);
-            egui::ScrollArea::vertical().max_height(tall).show(ui, |ui| self.form.show(ui, s));
-        });
+        egui::Window::new("Look editor")
+            .id(id)
+            .open(&mut open)
+            .default_pos([16.0, 16.0])
+            .auto_sized()
+            .show(ui.ctx(), |ui| {
+                ui.set_max_width(wide);
+                egui::ScrollArea::vertical().max_height(tall).show(ui, |ui| self.form.show(ui, s));
+            });
         open
     }
 
@@ -173,19 +244,25 @@ impl Own {
             gl.viewport(0, 0, size.width as i32, size.height as i32);
             gl.disable(glow::FRAMEBUFFER_SRGB);
             gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::SCISSOR_TEST);
             gl.clear_color(0.1, 0.1, 0.1, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
         }
         let mut content = 0.0;
+        let mut panel_margin_y = 16.0;
         self.egui.run(&self.window, |ui| {
-            egui::CentralPanel::default().show(ui, |ui| content = egui::ScrollArea::vertical().show(ui, |ui| form.show(ui, s)).content_size.y);
+            let panel = egui::Frame::central_panel(ui.style());
+            panel_margin_y = panel.inner_margin.sum().y;
+            egui::CentralPanel::default().frame(panel).show(ui, |ui| {
+                content = egui::ScrollArea::vertical().show(ui, |ui| form.show(ui, s)).content_size.y;
+            });
         });
         self.egui.paint(&self.window);
         // The window's height follows the content (and the panel's margins), up to most of its screen.
-        let screen = self.window.current_monitor().map_or(f32::MAX, |m| m.size().to_logical::<f32>(m.scale_factor()).height * 0.85);
-        let want = (content + 2.0 * 8.0).min(screen).ceil();
+        let screen = self.window.current_monitor().map_or(800.0, |m| m.size().to_logical::<f32>(m.scale_factor()).height * 0.85);
+        let want = (content + panel_margin_y).clamp(MIN_HEIGHT, screen.max(MIN_HEIGHT)).ceil();
         let now = self.window.inner_size().to_logical::<f32>(self.window.scale_factor()).height;
-        if (want - now).abs() > 1.0 {
+        if (want - now).abs() > 1.5 {
             let _ = self.window.request_inner_size(winit::dpi::LogicalSize::new(WIDTH, want));
         }
         if let Err(e) = self.surface.swap_buffers(&win.context) {
@@ -208,11 +285,30 @@ impl Own {
 }
 
 impl Form {
+    fn reload_worlds(&mut self, s: &Sandbox) {
+        self.worlds = s.worlds();
+        self.last_world_scan = Some(Instant::now());
+    }
+
+    fn reload_own_color_maps(&mut self, s: &Sandbox) {
+        self.own_color_maps = world::named_files(&[s.settings_dir.join("colormaps")], "cpt")
+            .into_iter()
+            .map(|(n, _)| format!("colormaps/{n}.cpt"))
+            .collect();
+        self.last_map_scan = Some(Instant::now());
+    }
+
     /// Takes the shown world's name and label for saving.
     fn shown(&mut self, s: &Sandbox) {
         if let Some(name) = &s.world {
             self.name = name.clone();
-            self.label = s.worlds().into_iter().find(|(n, _)| n == name).and_then(|(_, p)| World::load(&p).ok()).map(|w| w.label).unwrap_or_default();
+            self.label = self
+                .worlds
+                .iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, p)| World::load(p).ok())
+                .map(|w| w.label)
+                .unwrap_or_default();
         }
     }
 
@@ -240,11 +336,14 @@ impl Form {
             if ui.button("Previous").clicked() {
                 result = Some(s.step_world(-1));
             }
-            let shown = s.world.clone().unwrap_or_else(|| "(none)".into());
+            let shown = s.world.as_deref().unwrap_or("(none)");
             ComboBox::from_id_salt("world").selected_text(shown).width(220.0).show_ui(ui, |ui| {
-                for (n, p) in s.worlds() {
-                    if ui.selectable_label(s.world.as_deref() == Some(n.as_str()), &n).clicked() {
-                        pick = Some((n, p));
+                if self.last_world_scan.is_none_or(|t| t.elapsed() >= SCAN_INTERVAL) {
+                    self.reload_worlds(s);
+                }
+                for (n, p) in &self.worlds {
+                    if ui.selectable_label(s.world.as_deref() == Some(n.as_str()), n).clicked() {
+                        pick = Some((n.clone(), p.clone()));
                     }
                 }
             });
@@ -272,24 +371,31 @@ impl Form {
         });
         if ui.button("Save world").on_hover_text("Keeps what the sand shows now as a world in your own folder.").clicked() {
             self.message = match s.save_world(&self.name, &self.label) {
-                Ok(p) => format!("Saved as {}", p.display()),
+                Ok(p) => {
+                    self.reload_worlds(s);
+                    self.reload_own_color_maps(s);
+                    self.shown(s);
+                    format!("Saved as {}", p.display())
+                }
                 Err(e) => e,
             };
         }
         if !self.message.is_empty() {
-            ui.label(&self.message);
+            ui.add(egui::Label::new(&self.message).wrap());
         }
     }
 
     fn colors(&mut self, ui: &mut Ui, s: &mut Sandbox) {
         ui.heading("Sand colours");
-        let current = s.settings.height_color_map.clone();
+        let current = s.settings.height_color_map.as_str();
         let mut chosen = None;
-        ComboBox::from_id_salt("colour map").selected_text(&current).width(260.0).show_ui(ui, |ui| {
-            let own = world::named_files(&[s.settings_dir.join("colormaps")], "cpt").into_iter().map(|(n, _)| format!("colormaps/{n}.cpt"));
-            for n in s.color_maps.iter().cloned().chain(own) {
-                if ui.selectable_label(n == current, &n).clicked() {
-                    chosen = Some(n);
+        ComboBox::from_id_salt("colour map").selected_text(current).width(260.0).show_ui(ui, |ui| {
+            if self.last_map_scan.is_none_or(|t| t.elapsed() >= SCAN_INTERVAL) {
+                self.reload_own_color_maps(s);
+            }
+            for n in s.color_maps.iter().map(String::as_str).chain(self.own_color_maps.iter().map(String::as_str)) {
+                if ui.selectable_label(n == current, n).clicked() {
+                    chosen = Some(n.to_string());
                 }
             }
         });
@@ -301,10 +407,11 @@ impl Form {
         if s.preview_stops.is_none() && self.stops_of.as_deref() != Some(s.settings.height_color_map.as_str()) {
             self.stops = s.color_stops().unwrap_or_default();
             self.stops_of = Some(s.settings.height_color_map.clone());
+            self.gradient_dirty = true;
         }
-        gradient(ui, &self.stops);
+        self.gradient(ui);
         let mut changed = false;
-        egui::CollapsingHeader::new("Edit the colours").show(ui, |ui| {
+        collapsing_section(ui, egui::Id::unique("edit-colours-section"), "Edit the colours", |ui| {
             let mut remove = None;
             let n = self.stops.len();
             egui::Grid::new("stops").num_columns(3).show(ui, |ui| {
@@ -332,6 +439,7 @@ impl Form {
             }
         });
         if changed {
+            self.gradient_dirty = true;
             if let Err(e) = s.preview_colors(self.stops.clone()) {
                 self.message = e;
             }
@@ -351,6 +459,42 @@ impl Form {
                 let _ = s.set("contourLineSpacing", &spacing.to_string());
             }
         });
+    }
+
+    /// The colours as a cached 1D texture bar, lowest height on the left.
+    fn gradient(&mut self, ui: &mut Ui) {
+        if self.gradient_dirty {
+            self.gradient_dirty = false;
+            match ColorMap::from_stops(&self.stops) {
+                Ok(map) => {
+                    let mut rgb = Vec::with_capacity(map.entries.len() * 3);
+                    for c in &map.entries {
+                        rgb.push((c[0] * 255.0) as u8);
+                        rgb.push((c[1] * 255.0) as u8);
+                        rgb.push((c[2] * 255.0) as u8);
+                    }
+                    let img = egui::ColorImage::from_rgb([map.entries.len(), 1], &rgb);
+                    match self.gradient_tex.as_mut() {
+                        Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+                        None => self.gradient_tex = Some(ui.ctx().load_texture("colour map gradient", img, egui::TextureOptions::LINEAR)),
+                    }
+                    self.gradient_range = format!("{} cm to {} cm", map.min, map.max);
+                }
+                Err(_) => {
+                    self.gradient_tex = None;
+                    self.gradient_range.clear();
+                }
+            }
+        }
+        let Some(tex) = &self.gradient_tex else { return };
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(400.0), 18.0), egui::Sense::hover());
+        ui.painter().image(
+            tex.id(),
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        ui.label(RichText::new(&self.gradient_range).weak());
     }
 
     fn water(&mut self, ui: &mut Ui, s: &mut Sandbox) {
@@ -392,7 +536,7 @@ impl Form {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut l.on, "");
-                    ComboBox::from_id_salt(format!("animation {i}")).selected_text(&l.animation).width(170.0).show_ui(ui, |ui| {
+                    ComboBox::from_id_salt(("animation", i)).selected_text(&l.animation).width(170.0).show_ui(ui, |ui| {
                         for n in &self.animations {
                             ui.selectable_value(&mut l.animation, n.clone(), n);
                         }
@@ -409,7 +553,7 @@ impl Form {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Blend");
-                    ComboBox::from_id_salt(format!("blend {i}")).selected_text(blend_text(l.blend).0).show_ui(ui, |ui| {
+                    ComboBox::from_id_salt(("blend", i)).selected_text(blend_text(l.blend).0).show_ui(ui, |ui| {
                         for b in Blend::ALL {
                             let (name, help) = blend_text(b);
                             ui.selectable_value(&mut l.blend, b, name).on_hover_text(help);
@@ -463,78 +607,144 @@ impl Form {
         for e in &s.layer_errors {
             ui.colored_label(Color32::LIGHT_RED, e);
         }
-        ui.label(RichText::new(format!("Your own animations: put .fs files in {}", s.animation_dirs[0].display())).weak());
+        ui.label(RichText::new(&self.anim_hint).weak());
     }
 }
 
 impl Form {
     /// Every action and the keys, mouse buttons and controller buttons that do it; Add waits for a press.
+    /// Uses top-aligned striped rows rather than `egui::Grid`, because `Grid` vertically centers
+    /// `horizontal_wrapped` cells whose initial height is one line, causing wrapped rows to collide.
     fn controls(&mut self, ui: &mut Ui, s: &mut Sandbox) {
-        egui::CollapsingHeader::new(RichText::new("Controls").heading()).id_salt("controls").show(ui, |ui| {
-            egui::Grid::new("controls").num_columns(2).striped(true).show(ui, |ui| {
-                for (setting, label, _) in ACTIONS {
-                    ui.label(label);
-                    ui.horizontal_wrapped(|ui| {
-                        let value = s.settings.get(setting).unwrap_or_default();
-                        let list: Vec<&str> = bindings(&value).collect();
-                        for b in &list {
+        collapsing_section(ui, egui::Id::unique("controls-section"), RichText::new("Controls").heading(), |ui| {
+            // Reserve room for a floating scrollbar so wrapped chips never sit behind it.
+            let bar_room = if ui.spacing().scroll.floating { ui.spacing().scroll.bar_width + 6.0 } else { 2.0 };
+            let stripe = ui.visuals().faint_bg_color;
+            let gap = 10.0;
+            let row_margin = egui::Margin::symmetric(6, 5);
+            let outer_w = (ui.available_width() - bar_room).max(180.0);
+            let inner_w = (outer_w - row_margin.sum().x).max(140.0);
+            let stacked = inner_w < 300.0;
+
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (row, (setting, label, _)) in ACTIONS.iter().copied().enumerate() {
+                let bg = if row % 2 == 1 { stripe } else { Color32::TRANSPARENT };
+                egui::Frame::NONE.fill(bg).inner_margin(row_margin).corner_radius(3.0).show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    let show_chips = |ui: &mut Ui, form: &mut Form, s: &mut Sandbox| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        let value = control_value(&s.settings, setting);
+                        let count = bindings(value).count();
+                        let mut remove_target = None;
+                        for b in bindings(value) {
                             // The last one stays: an action with none could not be brought back without the file.
-                            let remove = ui.add_enabled(list.len() > 1, egui::Button::new(format!("{b}  ×")).small()).on_hover_text("Click to remove");
-                            if remove.clicked() {
-                                let rest = list.iter().filter(|o| o != &b).copied().collect::<Vec<_>>().join(", ");
-                                let _ = s.settings.set(setting, &rest);
+                            let btn = ui
+                                .add_enabled(count > 1, egui::Button::new(format!("{b}  ×")).small())
+                                .on_hover_text("Click to remove")
+                                .on_disabled_hover_text("At least one control is needed. Add another before removing this one.");
+                            if btn.clicked() {
+                                remove_target = Some(b);
                             }
                         }
-                        if self.capturing == Some(setting) {
-                            ui.label(RichText::new("Press it now…").strong());
+                        if let Some(target) = remove_target {
+                            let rest = bindings(value).filter(|o| *o != target).collect::<Vec<_>>().join(", ");
+                            let _ = s.settings.set(setting, &rest);
+                            form.controls_message.clear();
+                            form.controls_is_warning = false;
+                        }
+                        if form.capturing == Some(setting) {
+                            ui.label(RichText::new("Press it now…").strong().color(Color32::from_rgb(255, 200, 80)));
                             if ui.small_button("Cancel").clicked() {
-                                self.capturing = None;
+                                form.capturing = None;
                             }
                         } else {
-                            let add = ui.small_button("Add").on_hover_text("Then press a key, a mouse button over the sand, or a controller button");
+                            let add = ui
+                                .add(egui::Button::new(RichText::new("Add").strong()).small())
+                                .on_hover_text("Then press a key, a mouse button over the sand, or a controller button");
                             if add.clicked() {
                                 // Unfocused, or Space or Enter as the new control would press Add again.
                                 add.surrender_focus();
-                                self.capturing = Some(setting);
-                                self.controls_message.clear();
+                                form.capturing = Some(setting);
+                                form.controls_message.clear();
+                                form.controls_is_warning = false;
                             }
                         }
-                    });
-                    ui.end_row();
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Save controls").on_hover_text("Keeps them for the next start, in the settings file.").clicked() {
-                    let values: Vec<(&str, String)> = ACTIONS.iter().map(|(n, ..)| (*n, s.settings.get(n).unwrap_or_default())).collect();
-                    self.controls_message = match crate::settings::save_values(&s.settings_file, &values) {
-                        Ok(()) => format!("Saved in {}", s.settings_file.display()),
-                        Err(e) => format!("Cannot save the controls: {e}"),
                     };
+
+                    if stacked {
+                        ui.add(egui::Label::new(label).wrap());
+                        ui.add_space(3.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, 0.0),
+                            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                            |ui| show_chips(ui, self, s),
+                        );
+                    } else {
+                        let chips_w = (inner_w - CONTROL_LABEL_WIDTH - gap).max(120.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(CONTROL_LABEL_WIDTH, 0.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(CONTROL_LABEL_WIDTH);
+                                    ui.add_space(2.0);
+                                    ui.add(egui::Label::new(label).wrap());
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(chips_w, 0.0),
+                                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                                |ui| show_chips(ui, self, s),
+                            );
+                        });
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Save controls").on_hover_text("Keeps them for the next start, in the settings file.").clicked() {
+                    let values: Vec<(&str, String)> = ACTIONS.iter().map(|(n, ..)| (*n, control_value(&s.settings, n).to_string())).collect();
+                    let (msg, warned) = match crate::settings::save_values(&s.settings_file, &values) {
+                        Ok(()) => (format!("Saved in {}", s.settings_file.display()), false),
+                        Err(e) => (format!("Cannot save the controls: {e}"), true),
+                    };
+                    self.controls_message = msg;
+                    self.controls_is_warning = warned;
                 }
                 if ui.button("Default controls").clicked() {
                     let defaults = crate::settings::Settings::default();
                     for (n, ..) in ACTIONS {
-                        let _ = s.settings.set(n, &defaults.get(n).unwrap_or_default());
+                        let _ = s.settings.set(n, control_value(&defaults, n));
                     }
+                    self.capturing = None;
                     self.controls_message = "Back to the default controls; Save controls keeps them.".into();
+                    self.controls_is_warning = false;
                 }
             });
             if !self.controls_message.is_empty() {
-                ui.label(&self.controls_message);
+                ui.add_space(4.0);
+                let text = RichText::new(&self.controls_message);
+                let text = if self.controls_is_warning { text.color(Color32::from_rgb(255, 195, 100)) } else { text };
+                ui.add(egui::Label::new(text).wrap());
             }
         });
     }
 }
 
 /// Adds `input` to the action's list. Another action that has it gives it up, unless it is that action's only one.
-fn bind(s: &mut crate::settings::Settings, setting: &str, input: &str) -> String {
+/// Returns `(message, is_warning)`.
+fn bind(s: &mut Settings, setting: &str, input: &str) -> (String, bool) {
     let label = |n: &str| ACTIONS.iter().find(|a| a.0 == n).map_or("", |a| a.1);
     let same = |b: &&str| b.eq_ignore_ascii_case(input);
-    let lists: Vec<(&str, String)> = ACTIONS.iter().map(|(n, ..)| (*n, s.get(n).unwrap_or_default())).collect();
+    let lists: Vec<(&str, String)> = ACTIONS.iter().map(|(n, ..)| (*n, control_value(s, n).to_string())).collect();
     let holder = lists.iter().find(|(_, v)| bindings(v).any(|b| same(&b)));
     match holder {
-        Some((n, _)) if *n == setting => return format!("{input} already does that."),
-        Some((n, v)) if bindings(v).count() == 1 => return format!("{input} is the only control for \"{}\": give it another one first.", label(n)),
+        Some((n, _)) if *n == setting => return (format!("{input} already does that."), true),
+        Some((n, v)) if bindings(v).count() == 1 => {
+            return (format!("{input} is the only control for \"{}\": give it another one first.", label(n)), true);
+        }
         _ => {}
     }
     let mut note = format!("{input}: {}.", label(setting));
@@ -544,36 +754,34 @@ fn bind(s: &mut crate::settings::Settings, setting: &str, input: &str) -> String
     }
     let own = &lists.iter().find(|(n, _)| *n == setting).expect("an action").1;
     let _ = s.set(setting, &bindings(own).chain([input]).collect::<Vec<_>>().join(", "));
-    note
-}
-
-/// The colours as a bar, lowest height on the left.
-fn gradient(ui: &mut Ui, stops: &[Stop]) {
-    let Ok(map) = ColorMap::from_stops(stops) else { return };
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(400.0), 18.0), egui::Sense::hover());
-    let n = map.entries.len();
-    for (i, c) in map.entries.iter().enumerate() {
-        let x0 = rect.left() + rect.width() * i as f32 / n as f32;
-        let x1 = rect.left() + rect.width() * (i + 1) as f32 / n as f32;
-        let r = egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1 + 0.5, rect.bottom()));
-        let color = Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8);
-        ui.painter().rect_filled(r, 0.0, color);
-    }
-    ui.label(RichText::new(format!("{} cm to {} cm", map.min, map.max)).weak());
+    (note, false)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::bind;
+    use super::{bind, control_value, ACTIONS};
     use crate::settings::Settings;
 
     #[test]
     fn binding_moves_an_input_unless_it_is_the_last_one() {
         let mut s = Settings::default();
-        assert_eq!(bind(&mut s, "keyNextWorld", "MouseMiddle"), "MouseMiddle: Next world. It no longer does \"Show or hide the editor\".");
+        assert_eq!(
+            bind(&mut s, "keyNextWorld", "MouseMiddle"),
+            ("MouseMiddle: Next world. It no longer does \"Show or hide the editor\".".into(), false)
+        );
         assert_eq!((s.key_next_world.as_str(), s.key_editor.as_str()), ("PageDown, MouseMiddle", "E"));
-        assert!(bind(&mut s, "keyRaiseSand", "MouseRight").contains("only control"));
+        let (msg, warned) = bind(&mut s, "keyRaiseSand", "MouseRight");
+        assert!(msg.contains("only control") && warned);
         assert_eq!((s.key_raise_sand.as_str(), s.key_dig_sand.as_str()), ("MouseLeft", "MouseRight"));
-        assert!(bind(&mut s, "keyNextWorld", "pagedown").contains("already"));
+        let (msg, warned) = bind(&mut s, "keyNextWorld", "pagedown");
+        assert!(msg.contains("already") && warned);
+    }
+
+    #[test]
+    fn control_value_matches_every_action_setting() {
+        let s = Settings::default();
+        for (setting, ..) in ACTIONS {
+            assert_eq!(control_value(&s, setting), s.get(setting).unwrap());
+        }
     }
 }
