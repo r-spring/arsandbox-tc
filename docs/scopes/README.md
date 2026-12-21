@@ -33,6 +33,7 @@ still open. Scope 9 (the fork features) written 2026-12-21, waiting for the owne
 | Worlds next, before a scope for the fork features, with a look editor (colours, animation and fractal layers) in a window of its own | owner, 2026-12-20 |
 | The fork's abyss sprite art is dropped; TC makes creature art of its own | owner, 2026-12-21 |
 | Only open hands make rain; closed fists only make gestures | owner, 2026-12-21 |
+| The easter eggs are in scope 9 | owner, 2026-12-21 |
 
 ## What already exists, and what this replaces
 
@@ -103,7 +104,7 @@ These are my calls unless the table above says the owner decided them. Each is o
 | 6 | Program shell | Window, start-up, settings, keys, control port, logging | | `06-shell.md` |
 | 7 | Packaging | Linux package, Windows installer, automatic builds, guide | 1, 5, 6 | `07-packaging.md` |
 | 8 | Verification | Reference data from the C++ program, gates, rig and Windows checks | see below | `08-verification.md` |
-| 9 | Fork features | Overlays, colour cycling, world label, abyss game, hands, auto-cycle and arcade buttons | 2, 3, 4, 6 | `09-fork-features.md` |
+| 9 | Fork features | Overlays, colour cycling, world label, abyss game, hands, easter eggs, auto-cycle and arcade buttons | 2, 3, 4, 6 | `09-fork-features.md` |
 
 The shell's bare form (a window, the frame loop, settings) needs nothing and comes first; parts 1 to 5 then plug
 into it, and its commands and settings grow with them. Verification runs both ways: its reference build, dump tools

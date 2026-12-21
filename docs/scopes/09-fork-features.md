@@ -1,8 +1,8 @@
 # Part 9: Fork features
 
 Everything the fork adds to the plain sandbox that TC does not have yet: the living overlays (reaction-diffusion,
-crust, slime), colour cycling and the world label, the abyss game, hand gestures, and what keeps the exhibit running
-by itself (world auto-cycle, playlists, the arcade buttons). Facts below are from the fork at commit `28e2d39`; the
+crust, slime), colour cycling and the world label, the abyss game, hand gestures, the easter eggs, and what keeps the
+exhibit running by itself (world auto-cycle, playlists, the arcade buttons). Facts below are from the fork at commit `28e2d39`; the
 line numbers in the fork's `docs/rewrite/01-inventory.md` are 70 to 90 lines out of date since then.
 
 ## Already in TC
@@ -25,11 +25,12 @@ world also has crust, reaction-diffusion, wave bursts").
 | World label, world reset | `Sandbox.cpp:3956-4039`, `:4849-4868`, `:5134-5165` | all |
 | Abyss game | `AbyssGame` (2,763), `NavField` (626), sprites (289), `SurfaceAddAbyss.fs` (807), turtle and gulls in `Sandbox.cpp:3280-3436` | 5 |
 | Hands and gestures | `HandExtractor` (fork's 92 added lines), `HandTracker` (274), `FistBumpDetector` (519), `Shockwave` (233), halos and hearts in `Sandbox.cpp:2197-2301, 2580-2695` | wave bursts in 2 |
+| Easter eggs | `EggTriggers` (526), payoffs and read-back in `Sandbox.cpp:2348-2488, 3499-3566, 5056-5089` | off as shipped |
 | Exhibit operation | world auto-cycle (`Sandbox.cpp:2310-2321, 2513-2520`), `bin/arcade-buttons.py` (1,189), `bin/arcade-map.json`, `bin/next-world.sh` and the other world, toy, ecosystem and reaction cycle scripts, `etc/worlds.list`, `etc/worlds.catalog`, `etc/playlists/`, `bin/curate-worlds.sh` (394) | the exhibit |
 
 ## In scope
 
-Five stages. Each ends with a program that runs and is released to the branch on its own.
+Six stages. Each ends with a program that runs and is released to the branch on its own.
 
 **Stage 1: world extras.**
 
@@ -89,9 +90,18 @@ animation for 12 s), and rain under open hands, as upstream has it. Closed fists
 (owner, 2026-12-21); today they rain as a side effect of the fork's fist path. The C++ unit tests come across first,
 case for case, then the code.
 
+**Stage 6: easter eggs** (owner, 2026-12-21). Shapes built in the sand set off surprises. Five eggs, with today's
+shape tests: a crater (Volcano), two peaks of like height 60 to 300 cells apart (TwinPeaks), enclosed water off the
+edges, 400 to 40,000 cells deeper than 0.3 (Lagoon), the whole box flat within 1 cm for 8 s (Flat), and any spot dug
+to −8 cm or lower (DeepDig). The payoffs as today: the world label for 7 s, rings that add no water, a band of
+embers for 30 s, reaction seeds, a slow colour cycle for 60 s, a kraken visit for 20 s. They read the sand and
+water grids the slime already reads back; scan every 0.75 s, 120 s between eggs, 10 s to re-arm. Settings
+(`eggs*`, `Sandbox.cpp:961-969`) and the commands `eggs on|off [id]`, `eggs only <id>`, `eggStatus` and
+`eggFire <0-4>` as today. The C++ tests come across first (`EggTriggers_test.cpp`, 10). Last, because the payoffs need
+the rings, the kraken, crust, reaction and colour cycling from the stages before.
+
 ## Out of scope
 
-- **Easter eggs.** Off in the shipped settings; the only rig record is false triggers, since fixed.
 - **Sand sculpting** with the mouse and `sculptAt`. An operator demo tool; no world or button uses it.
 - **The dipping bed.** No world, button or script uses it.
 - `toyMask` (a stub today), the toy channels "reaction" and "slime" (never implemented: they show black), the squid
@@ -106,7 +116,8 @@ These answer `error not in this version`, as today.
 ## Done when
 
 1. Each fork unit test of the ported logic has a Rust twin with the same cases, passing: `HandTracker` (6),
-   `FistBumpDetector` (16), `Shockwave` (7), `PhysarumSim`, the nav-field clearance test, the sprite-clip test.
+   `FistBumpDetector` (16), `Shockwave` (7), `PhysarumSim`, `EggTriggers` (10), the nav-field clearance test, the
+   sprite-clip test.
 2. Reaction-diffusion and crust, in fixed-step mode on Mesa llvmpipe with seeds placed by command, match the C++
    reference build at five fixed frames, as pictures with the tolerance of `03-terrain.md` check 2. Needs the
    reference build's fixed-step patch to cover these effects too (`08-verification.md`).
@@ -121,6 +132,9 @@ These answer `error not in this version`, as today.
 7. On the exhibit, each world side by side with the C++ program, judged the same by the owner; frame rate with all
    of a world's effects no lower than the C++ program's; one hour without a stall.
 8. On the rig: a fist bump makes a ring at least 8 times in 10, and no ring fires in 10 minutes of ordinary play.
+9. Each egg fires on its synthetic scene (`crater`, `twinpeaks`, `flat`, `deeppit`; the Lagoon on a basin filled by
+   command) within 5 s of the scene settling, and none fires in 10 minutes on `maui`. On the rig, each fires when
+   built, and none fires in 30 minutes of ordinary play.
 
 ## Risks and unknowns
 
@@ -133,6 +147,8 @@ These answer `error not in this version`, as today.
   between the reaction seeds, the abyss game and `Sandbox.cpp`, and the game draws from the C++ library's own
   random distributions. Hence checks 2 and 3 fix the inputs, and check 4 checks behaviour instead.
 - **Slime cost.** 80,000 agents on one CPU thread plus two grid read-backs four times a second. Measured in check 7.
+- **The eggs have only misfired on the rig.** Sand piled against the wall set off TwinPeaks twice; an edge margin
+  fixed it, and no intended trigger is on record. Check 9 is the first.
 - **Speed follows frame rate.** Reaction steps per frame and the crust's disturbance average do not scale with time,
   so a faster PC grows patterns faster. Kept, for parity; noted in the guide.
 
@@ -145,6 +161,8 @@ These answer `error not in this version`, as today.
   change restarts the auto-cycle timer (today an arcade press does not, so an automatic switch can follow within
   seconds); the button numbers come from today's map file (2 to 11), not the daemon's built-in 0 to 10.
 - The arcade daemon moves into the program: one process less, and it works on Windows.
+- Eggs off by default, as shipped, until check 9 passes on the rig; then on. The Lagoon egg's crust speed-up is undone
+  when its payoff ends (today it stays at 3 s for good).
 - Order: the stages above, by what the exhibit shows most and what it needs to run unattended. Hands come last
   because they need the rig.
 
@@ -153,7 +171,8 @@ These answer `error not in this version`, as today.
 - The fork's sprite art is dropped; TC gets creature art of its own (owner, 2026-12-21).
 - Only open hands make rain (owner, 2026-12-21).
 - Every animation should feel organic, the animation layers first (owner, 2026-12-21).
+- The easter eggs are in (owner, 2026-12-21). Mouse sculpting and the dipping bed stay out: nothing uses them.
 
 ## Decisions for the owner
 
-1. **Easter eggs, sculpting and the dipping bed out**, as above?
+None open, apart from approving this scope.
