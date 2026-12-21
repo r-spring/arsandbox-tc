@@ -1,6 +1,12 @@
-# AR Sandbox TC v0.1.0 — Preview Release
+<!--
+GitHub repository metadata for r-spring/arsandbox-tc (HTML comment — hidden on rendered release page):
+Description: Open-source Rust rewrite of Dr. Oliver Kreylos's Augmented Reality Sandbox (SARndbox/Vrui) for Windows & Linux with native Kinect v1 support, shallow-water physics, 14 worlds, GPU shader layers & live look editor.
+Topics: augmented-reality-sandbox, ar-sandbox, sarndbox, rust, kinect, vrui, opengl, glsl, shallow-water, fluid-simulation, topography, windows, linux, museum-exhibit, open-source, egui
+-->
 
-> **A 100% open-source, from-scratch Rust rewrite of the original — and still the best — Augmented Reality Sandbox ([SARndbox](https://github.com/vrui-vr/arsandbox)) created by Dr. Oliver Kreylos at UC Davis.**
+# AR Sandbox TC v0.1.0 — Augmented Reality Sandbox in Rust (Windows & Linux)
+
+> **A 100% open-source, from-scratch Rust rewrite of the original — and still the best — Augmented Reality Sandbox (AR Sandbox / [SARndbox](https://github.com/vrui-vr/arsandbox)) created by Dr. Oliver Kreylos at UC Davis, originally built on the [Vrui](https://github.com/vrui-vr/vrui) VR Toolkit. Runs on Windows & Linux with native Kinect v1 support.**
 
 ---
 

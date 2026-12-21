@@ -1,8 +1,8 @@
-# AR Sandbox TC
+# AR Sandbox TC — Augmented Reality Sandbox in Rust (Windows & Linux)
 
-**AR Sandbox TC** (*"total conversion"*) is a 100% open-source, from-scratch **Rust** rewrite of the original — and still the best — Augmented Reality Sandbox (**[SARndbox](https://github.com/vrui-vr/arsandbox)**) created by **Dr. Oliver Kreylos** at UC Davis, built on his **[Vrui VR Development Toolkit](https://github.com/vrui-vr/vrui)**.
+**AR Sandbox TC** (*"total conversion"*) is a 100% open-source, from-scratch **Rust** rewrite of the original — and still the best — **Augmented Reality Sandbox** (**[SARndbox](https://github.com/vrui-vr/arsandbox)**) created by **Dr. Oliver Kreylos** at UC Davis, built on his **[Vrui](https://github.com/vrui-vr/vrui)** VR Development Toolkit.
 
-It runs on **Linux** and **Windows 10/11 (x64)** from a single codebase, drops the Linux-only Vrui and Kinect SDK dependencies, keeps full backwards compatibility with existing calibration files, and adds curated worlds, organic GPU animation layers, a live look editor, mouse sand sculpting, a built-in setup wizard, and a cross-platform control port.
+It runs natively on **Windows 10/11 & Linux** from a single Rust codebase with **Kinect** v1 support (Xbox 360 Kinect & Kinect for Windows), drops the Linux-only Vrui and Kinect SDK dependencies, keeps full backwards compatibility with existing calibration files, and adds curated worlds, organic GPU animation layers, a live look editor, mouse sand sculpting, a built-in setup wizard, and a cross-platform control port.
 
 ## Features
 
@@ -75,6 +75,7 @@ Distributed release binaries: GPL version 3 (`packaging/windows/GPL-3.txt`), wit
 
 AR Sandbox TC is a full open-source Rust rewrite of the **Augmented Reality Sandbox (SARndbox)** created by **Dr. Oliver Kreylos** at UC Davis, built on his **Vrui VR Development Toolkit**:
 
-- Original **SARndbox**: <https://github.com/vrui-vr/arsandbox> (project page: <https://web.cs.ucdavis.edu/~okreylos/ResDev/SARndbox/> / <https://arsandbox.ucdavis.edu>)
-- **Vrui VR Toolkit**: <https://github.com/vrui-vr/vrui> (project page: <https://web.cs.ucdavis.edu/~okreylos/ResDev/Vrui/> — formerly [KeckCAVES/Vrui](https://github.com/KeckCAVES/Vrui))
+- **GitHub repository:** <https://github.com/r-spring/arsandbox-tc>
+- **Original SARndbox (AR Sandbox):** <https://github.com/vrui-vr/arsandbox> (project page: <https://web.cs.ucdavis.edu/~okreylos/ResDev/SARndbox/> / <https://arsandbox.ucdavis.edu>)
+- **Vrui VR Toolkit:** <https://github.com/vrui-vr/vrui> (project page: <https://web.cs.ucdavis.edu/~okreylos/ResDev/Vrui/> — formerly [KeckCAVES/Vrui](https://github.com/KeckCAVES/Vrui))
 - C++ fork heritage: `r-spring/arsandbox`
