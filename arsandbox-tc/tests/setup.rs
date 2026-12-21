@@ -11,6 +11,7 @@ use arsandbox_tc::depth::{DepthSource, Intrinsics, RawFrame};
 use arsandbox_tc::geom::{add, dot, dist, scale, transform_point, Mat4, Vec3};
 use arsandbox_tc::setup::disk::NUM_BACKGROUND_FRAMES;
 use arsandbox_tc::setup::projector::{self, GRID};
+use arsandbox_tc::settings::Settings;
 use arsandbox_tc::setup::ui::{self, BoxStep, Screen, Setup, Step, View, BOX_FRAMES, ROUND};
 use std::path::PathBuf;
 
@@ -114,7 +115,7 @@ fn hold(s: &mut Setup, cam: &mut Camera, d: Vec3) {
 fn all_three_steps_without_a_camera() {
     let dir = temp_dir("steps");
     let source = SyntheticSource::new("flat").unwrap();
-    let mut s = Setup::new(dir.clone(), &source);
+    let mut s = Setup::new(dir.clone(), &Settings::default(), &source);
     let (ctx, mut v, mut cam) = (egui::Context::default(), View::default(), Camera::new());
     ui::style(&ctx);
 
@@ -126,7 +127,7 @@ fn all_three_steps_without_a_camera() {
     look(&ctx, &mut s, &mut v, &[]);
     s.choose_screen(1);
     assert_eq!(std::fs::read_to_string(dir.join(ui::SCREEN_FILE)).unwrap(), "HDMI-1\n");
-    assert_eq!(Setup::new(dir.clone(), &source).chosen.as_deref(), Some("HDMI-1"));
+    assert_eq!(Setup::new(dir.clone(), &Settings::default(), &source).chosen.as_deref(), Some("HDMI-1"));
     assert_eq!(v.fullscreen(&s, false), None);
     s.open_projector();
     assert!(matches!(s.step, Step::Screen) && s.note.as_deref().unwrap().contains("box first"), "{:?}", s.note);
@@ -175,7 +176,7 @@ fn all_three_steps_without_a_camera() {
     look(&ctx, &mut s, &mut v, &[]);
     let h = true_projector();
     let mut placed = [[0.0; 3]; 2 * ROUND];
-    let (mut checked_low, mut checked_backspace) = (false, false);
+    let (mut checked_low, mut checked_backspace, mut checked_resize) = (false, false, false);
     while let Some((i, cross)) = s.target() {
         assert_eq!(cross, projector::crosshair(i, GRID, WINDOW));
         let d = under(&h, cross, if i < ROUND { LOW } else { HIGH });
@@ -202,10 +203,27 @@ fn all_three_steps_without_a_camera() {
         if i == 3 && !checked_backspace {
             look(&ctx, &mut s, &mut v, &[egui::Key::Backspace]);
             assert_eq!(s.target().map(|t| t.0), Some(3));
+            // The disc still where it was does not count again: a disc held anywhere else would go to this cross.
+            for _ in 0..75 {
+                s.frame(cam.next(Some(d)));
+            }
+            assert_eq!(s.target().map(|t| t.0), Some(3));
+            // Moved over 5 cm, toward the middle so it stays inside the box.
+            s.frame(cam.next(Some(add(d, [-6.0 * d[0].signum(), 0.0, 0.0]))));
             checked_backspace = true;
         }
+        if i == 6 && !checked_resize {
+            // A window of another size: the points made so far are wrong for it and start again.
+            s.window = (800, 600);
+            s.frame(cam.next(None));
+            assert!(projector_step(&s).points.iter().all(Option::is_none) && s.target().map(|t| t.0) == Some(0));
+            assert!(projector_step(&s).note.as_deref().is_some_and(|n| n.contains("changed size")), "{:?}", projector_step(&s).note);
+            s.window = WINDOW;
+            s.frame(cam.next(None));
+            checked_resize = true;
+        }
     }
-    assert!(checked_low && checked_backspace);
+    assert!(checked_low && checked_backspace && checked_resize);
     let misses = |s: &Setup| -> (Mat4, Vec<f64>) {
         let cal = projector_step(s).result.as_ref().expect("a solved matrix");
         let miss = |p: Vec3, want: [f64; 2]| {
@@ -266,7 +284,7 @@ fn a_camera_with_lens_distortion_gets_a_pinhole_picture() {
     let mut intrinsics = Intrinsics { depth_projection: m, depth_lens_distortion: Default::default() };
     intrinsics.depth_lens_distortion.0[2] = -0.1;
     let dir = temp_dir("distorted");
-    let mut s = Setup::new(dir.clone(), &Distorted(intrinsics));
+    let mut s = Setup::new(dir.clone(), &Settings::default(), &Distorted(intrinsics));
     let mut cam = Camera::new();
     s.open_box();
     s.take_picture();
@@ -277,7 +295,6 @@ fn a_camera_with_lens_distortion_gets_a_pinhole_picture() {
     assert!(matches!(&s.step, Step::Box(BoxStep::Capturing(f)) if f.len() == BOX_FRAMES - 1));
     s.frame(cam.next(None));
     let Step::Box(BoxStep::Picture(p)) = &s.step else { panic!("no picture") };
-    assert!(!p.cap.distortion);
     let seen = p.cap.depth.iter().filter(|d| d.is_finite()).count();
     // The synthetic camera sees nothing outside its box: 5% of the picture.
     assert!(seen * 10 > W * H * 9, "{seen} of {} pixels", W * H);

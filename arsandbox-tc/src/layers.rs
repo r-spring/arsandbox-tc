@@ -163,7 +163,7 @@ pub struct Layers {
     water: glow::Texture,
     water_fb: glow::Framebuffer,
     water_program: Program,
-    /// The water channel's full depth and flow, in cm and cm²/s (the fork's defaults, scaled with the box).
+    /// The water channel's full depth and flow, in cm and cm²/s (the fork's defaults).
     water_norm: [f32; 2],
     /// Each layer slot's previous picture, and the frame buffer that copies it.
     previous: Vec<glow::Texture>,
@@ -171,8 +171,8 @@ pub struct Layers {
     height_pmv: Mat4,
     transform: Mat4,
     floor: f32,
-    /// Compiled animations by file; an error is kept so it is reported once.
-    programs: HashMap<PathBuf, Result<Program, String>>,
+    /// Compiled animations by lower-case name; a missing or failed one keeps its error until `reload`.
+    programs: HashMap<String, Result<Program, String>>,
     last_time: Option<f64>,
     frame: i32,
 }
@@ -212,8 +212,8 @@ fn uniform(gl: &glow::Context, p: &Program, name: &str, set: impl Fn(&glow::Unif
 }
 
 impl Layers {
-    /// `elevation` is the range of sand heights the sandbox shows, in cm; `scale` is scaleFactor / 100.
-    pub fn new(gl: &glow::Context, layout: &BoxLayout, elevation: (f64, f64), scale: f64) -> Result<Layers, String> {
+    /// `elevation` is the range of sand heights the sandbox shows, in cm.
+    pub fn new(gl: &glow::Context, layout: &BoxLayout, elevation: (f64, f64)) -> Result<Layers, String> {
         let (w, h) = SIZE;
         // The box as the water grid covers it (Water::new): the largest rectangle inside the corners.
         let (base, _, bpc) = base_transform(layout);
@@ -278,7 +278,7 @@ impl Layers {
             water,
             water_fb,
             water_program,
-            water_norm: [scale as f32, scale as f32],
+            water_norm: [1.0, 1.0],
             previous,
             previous_fb,
             height_pmv,
@@ -309,7 +309,7 @@ impl Layers {
 
     /// Draws this frame's layer pictures. `find` gives an animation's file by name; `range` is the colour map's
     /// height range, which the heights are measured against. Returns the surface shader's view of them, `None`
-    /// when no layer is on, and the errors of animations that did not compile this time.
+    /// when no layer is on, and the errors of this frame's layers that cannot be drawn.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -370,22 +370,17 @@ impl Layers {
             }
             let band = layer.heights.map_or([-1.0e9, 1.0e9], |[a, b]| [tex(a), tex(b)]);
             params.push([layer.opacity.clamp(0.0, 1.0), Blend::ALL.iter().position(|b| *b == layer.blend).unwrap_or(0) as f32, band[0], band[1]]);
-            let Some(path) = find(&layer.animation) else {
-                errors.push(format!("There is no animation called {}.", layer.animation));
-                continue;
-            };
-            let fresh = !self.programs.contains_key(&path);
-            let program = self.programs.entry(path.clone()).or_insert_with(|| {
+            let program = self.programs.entry(layer.animation.to_lowercase()).or_insert_with(|| {
+                let path = find(&layer.animation).ok_or_else(|| format!("There is no animation called {}.", layer.animation))?;
                 let source = std::fs::read_to_string(&path).map_err(|e| format!("Cannot read the animation {}: {e}", path.display()))?;
                 compile(gl, &layer.animation, &source)
             });
             let p = match program {
                 Ok(p) => p,
-                // A failed animation stays failed until `reload`, so its error is shown once.
                 Err(e) => {
-                    if fresh {
-                        errors.push(e.clone());
-                    }
+                    errors.push(e.clone());
+                    // Not drawn, so not blended either: a black slice would still bend the colours in warp mode.
+                    params[i][0] = 0.0;
                     continue;
                 }
             };
@@ -424,25 +419,5 @@ impl Layers {
             gl.enable(glow::DEPTH_TEST);
         }
         (Some(LayerLook { transform: self.transform, texture: self.array, size: [w as f32, h as f32], params }), errors)
-    }
-
-    pub fn delete(&mut self, gl: &glow::Context) {
-        self.reload(gl);
-        self.sand_program.delete(gl);
-        self.water_program.delete(gl);
-        self.height_fb.delete(gl);
-        unsafe {
-            gl.delete_framebuffer(self.fb);
-            gl.delete_framebuffer(self.sand_fb);
-            gl.delete_framebuffer(self.water_fb);
-            gl.delete_framebuffer(self.previous_fb);
-            for t in &self.previous {
-                gl.delete_texture(*t);
-            }
-            gl.delete_vertex_array(self.vao);
-            for t in [self.array, self.noise, self.height, self.sand, self.water] {
-                gl.delete_texture(t);
-            }
-        }
     }
 }

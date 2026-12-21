@@ -13,9 +13,9 @@ use crate::depth::{Intrinsics, PixelCorrection, RawFrame, NO_READING};
 use crate::geom::{cross, sub, transform, Mat4, Plane, Vec3};
 use crate::{dump, log};
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The sea slider, in cm below the flat sand. The default follows the repo's `etc/BoxLayout.txt`, 3.97 cm under
 /// the sand measured on calibration day; a negative value puts the flat sand under water.
@@ -35,17 +35,13 @@ const LOOKS_ALONG: &str = "The camera looks along the sand.";
 /// A dot on the picture: image position `(ux, uy)`; pixel `(x, y)` covers `[x, x+1) x [y, y+1)`, row 0 at the bottom.
 pub type Dot = [f64; 2];
 
-/// One averaged picture of the sand: what a CaptureDepth file holds.
+/// One averaged picture of the sand, as CaptureDepth makes it.
 #[derive(Clone, Debug)]
 pub struct Capture {
     pub width: usize,
     pub height: usize,
-    /// The number of frames averaged, as the file gives it ("?" when it does not).
+    /// The number of frames averaged.
     pub frames: String,
-    pub serial: String,
-    /// The picture still has the camera's lens distortion in it (a capture file can say so); `average_frames`
-    /// takes it out.
-    pub distortion: bool,
     /// `Intrinsics::depth_projection`: `(x + 0.5, y + 0.5, depth, 1)` to camera space, in cm.
     pub projection: Mat4,
     /// The depth-corrected mean raw depth of each pixel, row 0 first; NaN where missing.
@@ -78,7 +74,6 @@ pub fn average_frames(
     (width, height): (usize, usize),
     correction: Option<&[PixelCorrection]>,
     intrinsics: &Intrinsics,
-    serial: &str,
 ) -> Capture {
     let n = width * height;
     let correction = correction.filter(|c| c.len() == n);
@@ -109,76 +104,8 @@ pub fn average_frames(
         width,
         height,
         frames: used.to_string(),
-        serial: serial.to_string(),
-        distortion: false,
         projection: intrinsics.depth_projection,
         depth,
-    }
-}
-
-/// Reads a capture file written by CaptureDepth (header described there); any fault in its contents gives the
-/// tool's one plain sentence.
-pub fn read_capture(path: &Path) -> io::Result<Capture> {
-    let data = std::fs::read(path)
-        .map_err(|e| io::Error::new(e.kind(), format!("cannot read the picture {}: {e}", path.display())))?;
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "The camera's picture could not be read.");
-    let mut head: HashMap<String, Vec<String>> = HashMap::new();
-    let mut pos = 0;
-    loop {
-        let end = match data[pos..].iter().position(|b| *b == b'\n') {
-            Some(e) if head.len() <= 30 => pos + e,
-            _ => return Err(bad()),
-        };
-        let line = String::from_utf8_lossy(&data[pos..end]).replace(',', " ");
-        let words: Vec<String> = line.split_whitespace().map(String::from).collect();
-        pos = end + 1;
-        if words == ["end"] {
-            break;
-        }
-        if let Some((key, rest)) = words.split_first() {
-            head.insert(key.clone(), rest.to_vec());
-        }
-    }
-    let joined = |key: &str, default: &str| head.get(key).map_or(default.to_string(), |w| w.join(" "));
-    let parsed = || -> Option<Capture> {
-        let size: Vec<usize> = head.get("size")?.iter().map(|v| v.parse().ok()).collect::<Option<_>>()?;
-        let m: Vec<f64> = head.get("projection")?.iter().map(|v| v.parse().ok()).collect::<Option<_>>()?;
-        let distortion = head.get("distortion")?.first()? != "0";
-        let &[width, height] = size.as_slice() else { return None };
-        let bytes = width.checked_mul(height)?.checked_mul(4)?;
-        if head.get("ARSANDBOX-DEPTH")? != &["1"]
-            || width == 0
-            || height == 0
-            || m.len() != 16
-            || !m.iter().all(|v| v.is_finite())
-            || data.len() - pos != bytes
-        {
-            return None;
-        }
-        Some(Capture {
-            width,
-            height,
-            frames: joined("frames", "?"),
-            serial: joined("serial", "unknown"),
-            distortion,
-            projection: [0, 1, 2, 3].map(|r| [m[4 * r], m[4 * r + 1], m[4 * r + 2], m[4 * r + 3]]),
-            depth: data[pos..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
-        })
-    };
-    parsed().ok_or_else(bad)
-}
-
-impl Capture {
-    /// The tool refuses a picture with lens distortion still in it: its ray formula leaves the distortion out.
-    /// `Err` holds the dialog's title and text; trying again does not help.
-    pub fn usable(&self) -> Result<(), [&'static str; 2]> {
-        if self.distortion {
-            return Err([
-                "This picture cannot be used to set up the box.",
-                "It was saved with the camera's lens distortion still in it. Take the picture again here.",
-            ]);
-        }
-        Ok(())
     }
 }
 
@@ -279,7 +206,7 @@ fn corner_from_handle(m: &Mat4, plane: &Plane, u: Dot) -> Result<Vec3, String> {
 }
 
 /// The four items in order around their middle, so the outline does not cross itself.
-fn ring<T: Copy>(items: [T; 4], xy: impl Fn(&T) -> Dot) -> [T; 4] {
+pub(super) fn ring<T: Copy>(items: [T; 4], xy: impl Fn(&T) -> Dot) -> [T; 4] {
     let cx = psum(items.iter().map(|p| xy(p)[0])) / 4.0;
     let cy = psum(items.iter().map(|p| xy(p)[1])) / 4.0;
     let angle = |p: &T| (xy(p)[1] - cy).atan2(xy(p)[0] - cx);
@@ -541,63 +468,16 @@ pub fn sea_text(cm: i32) -> String {
     }
 }
 
-/// BoxLayout.txt exactly as the Python tool writes it: the normal with nine decimals, plain decimals only, and no
-/// comment lines (the sandbox's reader throws on '#').
-fn layout_text(layout: &BoxLayout) -> String {
-    let (n, offset) = (layout.base_plane.normal, layout.base_plane.offset);
-    let mut s = format!("({:.9}, {:.9}, {:.9}), {:.6}\n", n[0], n[1], n[2], offset);
-    for c in &layout.corners {
-        s.push_str(&format!("({:.6}, {:.6}, {:.6})\n", c[0], c[1], c[2]));
-    }
-    s
-}
-
-/// Saves the layout through a temporary file and a rename. An existing file is first copied to
-/// `<path>.bak-<date>-<time>`, so every earlier layout stays. An error unless the file then reads back exactly.
+/// Saves the layout, keeping the earlier one (`dump::save_keeping_old`).
 pub fn write_layout(path: &Path, layout: &BoxLayout) -> io::Result<()> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    write_layout_at(path, layout, now)
+    write_layout_at(path, layout, dump::now())
 }
 
 fn write_layout_at(path: &Path, layout: &BoxLayout, now: u64) -> io::Result<()> {
-    let context = |what: String| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
-    let text = layout_text(layout);
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder).map_err(context(format!("cannot create {}", folder.display())))?;
-    }
-    if path.exists() {
-        let mut bak = path.as_os_str().to_owned();
-        bak.push(backup_suffix(now));
-        let bak = PathBuf::from(bak);
-        if !bak.exists() {
-            // A second save within the same second: the first copy is the one to keep.
-            std::fs::copy(path, &bak).map_err(context(format!("cannot keep the old layout as {}", bak.display())))?;
-        }
-        log::info(&format!("kept the old layout as {}", bak.display()));
-    }
-    dump::write_atomic(path, text.as_bytes(), &[])?;
-    let back = std::fs::read_to_string(path).map_err(context(format!("cannot read back {}", path.display())))?;
-    if back != text {
-        return Err(io::Error::other(format!("{} does not read back as written.", path.display())));
-    }
+    let text = layout.to_text();
+    dump::save_keeping_old(path, text.as_bytes(), "layout", now)?;
     log::info(&format!("saved {}:\n{text}", path.display()));
     Ok(())
-}
-
-// shortcut: the date is UTC where the Python tool uses local time (std knows no time zones); use local time once a
-// date crate is in the build.
-fn backup_suffix(secs: u64) -> String {
-    let (days, s) = (secs / 86_400, secs % 86_400);
-    // Days since 1970-01-01 to a civil date (Howard Hinnant's civil_from_days).
-    let z = days + 719_468;
-    let (era, doe) = (z / 146_097, z % 146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = era * 400 + yoe + u64::from(month <= 2);
-    format!(".bak-{year:04}{month:02}{day:02}-{:02}{:02}{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
 #[cfg(test)]
@@ -650,8 +530,7 @@ mod tests {
     }
 
     fn capture(width: usize, height: usize, projection: Mat4, depth: Vec<f32>) -> Capture {
-        let serial = "A00366A18104044A".into();
-        Capture { width, height, frames: "60".into(), serial, distortion: false, projection, depth }
+        Capture { width, height, frames: "60".into(), projection, depth }
     }
 
     /// A number in [0, 1) from a pixel's index (splitmix64), so that Python can make the same picture.
@@ -717,7 +596,7 @@ mod tests {
         dot(l.base_plane.normal, cross(sub(c[1], c[0]), sub(c[2], c[0]))) > 0.0
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
+    fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("tc-boxfit-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -729,23 +608,6 @@ mod tests {
             std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
         v.sort();
         v
-    }
-
-    /// A capture file in CaptureDepth's format.
-    fn write_capture(path: &Path, cap: &Capture) {
-        let m: Vec<String> = cap.projection.iter().flatten().map(|v| format!("{v:?}")).collect();
-        let head = format!(
-            "ARSANDBOX-DEPTH 1\nsize {} {}\nframes {}\nserial {}\ndistortion {}\nprojection {}\nend\n",
-            cap.width,
-            cap.height,
-            cap.frames,
-            cap.serial,
-            u8::from(cap.distortion),
-            m.join(" ")
-        );
-        let mut bytes = head.into_bytes();
-        bytes.extend(cap.depth.iter().flat_map(|v| v.to_le_bytes()));
-        std::fs::write(path, bytes).unwrap();
     }
 
     #[test]
@@ -766,21 +628,19 @@ mod tests {
             frame(vec![1003, x, x]),
         ];
         let plain = Intrinsics { depth_projection: IDENTITY, depth_lens_distortion: LensDistortion::default() };
-        let cap = average_frames(&frames, (3, 1), None, &plain, "synthetic");
+        let cap = average_frames(&frames, (3, 1), None, &plain);
         // Pixel 1 is valid in 2 of the 4 frames, exactly half: kept. Pixel 2, in 1 of 4: missing.
         assert_eq!(cap.depth[..2], [1001.5, 1005.0]);
         assert!(cap.depth[2].is_nan());
-        assert_eq!((cap.frames.as_str(), cap.serial.as_str(), cap.distortion), ("4", "synthetic", false));
-        assert!(cap.usable().is_ok());
+        assert_eq!(cap.frames, "4");
         let correction = [PixelCorrection { scale: 2.0, offset: -1.0 }; 3];
-        let cap = average_frames(&frames, (3, 1), Some(&correction), &plain, "v2");
+        let cap = average_frames(&frames, (3, 1), Some(&correction), &plain);
         assert_eq!(cap.depth[..2], [2002.0, 2009.0]); // corrected after averaging, as CaptureDepth does
         // A pinhole camera with lens distortion: the picture comes back undistorted, so the box step can use it.
         let pinhole = [[1.0, 0.0, 0.0, -1.5], [0.0, 1.0, 0.0, -0.5], [0.0, 0.0, 0.0, -1.0], [0.0, 0.0, -0.001, 1.0]];
         let mut lens = Intrinsics { depth_projection: pinhole, depth_lens_distortion: LensDistortion::default() };
         lens.depth_lens_distortion.0[2] = 1.0;
-        let cap = average_frames(&frames, (3, 1), None, &lens, "v2");
-        assert!(!cap.distortion && cap.usable().is_ok());
+        let cap = average_frames(&frames, (3, 1), None, &lens);
         // The middle pixel is on the lens centre and stays; the outer ones are pushed out of the picture.
         assert_eq!(cap.depth[1], 1005.0);
         assert!(cap.depth[0].is_nan() && cap.depth[2].is_nan());
@@ -803,42 +663,11 @@ mod tests {
         assert!(close(&got.base_plane.normal, &rig.base_plane.normal, 1e-9));
         assert!((got.base_plane.offset - rig.base_plane.offset).abs() < 1e-9);
         assert_eq!(
-            layout_text(&got),
+            got.to_text(),
             "(-0.002070229, -0.011776494, 0.999928512), -129.999937\n(-63.163697, -46.912125, -130.692503)\n\
              (62.740040, -46.037943, -130.421539)\n(-63.705989, 47.127141, -129.586094)\n\
              (62.197748, 48.001322, -129.315130)\n"
         );
-    }
-
-    #[test]
-    fn capture_file_reads_back() {
-        let dir = temp_dir("capture");
-        let path = dir.join("scene.capture");
-        write_capture(&path, scene());
-        let cap = read_capture(&path).unwrap();
-        assert_eq!((cap.width, cap.height, cap.serial.as_str(), cap.frames.as_str()), (W, H, "A00366A18104044A", "60"));
-        assert_eq!(cap.projection, KINECT_V1);
-        assert!(!cap.distortion);
-        assert!(cap.depth[245 * W + 320].is_nan());
-        assert_eq!(fnv(&cap.depth), fnv(&scene().depth));
-        let data = std::fs::read(&path).unwrap();
-        let short = dir.join("short.capture");
-        std::fs::write(&short, &data[..data.len() - 4]).unwrap();
-        assert_eq!(read_capture(&short).unwrap_err().to_string(), "The camera's picture could not be read.");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn picture_saved_with_distortion_is_refused() {
-        let dir = temp_dir("v2");
-        let path = dir.join("v2.capture");
-        let mut cap = capture(4, 4, KINECT_V1, vec![1000.0; 16]);
-        cap.distortion = true;
-        write_capture(&path, &cap);
-        let [title, detail] = read_capture(&path).unwrap().usable().unwrap_err();
-        assert_eq!(title, "This picture cannot be used to set up the box.");
-        assert!(detail.contains("lens distortion"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -898,7 +727,7 @@ mod tests {
         assert_eq!(orders.len(), 24);
         for p in orders {
             let layout = to_layout(&KINECT_V1, &SAND, &p.map(|i| dots[i]), SEA_DEFAULT_CM, false).unwrap();
-            assert_eq!(layout_text(&layout), scene_text("-129.000000"), "dots in the order {p:?}");
+            assert_eq!(layout.to_text(), scene_text("-129.000000"), "dots in the order {p:?}");
         }
         let mut reversed = dots;
         reversed.reverse();
@@ -919,7 +748,7 @@ mod tests {
         assert_eq!(turned.corners, reversed); // upper-right, upper-left, lower-right, lower-left
         assert!(upright(&turned));
         let lines: Vec<&str> = SCENE_CORNERS.lines().rev().collect();
-        assert_eq!(layout_text(&turned), format!("(0.045324268, 0.026167978, 0.998629535), -129.000000\n{}\n", lines.join("\n")));
+        assert_eq!(turned.to_text(), format!("(0.045324268, 0.026167978, 0.998629535), -129.000000\n{}\n", lines.join("\n")));
     }
 
     #[test]
@@ -932,7 +761,7 @@ mod tests {
         assert!(upright(&layout));
         assert!(c.iter().all(|g| s.iter().any(|w| close(g, w, 0.01)))); // the same four points, one corner on
         assert_eq!(
-            layout_text(&layout),
+            layout.to_text(),
             "(0.045324268, 0.026167978, 0.998629535), -129.000000\n(44.850415, -55.068173, -125.764145)\n\
              (41.015415, 54.831653, -128.469891)\n(-37.015415, -57.831653, -121.976130)\n\
              (-40.850415, 52.068173, -124.681876)\n"
@@ -942,7 +771,7 @@ mod tests {
         assert!((norm(sub(t[1], t[0])) - 110.0).abs() < 0.05);
         assert!(upright(&turned));
         assert_eq!(
-            layout_text(&turned),
+            turned.to_text(),
             "(0.045324268, 0.026167978, 0.998629535), -129.000000\n(-40.850415, 52.068173, -124.681876)\n\
              (-37.015415, -57.831653, -121.976130)\n(41.015415, 54.831653, -128.469891)\n\
              (44.850415, -55.068173, -125.764145)\n"
@@ -951,7 +780,7 @@ mod tests {
         let layout = to_layout(&KINECT_V1, &SAND, &pixels(s), SEA_DEFAULT_CM, false).unwrap();
         assert!(layout.corners.iter().zip(&s).all(|(g, w)| close(g, w, 0.01)));
         assert_eq!(
-            layout_text(&layout),
+            layout.to_text(),
             "(0.045324268, 0.026167978, 0.998629535), -129.000000\n(-45.176644, -53.105814, -121.729556)\n\
              (52.663007, -49.803118, -126.256696)\n(-48.663007, 46.803118, -124.189325)\n\
              (49.176644, 50.105814, -128.716465)\n"
@@ -1054,7 +883,7 @@ mod tests {
         assert_eq!(heights.map(|h| h.len()), Some(W * H));
         let layout = to_layout(&KINECT_V1, &fit.plane, &dots, SEA_DEFAULT_CM, false).unwrap();
         assert_eq!(
-            layout_text(&layout),
+            layout.to_text(),
             "(0.045301358, 0.026215575, 0.998629326), -129.003856\n(-51.455435, -44.270693, -121.679055)\n\
              (58.222614, -40.612750, -126.750466)\n(-54.242981, 37.486733, -123.698862)\n\
              (55.348286, 41.259632, -128.769354)\n"
@@ -1085,7 +914,7 @@ mod tests {
         let want = [20.0, 403.0].map(|y| [0.0, 511.0].map(|x| [(x + 0.5 - 256.0) * sx, (y + 0.5 - 212.0) * sy, -98.0]));
         assert!(layout.corners.iter().zip(want.as_flattened()).all(|(g, w)| close(g, w, 0.2)));
         assert_eq!(
-            layout_text(&layout),
+            layout.to_text(),
             "(0.000000000, 0.000000000, 1.000000000), -102.000000\n(-50.800000, -38.100000, -98.000000)\n\
              (50.800000, -38.100000, -98.000000)\n(-50.800000, 38.100000, -98.000000)\n\
              (50.800000, 38.100000, -98.000000)\n"
@@ -1126,21 +955,5 @@ mod tests {
         let bumpy = Fit { spread: 2.04, ..fit };
         let bumps = "The sand is not flat enough (bumps of about 2.0 cm). Flatten it and take the picture again.";
         assert_eq!(check(&KINECT_V1, Some(&bumpy), &dots), (vec![line(size, false), line(bumps, true)], true));
-    }
-
-    #[test]
-    fn backup_names_are_dated() {
-        // time.strftime(".bak-%Y%m%d-%H%M%S", time.gmtime(secs)) in Python.
-        for (secs, want) in [
-            (0, ".bak-19700101-000000"),
-            (951_782_400, ".bak-20000229-000000"),
-            (1_709_164_800, ".bak-20240229-000000"),
-            (1_797_625_800, ".bak-20261218-203000"),
-            (1_797_782_399, ".bak-20261220-155959"),
-            (4_102_444_799, ".bak-20991231-235959"),
-            (4_107_542_400, ".bak-21000301-000000"),
-        ] {
-            assert_eq!(backup_suffix(secs), want);
-        }
     }
 }

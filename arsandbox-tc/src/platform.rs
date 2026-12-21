@@ -60,6 +60,20 @@ pub const CPP_CALIBRATION_DIRS: &[&str] = &["/var/lib/arsandbox/kinect", "/usr/l
 #[cfg(not(target_os = "linux"))]
 pub const CPP_CALIBRATION_DIRS: &[&str] = &[];
 
+/// On Windows, lets go of a console window that is the program's alone (it was started from the Start menu or a
+/// shortcut): closing that window would end the sandbox. Started from a command prompt, the console is kept.
+pub fn leave_own_console() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+        let mut ids = [0u32; 2];
+        // SAFETY: the list has room for the 2 ids asked for; FreeConsole takes no arguments.
+        if unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 2) } == 1 {
+            unsafe { FreeConsole() };
+        }
+    }
+}
+
 /// Keeps the screen on while held; hold it for the program's life.
 #[must_use]
 pub struct ScreenKeeper {

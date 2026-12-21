@@ -39,6 +39,9 @@ pub fn read_intrinsics(path: &Path) -> io::Result<Mat4> {
     for (value, chunk) in depth.iter_mut().flatten().zip(bytes[..INTRINSICS_BYTES / 2].chunks_exact(8)) {
         *value = f64::from_le_bytes(chunk.try_into().unwrap());
     }
+    if !depth.iter().flatten().all(|v| v.is_finite()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "The intrinsics file holds numbers that are not finite."));
+    }
     Ok(depth)
 }
 
@@ -46,30 +49,12 @@ pub fn find_file(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     dirs.iter().map(|dir| dir.join(name)).find(|path| path.is_file())
 }
 
+/// The program's folder, the C++ program's calibration folders, then the settings folder.
 pub fn search_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            dirs.push(parent.to_path_buf());
-        }
-    }
-    #[cfg(unix)]
-    dirs.extend([
-        PathBuf::from("/var/lib/arsandbox/kinect"),
-        PathBuf::from("/usr/local/etc/Vrui-14.1/Kinect-5.1"),
-    ]);
-    dirs.extend(user_settings_dir());
+    let mut dirs: Vec<PathBuf> = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).into_iter().collect();
+    dirs.extend(crate::platform::CPP_CALIBRATION_DIRS.iter().map(PathBuf::from));
+    dirs.push(crate::platform::settings_dir());
     dirs
-}
-
-pub fn user_settings_dir() -> Option<PathBuf> {
-    #[cfg(unix)]
-    let config = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"));
-    #[cfg(windows)]
-    let config = std::env::var_os("APPDATA").map(PathBuf::from);
-    #[cfg(not(any(unix, windows)))]
-    let config: Option<PathBuf> = None;
-    config.map(|path| path.join("arsandbox"))
 }
 
 pub fn parse_depth_correction(bytes: &[u8]) -> io::Result<DepthCorrection> {

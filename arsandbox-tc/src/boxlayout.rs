@@ -50,10 +50,11 @@ impl BoxLayout {
         Ok(BoxLayout { base_plane, corners })
     }
 
-    /// Today's text format.
+    /// BoxLayout.txt exactly as the Python tool writes it: the normal with nine decimals, plain decimals only, and
+    /// no comment lines (the sandbox's reader throws on '#').
     pub fn to_text(&self) -> String {
         let n = self.base_plane.normal;
-        let mut s = format!("({:.6}, {:.6}, {:.6}), {:.6}\n", n[0], n[1], n[2], self.base_plane.offset);
+        let mut s = format!("({:.9}, {:.9}, {:.9}), {:.6}\n", n[0], n[1], n[2], self.base_plane.offset);
         for c in &self.corners {
             s.push_str(&format!("({:.6}, {:.6}, {:.6})\n", c[0], c[1], c[2]));
         }

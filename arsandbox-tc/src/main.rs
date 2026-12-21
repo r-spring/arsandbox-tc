@@ -204,6 +204,9 @@ fn main() -> ExitCode {
     }
     // The sandbox, the set-up and the camera check say in the log what started; the quick tools stay quiet.
     let tool = matches!(args.first().map(String::as_str), Some("filter-dump" | "compare-pictures" | "compare-dumps" | "--send" | "--version" | "--help" | "-h"));
+    if !tool && args.first().map(String::as_str) != Some("camera") {
+        platform::leave_own_console();
+    }
     if !tool {
         log::info(&format!("arsandbox-tc {} on {} {}: {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, args.join(" ")));
     }
@@ -229,7 +232,8 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            // In the log too, unless a quick tool failed: the set-up from a menu has no terminal to show it.
+            if tool { eprintln!("{e}") } else { log::warn(&e) }
             ExitCode::FAILURE
         }
     }

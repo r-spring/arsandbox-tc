@@ -242,10 +242,9 @@ pub fn read_window_rgb(gl: &glow::Context, w: usize, h: usize) -> Vec<u8> {
 }
 
 /// A vertex array with one float vec2 attribute at location 0 and an optional index buffer.
+/// Its buffers live until the GL context goes, like the meshes themselves (one set per window).
 pub struct Mesh {
     pub vao: glow::VertexArray,
-    vbo: glow::Buffer,
-    ibo: Option<glow::Buffer>,
 }
 
 impl Mesh {
@@ -258,28 +257,15 @@ impl Mesh {
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes_of(positions), glow::STATIC_DRAW);
             gl.enable_vertex_attrib_array(0);
             gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
-            let ibo = match indices {
-                Some(ix) => {
-                    let b = gl.create_buffer()?;
-                    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(b));
-                    let bytes = std::slice::from_raw_parts(ix.as_ptr().cast::<u8>(), ix.len() * 4);
-                    gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
-                    Some(b)
-                }
-                None => None,
-            };
+            if let Some(ix) = indices {
+                let b = gl.create_buffer()?;
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(b));
+                let bytes = std::slice::from_raw_parts(ix.as_ptr().cast::<u8>(), ix.len() * 4);
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
+            }
             gl.bind_vertex_array(None);
-            Ok(Mesh { vao, vbo, ibo })
+            Ok(Mesh { vao })
         }
     }
 
-    pub fn delete(&self, gl: &glow::Context) {
-        unsafe {
-            gl.delete_vertex_array(self.vao);
-            gl.delete_buffer(self.vbo);
-            if let Some(b) = self.ibo {
-                gl.delete_buffer(b);
-            }
-        }
-    }
 }

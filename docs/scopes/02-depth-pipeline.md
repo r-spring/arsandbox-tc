@@ -39,8 +39,8 @@ can be compared with the C++ filter.
   `(x, y, z)` in the order lower-left, lower-right, upper-left, upper-right (`01-inventory.md` §3.1).
 - Projects the corners onto the base plane, builds the box transform (camera space to an upright box centred on the
   origin) and the box size, as `Sandbox.cpp:1327-1345` and `:1474-1479` do.
-- Applies the scale setting (`scaleFactor`, default 100, meaning the base plane's units are centimetres) the same
-  way (`sf = scale/100`, `Sandbox.cpp:1347`).
+- The scale setting (`scaleFactor`) is fixed at 100 in this version: the base plane's units are centimetres. Other
+  values need `Sandbox.cpp:1347-1380` ported first (it scales the box, the colour map and the water together).
 - The elevation range: the setting if given, cut to the range of the colour map's keys as today
   (`Sandbox.cpp:1343`).
 - "Pause topography": a switch that holds the last frame.

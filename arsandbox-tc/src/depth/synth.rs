@@ -830,11 +830,6 @@ pub fn scene_from_name(name: &str) -> Option<Scene> {
     SCENE_NAMES.iter().position(|&n| n == name).map(|i| SCENE_BY_INDEX[i])
 }
 
-/// Canonical names in C++ order: ramp, abyss, islands, islandmorph, volcano, crater, twinpeaks, flat, deeppit, maui, maui2
-pub fn scene_names() -> &'static [&'static str] {
-    &SCENE_NAMES
-}
-
 fn scene_elevation(scene: Scene, x: i32, y: i32, t: f64, morph: f64) -> f64 {
     match scene {
         Scene::Abyss => abyss_elevation(x, y, t),
@@ -1154,7 +1149,7 @@ mod tests {
 
     #[test]
     fn scene_from_name_matches_the_table() {
-        let names = scene_names();
+        let names = &SCENE_NAMES;
         assert_eq!(names.len(), 11);
         let mut seen = std::collections::BTreeSet::new();
         for n in names {

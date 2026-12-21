@@ -17,6 +17,7 @@ use crate::boxlayout::BoxLayout;
 use crate::depth::{DepthSource, Intrinsics, PixelCorrection, RawFrame};
 use crate::geom::{dist, dot, mag, Plane, Vec3};
 use crate::gl::glow;
+use crate::settings::Settings;
 use crate::{dump, log};
 use egui::{Align, Color32, Key, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, TextStyle, Ui, Vec2};
 use glow::HasContext;
@@ -171,7 +172,9 @@ impl ProjectorStep {
             self.points[i] = None;
         }
         self.history.retain(|i| self.points[*i].is_some());
-        (self.result, self.saved, self.last) = (None, false, None);
+        // A disc held where it is now (checking the result) must move before it counts for the crosshair again.
+        let here = match self.discs[..] { [d] => Some(d.center), _ => None };
+        (self.result, self.saved, self.last) = (None, false, here);
         self.hold.clear();
     }
 
@@ -255,7 +258,6 @@ pub struct Setup {
     correction: Option<Vec<PixelCorrection>>,
     /// The source's valid raw depth range; other values become `NO_READING` on arrival.
     valid: (u16, u16),
-    serial: String,
     pub screens: Vec<Screen>,
     /// The projector's screen, by name.
     pub chosen: Option<String>,
@@ -267,20 +269,28 @@ pub struct Setup {
     pub note: Option<String>,
     layout: Option<BoxLayout>,
     shots: u64,
+    /// Where the sandbox reads the box and the projector matrix (`boxLayoutFile`, `projectorMatrixFile`).
+    layout_file: PathBuf,
+    matrix_file: PathBuf,
+    /// `projectorScreen` in sandbox.toml: the sandbox opens on it, whatever the set-up chooses.
+    fixed_screen: Option<String>,
 }
 
 impl Setup {
-    /// A set-up for `source`'s camera, keeping its files in `settings_dir`.
-    pub fn new(settings_dir: PathBuf, source: &dyn DepthSource) -> Setup {
-        let chosen = std::fs::read_to_string(settings_dir.join(SCREEN_FILE)).ok();
+    /// A set-up for `source`'s camera, keeping its files where the sandbox with `settings` reads them.
+    pub fn new(settings_dir: PathBuf, settings: &Settings, source: &dyn DepthSource) -> Setup {
+        let fixed_screen = settings.projector_screen.clone().filter(|s| !s.is_empty());
+        let saved = std::fs::read_to_string(settings_dir.join(SCREEN_FILE)).ok();
         Setup {
-            chosen: chosen.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            chosen: fixed_screen.clone().or(saved.map(|s| s.trim().to_string())).filter(|s| !s.is_empty()),
+            layout_file: crate::app::in_dir(&settings_dir, &settings.box_layout_file),
+            matrix_file: crate::app::in_dir(&settings_dir, &settings.projector_matrix_file),
+            fixed_screen,
             settings_dir,
             size: source.size(),
             intrinsics: source.intrinsics(),
             correction: source.pixel_correction(),
             valid: source.valid_depth(),
-            serial: source.describe(),
             screens: Vec::new(),
             step: Step::Screen,
             window: (0, 0),
@@ -300,7 +310,9 @@ impl Setup {
         self.note = match saved {
             Ok(()) => {
                 log::info(&format!("set-up: the projector is screen {name}"));
-                None
+                self.fixed_screen.as_ref().filter(|f| **f != name).map(|f| {
+                    format!("sandbox.toml says projectorScreen = \"{f}\", so the sandbox opens there. Remove that line to use {name}.")
+                })
             }
             Err(e) => Some(format!("The choice could not be saved: {e}")),
         };
@@ -325,7 +337,7 @@ impl Setup {
         if let Some(l) = &self.layout {
             return Ok(l.clone());
         }
-        BoxLayout::read(&self.settings_dir.join(LAYOUT_FILE)).map_err(|e| match e.kind() {
+        BoxLayout::read(&self.layout_file).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => "Set up the box first: there is no saved box yet.".to_string(),
             _ => format!("The saved box cannot be used: {e}"),
         })
@@ -333,9 +345,9 @@ impl Setup {
 
     pub fn open_projector(&mut self) {
         let (w, h) = self.size;
-        let finder = self.layout().and_then(|l| {
+        let finder = self.layout().map(|l| {
             let correction = self.correction.clone().unwrap_or_default();
-            Ok((DiskFinder::new(w, h, &self.intrinsics, correction, &l)?, l.base_plane))
+            (DiskFinder::new(w, h, &self.intrinsics, correction, &l), l.base_plane)
         });
         match finder {
             Ok((finder, plane)) => {
@@ -383,7 +395,7 @@ impl Setup {
     }
 
     fn picture_taken(&mut self, frames: &[RawFrame]) {
-        let cap = boxfit::average_frames(frames, self.size, self.correction.as_deref(), &self.intrinsics, &self.serial);
+        let cap = boxfit::average_frames(frames, self.size, self.correction.as_deref(), &self.intrinsics);
         let (dots, fit, heights) = boxfit::analyse(&cap);
         self.shots += 1;
         let image = shade(&cap, heights.as_deref());
@@ -398,7 +410,7 @@ impl Setup {
     pub fn save_box(&mut self) {
         let Step::Box(BoxStep::Picture(p)) = &self.step else { return };
         let Some(fit) = &p.fit else { return }; // the status lines say why
-        let path = self.settings_dir.join(LAYOUT_FILE);
+        let path = self.layout_file.clone();
         let saved = boxfit::to_layout(&p.cap.projection, &fit.plane, &p.dots, p.sea, p.turn)
             .and_then(|l| boxfit::write_layout(&path, &l).map(|()| l).map_err(|e| e.to_string()));
         match saved {
@@ -456,8 +468,8 @@ impl Setup {
         let Step::Projector(p) = &mut self.step else { return };
         let Some(cal) = &p.result else { return };
         let monitor = if self.monitor.is_empty() { self.chosen.clone().unwrap_or_default() } else { self.monitor.clone() };
-        let text = format!("window {} {}\nscreen {monitor}\n", self.window.0, self.window.1);
-        let saved = projector::write_matrix(&self.settings_dir.join(MATRIX_FILE), &cal.matrix)
+        let text = format!("window {} {}\nscreen {monitor}\n", p.window.0, p.window.1);
+        let saved = projector::write_matrix(&self.matrix_file, &cal.matrix)
             .and_then(|()| dump::write_atomic(&self.settings_dir.join(WINDOW_FILE), text.as_bytes(), &[]));
         match saved {
             Ok(()) => {
@@ -672,8 +684,8 @@ fn centred(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 fn box_page(ui: &mut Ui, s: &mut Setup, v: &mut View) {
     let mut go: Option<fn(&mut Setup)> = None;
     let here = s.note.clone();
-    let projector_saved = s.settings_dir.join(MATRIX_FILE).exists();
-    let default_dir = default_settings_dir().is_some_and(|d| d == s.settings_dir);
+    let projector_saved = s.matrix_file.exists();
+    let default_dir = crate::platform::settings_dir() == s.settings_dir;
     match &mut s.step {
         Step::Box(BoxStep::Flatten) => centred(ui, |ui| {
             ui.heading("Flatten the sand. Take your hands and tools out of the box.\nThen click:");
@@ -770,14 +782,6 @@ fn picture_page(
     egui::CentralPanel::default().show(ui, |ui| picture_area(ui, p, tex));
 }
 
-/// The dots in order around their middle, so the outline does not cross itself.
-fn around(dots: &[Dot; 4]) -> Vec<Dot> {
-    let c = [0, 1].map(|k| dots.iter().map(|d| d[k]).sum::<f64>() / 4.0);
-    let mut v = dots.to_vec();
-    v.sort_by(|a, b| (a[1] - c[1]).atan2(a[0] - c[0]).total_cmp(&(b[1] - c[1]).atan2(b[0] - c[0])));
-    v
-}
-
 fn picture_area(ui: &mut Ui, p: &mut BoxPicture, tex: &egui::TextureHandle) {
     let area = ui.available_rect_before_wrap();
     let back = ui.allocate_rect(area, Sense::click());
@@ -821,7 +825,7 @@ fn picture_area(ui: &mut Ui, p: &mut BoxPicture, tex: &egui::TextureHandle) {
     let painter = ui.painter_at(area);
     painter.rect_filled(area, 0.0, Color32::from_gray(51));
     painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-    let outline: Vec<Pos2> = around(&p.dots).into_iter().map(screen).collect();
+    let outline: Vec<Pos2> = boxfit::ring(p.dots, |d| *d).into_iter().map(screen).collect();
     painter.add(Shape::closed_line(outline.clone(), Stroke::new(5.0, Color32::BLACK)));
     painter.add(Shape::closed_line(outline, Stroke::new(2.0, Color32::WHITE)));
     for (i, u) in p.dots.iter().enumerate() {
@@ -967,16 +971,6 @@ pub struct Options {
     pub window: Option<(u32, u32)>,
     pub display: Option<String>,
     pub settings_dir: Option<PathBuf>,
-}
-
-/// The user's settings folder (`platform::settings_dir`).
-pub fn default_settings_dir() -> Option<PathBuf> {
-    Some(crate::platform::settings_dir())
-}
-
-/// Opens the source a `--source` value names, with the camera's own smoothing off as the set-up needs.
-pub fn open_source(spec: &str) -> Result<Box<dyn DepthSource>, String> {
-    crate::depth::open(spec, false)
 }
 
 fn screen_name(m: &MonitorHandle, i: usize) -> String {
@@ -1139,17 +1133,21 @@ pub fn run(opts: Options) -> Result<(), String> {
 
 /// `run`, with `driver` acting before each frame (tests).
 pub fn run_with(opts: Options, driver: Option<Driver>) -> Result<(), String> {
-    let dir = opts.settings_dir.clone().or_else(default_settings_dir).ok_or("No settings folder: give --settings-dir <folder>.")?;
-    let spec = opts.source.clone().ok_or("No depth source given (--source synthetic:<scene> or file:<prefix>).")?;
-    let mut source = open_source(&spec)?;
-    let mut setup = Setup::new(dir, source.as_ref());
+    let dir = opts.settings_dir.clone().unwrap_or_else(crate::platform::settings_dir);
+    // The sandbox's own settings: the same camera, files and screen as the sandbox uses.
+    let (settings, _) = crate::settings::load(&dir.join("sandbox.toml"));
+    let spec = opts.source.clone().unwrap_or_else(|| settings.source.clone());
+    // The camera's own smoothing off, as the set-up needs.
+    let mut source = crate::depth::open(&spec, false)?;
+    let mut setup = Setup::new(dir, &settings, source.as_ref());
     if let Some(d) = &opts.display {
         setup.chosen = Some(d.clone());
     }
     log::info(&format!("set-up: depth source {}, settings in {}", source.describe(), setup.settings_dir.display()));
-    let (tx, rx) = mpsc::channel();
+    // Bounded: while the window is hidden nothing is drawn or taken, and the camera's frames are dropped.
+    let (tx, rx) = mpsc::sync_channel(4);
     source.start(Box::new(move |f| {
-        let _ = tx.send(f);
+        let _ = tx.try_send(f);
     }));
     let mut builder = EventLoop::builder();
     // A test drives the window from its own thread; the same flag serves X11 and Wayland.
@@ -1194,8 +1192,6 @@ mod tests {
             width: 2,
             height: 2,
             frames: "1".into(),
-            serial: "test".into(),
-            distortion: false,
             projection: crate::geom::IDENTITY,
             depth: vec![0.0; 4],
         };

@@ -101,18 +101,6 @@ impl Terrain {
         })
     }
 
-    pub fn depth_projection(&self) -> &Mat4 {
-        &self.depth_projection
-    }
-
-    pub fn depth_texture(&self) -> glow::Texture {
-        self.depth_tex
-    }
-
-    pub fn size(&self) -> (usize, usize) {
-        self.size
-    }
-
     /// Uploads a new filtered depth image.
     pub fn set_depth_image(&self, gl: &glow::Context, values: &[f32]) {
         gl::upload_red(gl, self.depth_tex, self.size.0, self.size.1, values);
@@ -266,22 +254,6 @@ impl Terrain {
         self.draw_grid(gl);
         unsafe { gl.active_texture(glow::TEXTURE0) };
         Ok(())
-    }
-
-    pub fn delete(&mut self, gl: &glow::Context) {
-        if let Some(c) = self.contour.take() {
-            c.fb.delete(gl);
-            unsafe { gl.delete_texture(c.texture) };
-        }
-        for (_, p) in self.surface.drain(..) {
-            p.delete(gl);
-        }
-        self.elevation.delete(gl);
-        self.mesh.delete(gl);
-        unsafe {
-            gl.delete_texture(self.depth_tex);
-            gl.delete_texture(self.colormap_tex);
-        }
     }
 }
 

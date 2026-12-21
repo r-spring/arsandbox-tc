@@ -18,7 +18,7 @@ use super::{DepthSource, Intrinsics, LensDistortion, PixelCorrection, RawFrame, 
 use crate::log;
 use assemble::Push;
 use calib::depth_projection;
-use intrinsics::{find_file, parse_depth_correction, read_intrinsics, search_dirs, user_settings_dir, write_intrinsics};
+use intrinsics::{find_file, parse_depth_correction, read_intrinsics, search_dirs, write_intrinsics};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -33,6 +33,8 @@ use usb::{CameraInfo, Context, OpenError, KINECT_WINDOWS, VENDOR};
 #[cfg(any(windows, test))]
 const WINUSB_HINT: &str = "The Kinect camera is not set to the WinUSB driver. In Device Manager: Update driver, Browse my computer, Let me pick, Universal Serial Bus devices, WinUsb Device.";
 const STEP: Duration = Duration::from_millis(100);
+/// A camera that sends no picture this long while its transfers still complete is stuck: it is opened again.
+const STALL: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub enum KinectError {
@@ -139,14 +141,14 @@ fn load_intrinsics(context: &mut Context, serial: &str, dirs: &[PathBuf]) -> Res
                 KinectError::Other(format!("Could not read the Kinect's factory calibration ({}).", err.trim_end_matches('.')))
             })?;
             let projection = depth_projection(&calibration);
+            // Kept in a file and used from it on every start: a reply that gives no numbers must not be.
+            if !projection.iter().flatten().all(|v| v.is_finite()) {
+                return Err(KinectError::Other("The Kinect's factory calibration cannot be used: it gives no depth projection.".into()));
+            }
             if let Some(filename) = filename {
-                if let Some(dir) = user_settings_dir() {
-                    let path = dir.join(filename);
-                    if let Err(err) = write_intrinsics(&path, &projection) {
-                        log::warn(&format!("Could not save Kinect intrinsics to {} ({err}).", path.display()));
-                    }
-                } else {
-                    log::warn("Could not find the user settings folder for the Kinect intrinsics.");
+                let path = crate::platform::settings_dir().join(filename);
+                if let Err(err) = write_intrinsics(&path, &projection) {
+                    log::warn(&format!("Could not save Kinect intrinsics to {} ({err}).", path.display()));
                 }
             }
             projection
@@ -162,10 +164,6 @@ fn load_correction(serial: &str, dirs: &[PathBuf]) -> Option<Vec<PixelCorrection
     let path = find_file(&format!("DepthCorrection-{serial}.dat"), dirs)?;
     match fs::read(&path).and_then(|bytes| parse_depth_correction(&bytes)) {
         Ok(correction) if !correction.is_valid() => None,
-        Ok(correction) if correction.segments.contains(&0) => {
-            log::warn(&format!("The Kinect depth correction at {} has an empty spline grid.", path.display()));
-            None
-        }
         Ok(correction) => Some(correction.per_pixel(DEPTH_W, DEPTH_H)),
         Err(err) => {
             log::warn(&format!("Could not read Kinect depth correction from {} ({err}).", path.display()));
@@ -240,15 +238,17 @@ impl DepthSource for KinectSource {
                     log::info("The Kinect is back. Streaming again.");
                 }
                 first = false;
+                let mut last_frame = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
                     let (lost, frames) = context.poll();
                     for push in frames {
                         let data = match push {
                             Push::Nothing => continue,
-                            Push::Frame(bytes) => decode_depth_frame(&bytes).ok(),
+                            Push::Frame(bytes) => decode_depth_frame(&bytes),
                             Push::Dropped => None,
                         };
                         if let Some(data) = data {
+                            last_frame = Instant::now();
                             sink(RawFrame {
                                 width: DEPTH_W,
                                 height: DEPTH_H,
@@ -259,9 +259,14 @@ impl DepthSource for KinectSource {
                             dropped.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    if lost {
+                    let stalled = last_frame.elapsed() > STALL;
+                    if lost || stalled {
                         context.close_camera(false);
-                        log::warn("The Kinect was unplugged or stopped answering. Trying again every two seconds.");
+                        log::warn(if stalled {
+                            "The Kinect sent no picture for 5 seconds. Opening it again every two seconds."
+                        } else {
+                            "The Kinect was unplugged or stopped answering. Trying again every two seconds."
+                        });
                         break;
                     }
                 }

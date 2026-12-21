@@ -42,6 +42,7 @@ Source: "..\..\arsandbox-tc\share\shaders\*"; DestDir: "{app}\share\shaders"; Fl
 Source: "..\..\arsandbox-tc\share\etc\*"; DestDir: "{app}\share\etc"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "..\..\COPYING"; DestDir: "{app}"; DestName: "COPYING.txt"
 Source: "GPL-3.txt"; DestDir: "{app}"
+Source: "..\THIRD-PARTY.txt"; DestDir: "{app}"
 
 [Dirs]
 ; The same layout whether or not the source has files there yet; removed on uninstall when empty.

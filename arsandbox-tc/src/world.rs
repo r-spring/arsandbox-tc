@@ -18,13 +18,13 @@
 //     blend = "screen"
 //     opacity = 0.85
 
-use crate::layers::Layer;
+use crate::layers::{Layer, MAX_LAYERS};
 use crate::settings::{self, Settings};
 use std::path::{Path, PathBuf};
 use toml::Value;
 
 /// The settings a world can set. Showing a world first puts all of them back to the sandbox's own settings, so a
-/// world changes exactly what its file names. Values are in the control port's units (cm at scaleFactor 100).
+/// world changes exactly what its file names. Values are in the control port's units (cm).
 pub const LOOK: &[&str] = &[
     "heightColorMap",
     "useContourLines",
@@ -47,6 +47,26 @@ pub struct World {
     pub layers: Vec<Layer>,
 }
 
+/// The values the editor's controls give, so a hand-written world does not fail without a word in front of visitors.
+fn check_layers(layers: &[Layer]) -> Result<(), String> {
+    if layers.len() > MAX_LAYERS {
+        return Err(format!("a world has at most {MAX_LAYERS} layers"));
+    }
+    for l in layers {
+        let a = &l.animation;
+        if !(0.0..=1.0).contains(&l.opacity) {
+            return Err(format!("the layer {a} needs an opacity from 0 to 1"));
+        }
+        if !(l.speed >= 0.0 && l.speed.is_finite()) {
+            return Err(format!("the layer {a} needs a speed of 0 or more"));
+        }
+        if l.heights.is_some_and(|[lo, hi]| !(lo <= hi && lo.is_finite() && hi.is_finite())) {
+            return Err(format!("the layer {a} needs its heights low first, then high"));
+        }
+    }
+    Ok(())
+}
+
 impl World {
     pub fn parse(text: &str) -> Result<World, String> {
         let table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
@@ -54,7 +74,10 @@ impl World {
         for (key, v) in table {
             match key.as_str() {
                 "label" => w.label = v.as_str().ok_or("label takes text in quotes")?.to_string(),
-                "layer" => w.layers = v.try_into().map_err(|e: toml::de::Error| format!("a layer is not understood: {e}"))?,
+                "layer" => {
+                    w.layers = v.try_into().map_err(|e: toml::de::Error| format!("a layer is not understood: {e}"))?;
+                    check_layers(&w.layers)?;
+                }
                 _ => {
                     let Some(name) = LOOK.iter().find(|n| n.eq_ignore_ascii_case(&key)) else {
                         return Err(format!("a world cannot set {key}; it can set {}", LOOK.join(", ")));
@@ -126,11 +149,15 @@ pub fn named_files(dirs: &[PathBuf], ext: &str) -> Vec<(String, PathBuf)> {
     found
 }
 
-/// A file name for a world or colour map from what a person typed: letters, digits, spaces, `-` and `_` kept.
+/// A file name for a world or colour map from what a person typed: letters, digits, spaces, `-` and `_` kept. Not
+/// Windows' device names, which name no file there.
 pub fn file_name(typed: &str) -> Option<String> {
     let name: String = typed.trim().chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')).collect();
     let name = name.trim().to_string();
-    (!name.is_empty()).then_some(name)
+    let up = name.to_ascii_uppercase();
+    let device = matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (up.len() == 4 && (up.starts_with("COM") || up.starts_with("LPT")) && up.as_bytes()[3].is_ascii_digit());
+    (!name.is_empty() && !device).then_some(name)
 }
 
 #[cfg(test)]
@@ -194,6 +221,10 @@ mod tests {
             ("[[layer]]\nopacity = 1", "a layer is not understood"),
             ("[[layer]]\nanimation = \"x\"\nblend = \"glow\"", "a layer is not understood"),
             ("label = 3", "label takes text in quotes"),
+            ("[[layer]]\nanimation = \"x\"\nheights = [10.0, -5.0]", "the layer x needs its heights low first"),
+            ("[[layer]]\nanimation = \"x\"\nspeed = nan", "the layer x needs a speed of 0 or more"),
+            ("[[layer]]\nanimation = \"x\"\nopacity = 1.5", "the layer x needs an opacity from 0 to 1"),
+            (&"[[layer]]\nanimation = \"x\"\n".repeat(MAX_LAYERS + 1), "a world has at most 8 layers"),
         ] {
             let e = World::parse(text).unwrap_err();
             assert!(e.starts_with(error), "{text}: {e}");
@@ -223,6 +254,7 @@ mod tests {
     fn names_from_typing() {
         assert_eq!(file_name("  My world/../x "), Some("My worldx".into()));
         assert_eq!(file_name("../"), None);
+        assert_eq!((file_name("nul"), file_name("Com1"), file_name("Console")), (None, None, Some("Console".into())));
         assert_eq!(file_name("Lava_2"), Some("Lava_2".into()));
     }
 }

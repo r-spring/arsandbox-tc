@@ -13,8 +13,8 @@ use crate::terrain::{Terrain, WaterLook};
 use glow::HasContext;
 use std::path::Path;
 
-/// The water's share of the settings (`settings::Settings`, names and defaults there), taken at start after
-/// `scaleFactor` was applied. Lengths are in cm.
+/// The water's share of the settings (`settings::Settings`, names and defaults there), taken at start. Lengths are
+/// in cm.
 #[derive(Clone, Debug)]
 pub struct WaterSettings {
     pub water_table_size: (usize, usize),
@@ -169,7 +169,6 @@ enum Edges {
 
 struct Programs {
     bathymetry: Program,
-    adapt: Program,
     derivative: Program,
     max_step: Program,
     boundary: Program,
@@ -285,9 +284,11 @@ impl Water {
         let integration_fb = Framebuffer::new(gl, &[quantity[0], quantity[1], quantity[2], snow[0], snow[1]], None)?;
         let water_fb = Framebuffer::new(gl, &[water], None)?;
 
-        // The C++ program's vertex shader for whole-grid passes, with its numbers printed the same way (%f).
+        // The C++ program's vertex shader for whole-grid passes. Its numbers are printed in full, not with %f's six
+        // decimals: those cut 2/2560 to 0.000781, and the grid's last column was never drawn. The passes read only
+        // gl_FragCoord, so where every cell was covered already (640x480) the results are the same.
         let pass_vs = format!(
-            "in vec2 position;\nvoid main(){{gl_Position=vec4(position.x*{:.6}-1.0,position.y*{:.6}-1.0,0.0,1.0);}}\n",
+            "in vec2 position;\nvoid main(){{gl_Position=vec4(position.x*{}-1.0,position.y*{}-1.0,0.0,1.0);}}\n",
             2.0 / w as f64,
             2.0 / h as f64
         );
@@ -299,7 +300,6 @@ impl Water {
         let add_fs = gl::shader_source(shaders, "Water2WaterAddShader.fs")?;
         let programs = Programs {
             bathymetry: pass("Water2BathymetryUpdateShader")?,
-            adapt: pass("Water2WaterAdaptShader")?,
             derivative: pass("Water2SlopeAndFluxAndDerivativeShader")?,
             max_step: pass("Water2MaxStepSizeShader")?,
             boundary: pass("Water2BoundaryShader")?,
@@ -378,11 +378,6 @@ impl Water {
         self.size
     }
 
-    /// Camera space to upright elevation space (WaterTable2::getBaseTransform).
-    pub fn base_transform(&self) -> &Mat4 {
-        &self.base
-    }
-
     /// Empties the water before the next step or picture (requestClearWater).
     pub fn request_clear(&mut self) {
         self.clear_pending = true;
@@ -440,23 +435,6 @@ impl Water {
         Self::bind(gl, p, "quantitySampler", 2, self.quantity[old_q]);
         self.draw_quad(gl);
         self.current_bathymetry = new_b;
-        self.current_quantity = new_q;
-        Self::done(gl);
-    }
-
-    /// Sets the water surface to the given cell-centred levels, lifted to the ground where they are below it, with no
-    /// flow (setWaterLevel and its water adapt pass).
-    pub fn set_water_level(&mut self, gl: &glow::Context, levels: &[f32]) {
-        let (old_q, new_q) = (self.current_quantity, 1 - self.current_quantity);
-        let (w, h) = self.size;
-        // A red-only upload sets the flow components to 0, as glTexSubImage2D(GL_RED) does in the C++ program.
-        gl::upload_red(gl, self.quantity[old_q], w, h, levels);
-        Self::target(gl, &self.integration_fb, &[new_q as u32], self.size);
-        let p = &self.programs.adapt;
-        p.bind(gl);
-        Self::bind(gl, p, "bathymetrySampler", 0, self.bathymetry[self.current_bathymetry]);
-        Self::bind(gl, p, "newQuantitySampler", 1, self.quantity[old_q]);
-        self.draw_quad(gl);
         self.current_quantity = new_q;
         Self::done(gl);
     }
@@ -714,26 +692,6 @@ impl Water {
             }
             if culling {
                 gl.enable(glow::CULL_FACE);
-            }
-        }
-    }
-
-    pub fn delete(&self, gl: &glow::Context) {
-        let p = &self.programs;
-        for prog in [&p.bathymetry, &p.adapt, &p.derivative, &p.max_step, &p.boundary, &p.euler, &p.runge_kutta, &p.add, &p.update, &p.marker] {
-            prog.delete(gl);
-        }
-        for fb in [&self.bathymetry_fb, &self.derivative_fb, &self.max_step_fb, &self.integration_fb, &self.water_fb] {
-            fb.delete(gl);
-        }
-        self.quad.delete(gl);
-        self.border.delete(gl);
-        unsafe {
-            gl.delete_vertex_array(self.add_vao);
-            gl.delete_buffer(self.add_vbo);
-            let textures = self.bathymetry.iter().chain(&self.snow).chain(&self.quantity).chain(&self.max_step).chain([&self.derivative, &self.water]);
-            for t in textures {
-                gl.delete_texture(*t);
             }
         }
     }

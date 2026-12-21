@@ -16,7 +16,6 @@ libusb1-sys = { version = "0.7", features = ["vendored"] }
 nalgebra = "0.35"
 egui = { version = "0.38", features = ["default_fonts"] }
 egui_glow = { version = "0.38", features = ["winit"] }
-egui-winit = { version = "0.38", default-features = false }
 toml = "1"
 serde = { version = "1", features = ["derive"] }
 png = "0.18"
@@ -26,4 +25,4 @@ png = "0.18"
 zbus = "5"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Power"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Power", "Win32_System_Console"] }

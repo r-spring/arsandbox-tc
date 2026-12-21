@@ -53,6 +53,8 @@ install -D -m644 "$DEB/io.github.r_spring.arsandbox_tc.metainfo.xml" \
 	"$S/usr/share/metainfo/io.github.r_spring.arsandbox_tc.metainfo.xml"
 install -D -m644 "$DEB/69-arsandbox-tc-kinect.rules" "$S/usr/lib/udev/rules.d/69-arsandbox-tc-kinect.rules"
 install -D -m644 "$DEB/copyright" "$S/usr/share/doc/arsandbox-tc/copyright"
+# The libraries' licences; compressed, as Debian does with long files in /usr/share/doc.
+gzip -9n < "$SRC/packaging/THIRD-PARTY.txt" > "$S/usr/share/doc/arsandbox-tc/THIRD-PARTY.txt.gz"
 # The source may come from a umask-007 checkout: folders 0755, files 0644, the program 0755 (dpkg-deb makes all root:root).
 chmod -R u+rwX,go+rX,go-w "$S"
 

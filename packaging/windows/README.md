@@ -26,7 +26,7 @@ release workflow's "Portable zip" step.
 |---|---|
 | `C:\Program Files\AR Sandbox TC\arsandbox-tc.exe` | the program |
 | `C:\Program Files\AR Sandbox TC\share\shaders`, `share\etc` | from `arsandbox-tc/share/shaders` and `share/etc` at build time; empty while those do not exist |
-| `C:\Program Files\AR Sandbox TC\COPYING.txt`, `GPL-3.txt` | the licences |
+| `C:\Program Files\AR Sandbox TC\COPYING.txt`, `GPL-3.txt`, `THIRD-PARTY.txt` | the licences (`THIRD-PARTY.txt`: the libraries') |
 | Start menu: **AR Sandbox TC**, **AR Sandbox TC - set up** | `arsandbox-tc.exe` and `arsandbox-tc.exe --setup` (a `:` cannot be in a shortcut's name) |
 
 The zip holds the same files in one folder, `arsandbox-tc-<version>-windows-x64`. The program finds `share` next

@@ -19,6 +19,8 @@ use std::time::Duration;
 pub const MAX_LINE: usize = 16 * 1024;
 /// Connections served at once; one more is told so and closed.
 const MAX_CLIENTS: usize = 4;
+/// How long a connection may stay silent: there are only `MAX_CLIENTS` places.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long a connection waits for the main loop, which answers within a frame while it runs.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -44,6 +46,16 @@ pub enum Command {
     /// The next (1) or previous (-1) world.
     StepWorld(isize),
     Quit,
+}
+
+impl Command {
+    /// The file a screenshot or dump command writes.
+    pub fn file_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Command::Screenshot(f) | Command::DumpFiltered(f) | Command::DumpWater(f) => Some(f),
+            _ => None,
+        }
+    }
 }
 
 /// A command and where its one answer line goes: `ok`, a value, or `error ...`.
@@ -182,6 +194,8 @@ impl ControlPort {
 
 /// Answers one connection's lines in order; a line that parses goes to the main loop and waits for its answer.
 fn serve(stream: TcpStream, requests: &Sender<Request>) -> io::Result<()> {
+    // A client that keeps a connection open and says nothing gives its place back after this long.
+    stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
     let mut out = stream.try_clone()?;
     let mut input = BufReader::new(stream);
     let mut buf = Vec::new();
@@ -364,7 +378,7 @@ mod tests {
             ("frobnicate", "error unknown command"),
             ("waterSpeed", "error waterSpeed takes a number"),
             ("waterSpeed 1 2", "error waterSpeed takes a number"),
-            ("waterSpeed 50", "error waterSpeed must be between 0.001 and 10"),
+            ("waterSpeed 50", "error waterSpeed must be between 0 and 10"),
             ("useContourLines maybe", "error useContourLines takes on or off"),
             ("heightMapPlane 0 0 1", "error heightMapPlane takes four numbers"),
             ("contourLineSpacing 0", "error contourLineSpacing must be between 0.1 and 100"),

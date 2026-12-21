@@ -32,16 +32,6 @@ pub enum Kind {
     Source,
 }
 
-/// How a setting follows `scaleFactor` at start (`Sandbox.cpp:1600-1642`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Scale {
-    No,
-    /// Multiplied by scaleFactor/100: lengths and rates in cm.
-    Box,
-    /// Divided by it: `waterOpacity` is per cm (`Sandbox.cpp:1628`).
-    Inverse,
-}
-
 #[derive(Debug)]
 pub struct Def {
     pub name: &'static str,
@@ -52,7 +42,6 @@ pub struct Def {
     /// In the form `set` takes; empty for a setting that is not set unless given.
     pub default: &'static str,
     pub unit: &'static str,
-    pub scale: Scale,
     pub help: &'static str,
 }
 
@@ -64,77 +53,77 @@ const fn d(
     max: f64,
     default: &'static str,
     unit: &'static str,
-    scale: Scale,
     help: &'static str,
 ) -> Def {
-    Def { name, kind, min, max, default, unit, scale, help }
+    Def { name, kind, min, max, default, unit, help }
 }
 
 const INF: f64 = f64::INFINITY;
 use Kind::*;
-use Scale::{Box as Scaled, Inverse, No};
 
-/// Every setting of this version: name, kind, range, default, unit, scaling, help.
+/// Every setting of this version: name, kind, range, default, unit, help.
 pub const TABLE: &[Def] = &[
     // The depth filter (part 2); the defaults are Sandbox.cpp's, not the filter class's own.
-    d("numAveragingSlots", Int, 1.0, 100.0, "30", "frames", No, "Depth frames averaged per pixel."),
-    d("minNumSamples", Int, 1.0, 100.0, "10", "frames", No, "Valid samples a pixel needs to count as stable."),
-    d("maxVariance", Int, 0.0, 100.0, "2", "raw depth units squared", No, "Largest variance of a stable pixel."),
-    d("hysteresis", Float, 0.0, 10.0, "0.1", "raw depth units", No, "Smallest change that moves a stable pixel."),
-    d("elevationRange", Interval, -1000.0, 1000.0, "-1000 1000", "cm", Scaled, "Elevations that count as sand; cut to the colour map's range."),
-    d("scaleFactor", Float, 1.0, 10000.0, "100", "percent", No, "Size of the box's units; 100 means centimetres."),
+    d("numAveragingSlots", Int, 1.0, 100.0, "30", "frames", "Depth frames averaged per pixel."),
+    d("minNumSamples", Int, 1.0, 100.0, "10", "frames", "Valid samples a pixel needs to count as stable."),
+    d("maxVariance", Int, 0.0, 100.0, "2", "raw depth units squared", "Largest variance of a stable pixel."),
+    d("hysteresis", Float, 0.0, 10.0, "0.1", "raw depth units", "Smallest change that moves a stable pixel."),
+    d("elevationRange", Interval, -1000.0, 1000.0, "-1000 1000", "cm", "Elevations that count as sand; cut to the colour map's range."),
+    // shortcut: fixed at 100; the C++ program also scales the box, the camera, the colour map and the projector by
+    // it (Sandbox.cpp:1347-1380). Port that before allowing other values.
+    d("scaleFactor", Float, 100.0, 100.0, "100", "percent", "Size of the box's units: 100, centimetres, in this version."),
     // The water (part 4).
-    d("waterTableSize", Size, 16.0, 4096.0, "640 480", "cells", No, "Width and height of the water grid."),
-    d("waterSpeed", Float, 0.001, 10.0, "1", "simulated seconds per second", No, "Speed of the water."),
-    d("waterMaxSteps", Int, 0.0, 200.0, "30", "steps", No, "Most simulation sub-steps per frame."),
-    d("waterMinTimeStep", Float, 0.0, 1.0, "0", "s", No, "Smallest sub-step; 0 lets the simulation choose."),
-    d("waterAmortizeCfl", Bool, 0.0, 0.0, "true", "", No, "Measure the safe step once per frame and use 0.8 of it after (faster)."),
-    d("waterEdgeWalls", Bool, 0.0, 0.0, "true", "", No, "Walls at the box edges, so water pools instead of running off."),
+    d("waterTableSize", Size, 16.0, 4096.0, "640 480", "cells", "Width and height of the water grid."),
+    d("waterSpeed", Float, 0.0, 10.0, "1", "simulated seconds per second", "Speed of the water; 0 at start leaves the water out."),
+    d("waterMaxSteps", Int, 0.0, 200.0, "30", "steps", "Most simulation sub-steps per frame."),
+    d("waterMinTimeStep", Float, 0.0, 1.0, "0", "s", "Smallest sub-step; 0 lets the simulation choose."),
+    d("waterAmortizeCfl", Bool, 0.0, 0.0, "true", "", "Measure the safe step once per frame and use 0.8 of it after (faster)."),
+    d("waterEdgeWalls", Bool, 0.0, 0.0, "true", "", "Walls at the box edges, so water pools instead of running off."),
     // WaterTable2's attenuation 127/128 is the C++ default; the command and this setting give 1 minus it.
-    d("waterAttenuation", Float, 0.001, 1.0, "0.0078125", "", No, "Damping of the water's flow."),
-    d("evaporationRate", Float, -10.0, 10.0, "0", "cm/s", Scaled, "Water added everywhere per second; negative takes it away."),
-    d("snowLine", Float, -1000.0, 1000.0, "1000", "cm", Scaled, "Elevation above which water turns to snow."),
-    d("snowMelt", Float, 0.0, 10.0, "0.0625", "cm/s", Scaled, "How fast snow melts."),
-    d("rainStrength", Float, 0.0, 10.0, "0.25", "cm/s", Scaled, "Rain and drying under the pointer (keys R and F)."),
-    d("globalWaterAddRate", Float, 0.0, 10.0, "0.25", "cm/s", No, "Rain everywhere while key 1 is held."),
-    d("globalWaterDrainRate", Float, 0.0, 10.0, "2", "cm/s", No, "Drain everywhere while key 2 is held."),
-    d("rainElevationRange", Interval, -1000.0, 1000.0, "-1000 1000", "cm", Scaled, "Elevations where rain falls."),
-    d("waterOpacity", Float, 0.0, 100.0, "2", "per cm", Inverse, "How fast deeper water hides the sand."),
+    d("waterAttenuation", Float, 0.001, 1.0, "0.0078125", "", "Damping of the water's flow."),
+    d("evaporationRate", Float, -10.0, 10.0, "0", "cm/s", "Water added everywhere per second; negative takes it away."),
+    d("snowLine", Float, -1000.0, 1000.0, "1000", "cm", "Elevation above which water turns to snow."),
+    d("snowMelt", Float, 0.0, 10.0, "0.0625", "cm/s", "How fast snow melts."),
+    d("rainStrength", Float, 0.0, 10.0, "0.25", "cm/s", "Rain and drying under the pointer (keys R and F)."),
+    d("globalWaterAddRate", Float, 0.0, 10.0, "0.25", "cm/s", "Rain everywhere while key 1 is held."),
+    d("globalWaterDrainRate", Float, 0.0, 10.0, "2", "cm/s", "Drain everywhere while key 2 is held."),
+    d("rainElevationRange", Interval, -1000.0, 1000.0, "-1000 1000", "cm", "Elevations where rain falls."),
+    d("waterOpacity", Float, 0.0, 100.0, "2", "per cm", "How fast deeper water hides the sand."),
     // Today 3 x Vrui's pick distance: 2 x 0.5 x uiFontTextHeight 0.6 inches, times boxSize/displaySize
     // (78.62 cm / 13.75 in for etc/BoxLayout.txt), so 3 x 0.6 x 5.718 = 10.29 cm on the exhibit.
-    d("waterColor", Color, 0.0, 1.0, "0 0 1", "red green blue, 0 to 1", No, "Colour of the water."),
-    d("waterReflectionColor", Color, 0.0, 1.0, "1 1 1", "red green blue, 0 to 1", No, "Colour of the glints on the water."),
-    d("rainRadius", Float, 0.5, 100.0, "10.3", "cm", Scaled, "Radius of the rain disc under the pointer."),
+    d("waterColor", Color, 0.0, 1.0, "0 0 1", "red green blue, 0 to 1", "Colour of the water."),
+    d("waterReflectionColor", Color, 0.0, 1.0, "1 1 1", "red green blue, 0 to 1", "Colour of the glints on the water."),
+    d("rainRadius", Float, 0.5, 100.0, "10.3", "cm", "Radius of the rain disc under the pointer."),
     // The terrain picture (part 3).
-    d("heightColorMap", Text, 0.0, 0.0, "HeightColorMap.cpt", "", No, "Colour map: a file in the colour map folders, or a full path."),
-    d("heightMapPlane", Plane, -INF, INF, "", "", No, "Plane nx ny nz offset to colour heights from instead of the base plane; not set by default."),
-    d("useContourLines", Bool, 0.0, 0.0, "true", "", No, "Draw contour lines."),
-    d("contourLineSpacing", Float, 0.1, 100.0, "2", "cm", Scaled, "Height between contour lines."),
-    d("world", Text, 0.0, 0.0, "", "", No, "World to start with: a world file's name without .toml; not set by default."),
-    d("colorMode", Choice(&["auto", "srgb", "plain"]), 0.0, 0.0, "auto", "", No, "Gamma-corrected (srgb) or plain colours; auto is srgb when the screen offers it."),
+    d("heightColorMap", Text, 0.0, 0.0, "HeightColorMap.cpt", "", "Colour map: a file in the colour map folders, or a full path."),
+    d("heightMapPlane", Plane, -INF, INF, "", "", "Plane nx ny nz offset to colour heights from instead of the base plane; not set by default."),
+    d("useContourLines", Bool, 0.0, 0.0, "true", "", "Draw contour lines."),
+    d("contourLineSpacing", Float, 0.1, 100.0, "2", "cm", "Height between contour lines."),
+    d("world", Text, 0.0, 0.0, "", "", "World to start with: a world file's name without .toml; not set by default."),
+    d("colorMode", Choice(&["auto", "srgb", "plain"]), 0.0, 0.0, "auto", "", "Gamma-corrected (srgb) or plain colours; auto is srgb when the screen offers it."),
     // Files, by name in the settings folder or as a full path.
-    d("boxLayoutFile", Text, 0.0, 0.0, "BoxLayout.txt", "", No, "The box layout."),
-    d("projectorMatrixFile", Text, 0.0, 0.0, "ProjectorMatrix.dat", "", No, "The projector calibration."),
+    d("boxLayoutFile", Text, 0.0, 0.0, "BoxLayout.txt", "", "The box layout."),
+    d("projectorMatrixFile", Text, 0.0, 0.0, "ProjectorMatrix.dat", "", "The projector calibration."),
     // The camera (part 1).
-    d("source", Source, 0.0, 0.0, "kinect", "", No, "Depth source: kinect (or kinect:1 for the second), synthetic:<scene>, file:<stream prefix>."),
-    d("smoothDepth", Bool, 0.0, 0.0, "true", "", No, "The camera's own depth smoothing; on is how the C++ program runs."),
+    d("source", Source, 0.0, 0.0, "kinect", "", "Depth source: kinect (or kinect:1 for the second), synthetic:<scene>, file:<stream prefix>."),
+    d("smoothDepth", Bool, 0.0, 0.0, "true", "", "The camera's own depth smoothing; on is how the C++ program runs."),
     // The program shell (part 6). 7263 spells SAND on a phone keypad.
-    d("controlPort", Int, 1024.0, 65535.0, "7263", "", No, "Port on 127.0.0.1 for commands; it also stops a second sandbox from starting."),
-    d("projectorScreen", Text, 0.0, 0.0, "", "", No, "Name of the projector's screen; not set until the set-up chooses one."),
-    d("pointerHideSeconds", Float, 0.5, 3600.0, "5", "s", No, "Time without movement before the mouse pointer hides."),
-    d("keyRain", Text, 0.0, 0.0, "1", "", No, "Key held for rain everywhere."),
-    d("keyDrain", Text, 0.0, 0.0, "2", "", No, "Key held to drain everywhere."),
-    d("keyRainAtPointer", Text, 0.0, 0.0, "R", "", No, "Key held for rain under the pointer."),
-    d("keyDryAtPointer", Text, 0.0, 0.0, "F", "", No, "Key held to dry under the pointer."),
-    d("keyQuit", Text, 0.0, 0.0, "Escape", "", No, "Key that quits."),
-    d("keyPreviousColorMap", Text, 0.0, 0.0, "3", "", No, "Key for the previous colour map."),
-    d("keyNextColorMap", Text, 0.0, 0.0, "4", "", No, "Key for the next colour map."),
-    d("keyPreviousWorld", Text, 0.0, 0.0, "PageUp", "", No, "Key for the previous world."),
-    d("keyNextWorld", Text, 0.0, 0.0, "PageDown", "", No, "Key for the next world."),
-    d("keyEditor", Text, 0.0, 0.0, "E", "", No, "Key that opens the look editor."),
+    d("controlPort", Int, 1024.0, 65535.0, "7263", "", "Port on 127.0.0.1 for commands; it also stops a second sandbox from starting."),
+    d("projectorScreen", Text, 0.0, 0.0, "", "", "Name of the projector's screen; not set until the set-up chooses one."),
+    d("pointerHideSeconds", Float, 0.5, 3600.0, "5", "s", "Time without movement before the mouse pointer hides."),
+    d("keyRain", Text, 0.0, 0.0, "1", "", "Key held for rain everywhere."),
+    d("keyDrain", Text, 0.0, 0.0, "2", "", "Key held to drain everywhere."),
+    d("keyRainAtPointer", Text, 0.0, 0.0, "R", "", "Key held for rain under the pointer."),
+    d("keyDryAtPointer", Text, 0.0, 0.0, "F", "", "Key held to dry under the pointer."),
+    d("keyQuit", Text, 0.0, 0.0, "Escape", "", "Key that quits."),
+    d("keyPreviousColorMap", Text, 0.0, 0.0, "3", "", "Key for the previous colour map."),
+    d("keyNextColorMap", Text, 0.0, 0.0, "4", "", "Key for the next colour map."),
+    d("keyPreviousWorld", Text, 0.0, 0.0, "PageUp", "", "Key for the previous world."),
+    d("keyNextWorld", Text, 0.0, 0.0, "PageDown", "", "Key for the next world."),
+    d("keyEditor", Text, 0.0, 0.0, "E", "", "Key that opens the look editor."),
     // The set-up (part 5).
-    d("discRadius", Float, 1.0, 50.0, "6", "cm", Scaled, "Radius of the disc held up in the projector calibration."),
-    d("gridSize", Size, 2.0, 16.0, "4 3", "points", No, "Crosshair positions across and down in the projector calibration."),
+    d("discRadius", Float, 1.0, 50.0, "6", "cm", "Radius of the disc held up in the projector calibration."),
+    d("gridSize", Size, 2.0, 16.0, "4 3", "points", "Crosshair positions across and down in the projector calibration."),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -242,31 +231,6 @@ impl Settings {
         *self = from_table(t)?;
         Ok(())
     }
-
-    /// A copy with the box-scaled settings multiplied by scaleFactor/100 (divided, for Scale::Inverse), as Sandbox.cpp
-    /// does once at start.
-    pub fn scaled(&self) -> Settings {
-        fn mul(v: &mut Value, f: f64) {
-            match v {
-                Value::Float(x) => *x *= f,
-                Value::Array(a) => a.iter_mut().for_each(|x| mul(x, f)),
-                _ => {}
-            }
-        }
-        let sf = self.scale_factor / 100.0;
-        let mut t = self.table();
-        for d in TABLE {
-            let f = match d.scale {
-                No => continue,
-                Scaled => sf,
-                Inverse => 1.0 / sf,
-            };
-            if let Some(v) = t.get_mut(d.name) {
-                mul(v, f);
-            }
-        }
-        from_table(t).expect("scaling keeps the types")
-    }
 }
 
 /// The setting of this name, ignoring case as the control port does.
@@ -306,11 +270,6 @@ pub fn default_file() -> String {
         }
         if d.min.is_finite() && d.min < d.max {
             notes.push(format!("{} to {}", d.min, d.max));
-        }
-        match d.scale {
-            No => {}
-            Scaled => notes.push("multiplied by scaleFactor/100".into()),
-            Inverse => notes.push("divided by scaleFactor/100".into()),
         }
         let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
         out += &format!("\n# {}{notes}\n", d.help);
@@ -501,7 +460,7 @@ mod tests {
         for line in ["waterSpeed = 1.0\n", "waterTableSize = [640, 480]\n", "# heightMapPlane = (not set)\n", "source = \"kinect\"\n"] {
             assert!(text.contains(line), "{line}");
         }
-        assert!(text.contains("# Height between contour lines. (cm, 0.1 to 100, multiplied by scaleFactor/100)\n"));
+        assert!(text.contains("# Height between contour lines. (cm, 0.1 to 100)\n"));
         assert_eq!(from_toml(&text, "default"), (Settings::default(), vec![]));
     }
 
@@ -617,7 +576,7 @@ mod tests {
         };
         assert_eq!(s, expected);
         assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(warnings.contains(&"sandbox.toml: waterSpeed must be between 0.001 and 10; 10.0 is used.".to_string()), "{warnings:?}");
+        assert!(warnings.contains(&"sandbox.toml: waterSpeed must be between 0 and 10; 10.0 is used.".to_string()), "{warnings:?}");
         assert!(warnings.contains(&"sandbox.toml: there is no setting waterColour; it is ignored.".to_string()), "{warnings:?}");
     }
 
@@ -639,7 +598,7 @@ mod tests {
         assert_eq!(s.get("waterSpeed").as_deref(), Ok("1.0"));
         s.set("WATERSPEED", "2.5").unwrap();
         assert_eq!((s.water_speed, s.get("waterSpeed").unwrap()), (2.5, "2.5".to_string()));
-        assert_eq!(s.set("waterSpeed", "50"), Err("waterSpeed must be between 0.001 and 10".into()));
+        assert_eq!(s.set("waterSpeed", "50"), Err("waterSpeed must be between 0 and 10".into()));
         assert_eq!(s.set("waterSpeed", "fast"), Err("waterSpeed takes a number".into()));
         assert_eq!(s.set("waterSpeed", "NaN"), Err("waterSpeed takes a number".into()));
         assert_eq!(s.set("waterSped", "1"), Err("unknown setting waterSped".into()));
@@ -663,16 +622,6 @@ mod tests {
         assert_eq!((s.get("heightMapPlane").unwrap(), s.projector_screen), ("none".to_string(), None));
         assert_eq!(check("contourlinespacing", "0"), Err("contourLineSpacing must be between 0.1 and 100".into()));
         assert_eq!(check("contourlinespacing", "1"), Ok("contourLineSpacing"));
-    }
-
-    #[test]
-    fn scaled_follows_the_box() {
-        let mut s = Settings::default();
-        s.set("scaleFactor", "200").unwrap();
-        let t = s.scaled();
-        assert_eq!((t.rain_strength, t.rain_radius, t.contour_line_spacing), (0.5, 20.6, 4.0));
-        assert_eq!((t.elevation_range, t.water_opacity), ([-2000.0, 2000.0], 1.0));
-        assert_eq!((t.global_water_add_rate, t.water_speed, t.scale_factor), (0.25, 1.0, 200.0));
     }
 
     #[test]

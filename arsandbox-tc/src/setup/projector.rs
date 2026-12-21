@@ -6,13 +6,11 @@
 // Public License as published by the Free Software Foundation; either version 2 of the License, or (at your
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
-use crate::dump::write_atomic;
 use crate::geom::{mul, transform, transform_point, Mat4, Vec3};
 use crate::log;
 use nalgebra::SMatrix;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 /// Crosshairs across and up the projector image (`CalibrateProjector.cpp:175-176`).
 pub const GRID: (usize, usize) = (4, 3);
@@ -142,55 +140,18 @@ pub fn read_matrix(path: &Path) -> io::Result<Mat4> {
     Ok(m)
 }
 
-/// Writes ProjectorMatrix.dat through a temporary file and a rename. An existing file is first copied to
-/// `<file>.bak-<date>-<time>`, as the box set-up keeps its earlier layouts.
+/// Writes ProjectorMatrix.dat, keeping the earlier one as the box set-up keeps its layouts (`dump::save_keeping_old`).
 pub fn write_matrix(path: &Path, m: &Mat4) -> io::Result<()> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    if path.exists() {
-        let mut bak = path.as_os_str().to_owned();
-        bak.push(format!(".bak-{}", stamp(SystemTime::now())));
-        let bak = PathBuf::from(bak);
-        // A second save within the same second: the first copy is the one to keep.
-        if !bak.exists() {
-            std::fs::copy(path, &bak).map_err(|e| {
-                io::Error::new(e.kind(), format!("cannot keep the old projector matrix as {}: {e}", bak.display()))
-            })?;
-        }
-        log::info(&format!("kept the old projector matrix as {}", bak.display()));
-    }
     let bytes: Vec<u8> = m.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
-    write_atomic(path, &bytes, &[])?;
-    if std::fs::read(path)? != bytes {
-        let msg = format!("{} does not read back as written", path.display());
-        return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
-    }
+    crate::dump::save_keeping_old(path, &bytes, "projector matrix", crate::dump::now())?;
     log::info(&format!("wrote the projector matrix {}", path.display()));
     Ok(())
-}
-
-/// `YYYYmmdd-HHMMSS`, with the civil date from days since 1970 by H. Hinnant's algorithm.
-// shortcut: UTC, as std knows no time zones; the Python box tool names its copies in local time.
-fn stamp(t: SystemTime) -> String {
-    let s = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let (days, secs) = (s / 86_400, s % 86_400);
-    let z = days + 719_468;
-    let (era, doe) = (z / 146_097, z % 146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = era * 400 + yoe + u64::from(m <= 2);
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geom::{add, dot, scale};
-    use std::time::Duration;
 
     const WINDOW: (u32, u32) = (1024, 768);
 
@@ -335,11 +296,5 @@ mod tests {
         write_matrix(&back, &m).unwrap();
         assert_eq!(std::fs::read(&back).unwrap(), bytes);
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn backup_names_are_dated() {
-        assert_eq!(stamp(UNIX_EPOCH + Duration::from_secs(1_709_251_198)), "20240229-235958");
-        assert_eq!(stamp(UNIX_EPOCH + Duration::from_secs(1_797_791_405)), "20261220-183005");
     }
 }

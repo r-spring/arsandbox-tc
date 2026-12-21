@@ -76,6 +76,8 @@ pub type Stop = (f64, [f32; 3]);
 /// The entries of a colour map, as `ColorMap::parse` reads them.
 pub fn parse_stops(text: &str, cpt: bool) -> Result<Vec<Stop>, String> {
     let mut stops = Vec::new();
+    // Windows editors may start a UTF-8 file with a byte order mark.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
         let err = || format!("line {} is not a colour map entry", n + 1);
         let line = if cpt { line.to_string() } else { line.split_once(',').map(|(k, rest)| format!("{k} {rest}")).ok_or_else(err)? };
@@ -118,6 +120,10 @@ impl ColorMap {
         if stops.windows(2).any(|s| s[1].0 < s[0].0) {
             return Err("the colour map keys do not go up".into());
         }
+        // The colours are spread from the first height to the last: with no distance between them, every one is NaN.
+        if stops[stops.len() - 1].0 <= stops[0].0 {
+            return Err("the colour map needs two different heights".into());
+        }
         let keys: Vec<f64> = stops.iter().map(|s| s.0).collect();
         let colors: Vec<[f32; 4]> = stops.iter().map(|s| [s.1[0], s.1[1], s.1[2], 1.0]).collect();
         Ok(Self::from_keys(&keys, &colors))
@@ -149,13 +155,6 @@ impl ColorMap {
             })
             .collect();
         ColorMap { min, max, entries }
-    }
-
-    /// The colour range scaled with the box (`scaleFactor`), as the C++ program does after loading.
-    pub fn scaled(mut self, sf: f64) -> ColorMap {
-        self.min *= sf;
-        self.max *= sf;
-        self
     }
 
     /// The plane equation that turns a camera-space point into a texture coordinate of this map.
@@ -191,6 +190,10 @@ mod tests {
         assert_eq!(other.entries[255], [1.0, 0.0, 0.0, 1.0]);
         assert!(ColorMap::parse("0 0 0\n", true).is_err());
         assert!(ColorMap::parse("1 0 0 0\n0 0 0 0\n", true).is_err());
+        // One height, once or twice: nothing to spread the colours over.
+        assert!(ColorMap::parse("5 0 0 0\n", true).is_err());
+        assert!(ColorMap::parse("5 0 0 0\n5 255 0 0\n", true).is_err());
+        assert!(ColorMap::parse("\u{feff}0 0 0 0\n1 255 0 0\n", true).is_ok());
     }
 
     #[test]

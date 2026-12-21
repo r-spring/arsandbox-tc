@@ -208,7 +208,7 @@ enum Feed {
 struct Sandbox {
     gl: Arc<glow::Context>,
     terrain: Terrain,
-    /// The settings in use: the file's, scaled by `scaleFactor` at start, then changed by commands.
+    /// The settings in use: the file's, then changed by commands.
     settings: Settings,
     settings_dir: PathBuf,
     layout: BoxLayout,
@@ -260,6 +260,10 @@ struct Sandbox {
     world: Option<String>,
     /// Colours edited in the editor and not saved yet; shown instead of `heightColorMap`'s.
     preview_stops: Option<Vec<Stop>>,
+    /// The elevation range of the view from above, when there is no projector calibration.
+    top_down: Option<(f64, f64)>,
+    /// `projector-window.txt`, the window the calibration was made in, when the calibration is the settings'.
+    window_text: Option<String>,
 }
 
 fn load_script(path: &Path) -> Result<BTreeMap<u64, Vec<String>>, String> {
@@ -279,8 +283,21 @@ fn load_script(path: &Path) -> Result<BTreeMap<u64, Vec<String>>, String> {
     Ok(script)
 }
 
+/// The file a command on the control port names: a bare name, in the `screenshots` folder of the settings folder.
+/// Any program on this PC can reach the port, so it does not choose where the sandbox writes.
+fn port_file(settings_dir: &Path, file: &mut String) -> Result<(), String> {
+    let name = Path::new(file.as_str());
+    if name.file_name() != Some(name.as_os_str()) {
+        return Err("give a file name only: the control port writes into the screenshots folder".into());
+    }
+    let dir = settings_dir.join("screenshots");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+    *file = dir.join(name).to_string_lossy().into_owned();
+    Ok(())
+}
+
 /// A file named in the settings: a full path, or a name in the settings folder.
-fn in_dir(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn in_dir(dir: &Path, name: &str) -> PathBuf {
     let p = Path::new(name);
     if p.is_absolute() { p.to_path_buf() } else { dir.join(p) }
 }
@@ -384,11 +401,13 @@ impl Sandbox {
             let p = in_dir(&dir, &s.projector_matrix_file);
             (own_layout.is_none() && p.exists()).then_some(p)
         });
+        let mut window_text = None;
         let projection = match &matrix {
             Some(p) => {
                 if opts.projector_matrix.is_none() {
                     let window = std::fs::read_to_string(dir.join(WINDOW_FILE)).unwrap_or_default();
                     notices.extend(window_mismatch(&window, viewport));
+                    window_text = Some(window);
                 }
                 projector::read_matrix(p).map_err(|e| format!("Cannot read the projector calibration {}: {e}", p.display()))?
             }
@@ -412,7 +431,7 @@ impl Sandbox {
             .unwrap_or_default();
         color_maps.sort();
         let color_map_index = color_maps.iter().position(|n| *n == s.height_color_map).unwrap_or(0);
-        let layer_gpu = match Layers::new(&gl, &layout, elevation, s.scale_factor / 100.0) {
+        let layer_gpu = match Layers::new(&gl, &layout, elevation) {
             Ok(l) => Some(l),
             Err(e) => {
                 log::warn(&e);
@@ -465,6 +484,8 @@ impl Sandbox {
             animation_dirs: vec![dir.join("animations"), opts.shaders.join("animations")],
             world: None,
             preview_stops: None,
+            top_down: matrix.is_none().then_some(elevation),
+            window_text,
         })
     }
 
@@ -508,6 +529,10 @@ impl Sandbox {
             if self.settings.get(n)? != v {
                 self.set(n, &v).map_err(|e| format!("the world {name}: {e}"))?;
             }
+        }
+        // Edited colours belong to the world they were made on, also when the next one has the same colour map.
+        if self.preview_stops.is_some() {
+            self.load_color_map()?;
         }
         self.layers = w.layers;
         self.layer_errors.clear();
@@ -559,8 +584,13 @@ impl Sandbox {
     /// name, and shows it as that world. Returns the world file.
     fn save_world(&mut self, name: &str, label: &str) -> Result<PathBuf, String> {
         let name = world::file_name(name).ok_or("Give the world a name.")?;
+        // Names are matched ignoring case: saving "beach" over "Beach" keeps one file, not two that hide each other.
+        let name = self.worlds().into_iter().map(|(n, _)| n).find(|n| n.eq_ignore_ascii_case(&name)).unwrap_or(name);
+        // Through a temporary file: a power cut while saving leaves the old world, not an empty one.
         let write = |path: &Path, text: &str| {
-            std::fs::create_dir_all(path.parent().expect("a folder")).and_then(|_| std::fs::write(path, text)).map_err(|e| format!("Cannot write {}: {e}", path.display()))
+            std::fs::create_dir_all(path.parent().expect("a folder"))
+                .and_then(|_| dump::write_atomic(path, text.as_bytes(), &[]))
+                .map_err(|e| format!("Cannot write {}: {e}", path.display()))
         };
         if let Some(stops) = self.preview_stops.clone() {
             let file = format!("colormaps/{name}.cpt");
@@ -594,7 +624,8 @@ impl Sandbox {
                 if let Some(w) = self.water.as_mut() {
                     match name {
                         "waterAttenuation" => w.attenuation = (1.0 - s.water_attenuation) as f32,
-                        "evaporationRate" => w.water_deposit = s.evaporation_rate as f32,
+                        // Rain and drain keys held now keep their share; they take it back on release.
+                        "evaporationRate" => w.water_deposit = s.evaporation_rate as f32 + self.deposit_keys.iter().flatten().sum::<f32>(),
                         "snowLine" => w.snow_line = water::clamp(s.snow_line, self.snow_line_range.0, self.snow_line_range.1) as f32,
                         _ => w.snow_melt = water::clamp(s.snow_melt, 0.0, self.snow_melt_max) as f32,
                     }
@@ -706,7 +737,7 @@ impl Sandbox {
                 mark_no_reading(&mut data, *valid);
                 Some(filter.process(&data).to_vec())
             }
-            Feed::Live { filter, .. } => filter.take_new().map(|f| f.data),
+            Feed::Live { filter, .. } => filter.take_new(),
         };
         if let Some(d) = new_depth {
             self.terrain.set_depth_image(&self.gl, &d);
@@ -724,8 +755,11 @@ impl Sandbox {
                 }
             }
         }
-        for (cmd, reply) in requests {
-            let answer = self.execute(cmd);
+        for (mut cmd, reply) in requests {
+            let answer = match cmd.file_mut().map(|f| port_file(&self.settings_dir, f)) {
+                Some(Err(e)) => format!("error {e}"),
+                _ => self.execute(cmd),
+            };
             let _ = reply.send(answer);
         }
         let now = Instant::now();
@@ -744,7 +778,8 @@ impl Sandbox {
             self.gl.viewport(0, 0, self.viewport.0 as i32, self.viewport.1 as i32);
             self.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
         }
-        let time = self.app_time();
+        // Into the shaders as 32-bit floats, which lose the fractions of a second after days: one jump every 4.5 hours.
+        let time = self.app_time() % 16384.0;
         let layer_look = match self.layer_gpu.as_mut() {
             Some(g) => {
                 let dirs = &self.animation_dirs;
@@ -754,10 +789,9 @@ impl Sandbox {
                     WaterGrids { quantity, bathymetry, size: w.size() }
                 });
                 let (look, errors) = g.render(&self.gl, &self.terrain, water, &self.layers, time, self.terrain.color_range(), find);
-                for e in &errors {
-                    log::warn(e);
-                }
-                if !errors.is_empty() {
+                // Every frame has them; the log gets them when they change.
+                if errors != self.layer_errors {
+                    errors.iter().for_each(|e| log::warn(e));
                     self.layer_errors = errors;
                 }
                 look
@@ -777,44 +811,63 @@ impl Sandbox {
         if let (Some(w), Some(rain)) = (&self.water, self.pointer_rain()) {
             w.draw_marker(&self.gl, &self.projection, rain.center, rain.radius);
         }
-        self.write_dumps()?;
+        self.write_dumps();
         Ok(!self.quit && self.frames.is_none_or(|n| self.frame < n))
     }
 
-    fn write_dumps(&mut self) -> Result<(), String> {
+    /// The window got a new size: X11 makes a window full screen only once it shows, and a projector can change mode.
+    fn resize(&mut self, viewport: (usize, usize)) {
+        if viewport == self.viewport || viewport.0 == 0 || viewport.1 == 0 {
+            return;
+        }
+        log::info(&format!("Window {}x{}", viewport.0, viewport.1));
+        if let Some(text) = &self.window_text {
+            let old = window_mismatch(text, self.viewport);
+            self.notices.retain(|n| Some(n) != old.as_ref());
+            let new = window_mismatch(text, viewport);
+            new.iter().for_each(|n| log::warn(n));
+            self.notices.extend(new);
+        }
+        if let Some(elevation) = self.top_down {
+            self.projection = top_down_view(&self.layout, elevation, viewport.0 as f64 / viewport.1 as f64);
+        }
+        self.viewport = viewport;
+    }
+
+    /// Writes the screenshots and dumps of this frame. One that cannot be written is logged and the sandbox goes on;
+    /// the runs that need the files (tests, comparisons) check that they are there.
+    fn write_dumps(&mut self) {
         let shots: Vec<PathBuf> = self.screenshots.iter().filter(|(f, _)| *f == self.frame).map(|(_, p)| p.clone()).collect();
         let mut dumps = std::mem::take(&mut self.pending_dumps);
         dumps.extend(shots.into_iter().map(|p| ("screenshot".to_string(), p)));
         for (kind, path) in dumps {
-            match kind.as_str() {
+            let written = match kind.as_str() {
                 "screenshot" => {
                     let (w, h) = self.viewport;
-                    let pic = Picture { width: w, height: h, rgb: crate::gl::read_window_rgb(&self.gl, w, h) };
-                    pic.write_png(&path)?;
+                    Picture { width: w, height: h, rgb: crate::gl::read_window_rgb(&self.gl, w, h) }.write_png(&path)
                 }
                 "dumpWater" => match &self.water {
                     Some(w) => {
                         let (ww, wh) = w.size();
-                        dump::write(&path, "water", ww, wh, self.frame, &w.read_levels(&self.gl)).map_err(|e| e.to_string())?;
+                        dump::write(&path, "water", ww, wh, self.frame, &w.read_levels(&self.gl)).map_err(|e| e.to_string())
                     }
-                    None => log::warn(&format!("Cannot write {}: no water in this run", path.display())),
+                    None => Err("no water in this run".into()),
                 },
                 _ => {
                     let (w, h) = self.depth_size;
-                    dump::write(&path, "filtered", w, h, self.frame, &self.last_depth).map_err(|e| e.to_string())?;
+                    dump::write(&path, "filtered", w, h, self.frame, &self.last_depth).map_err(|e| e.to_string())
                 }
+            };
+            if let Err(e) = written {
+                log::warn(&format!("Cannot write {}: {e}", path.display()));
             }
         }
-        Ok(())
     }
 
-    fn delete(&mut self) {
+    /// Stops the camera. The GL objects go with the context.
+    fn stop(&mut self) {
         if let Feed::Live { source, .. } = &mut self.feed {
             source.stop();
-        }
-        self.terrain.delete(&self.gl);
-        if let Some(w) = &self.water {
-            w.delete(&self.gl);
         }
     }
 }
@@ -827,6 +880,8 @@ struct Win {
     config: Config,
     srgb: bool,
     surface: Surface<WindowSurface>,
+    /// The sandbox's swap interval, set again after the editor draws: some drivers keep one per context.
+    interval: SwapInterval,
     context: PossiblyCurrentContext,
     window: Window,
 }
@@ -843,8 +898,8 @@ struct App {
     error: Option<String>,
     last_move: Instant,
     pointer_hidden: bool,
-    /// The projector's screen was not found; shown with the sandbox's notices.
-    screen_notice: Option<String>,
+    /// Shown with the sandbox's notices once it runs: the settings file's problems, a missing projector screen.
+    start_notices: Vec<String>,
     editor: Option<editor::Editor>,
 }
 
@@ -862,7 +917,9 @@ impl App {
                 let monitor = match (&self.opts.display, name) {
                     (Some(d), _) => Some(find(d).ok_or_else(|| format!("There is no screen called {d}."))?),
                     (None, Some(n)) => find(&n).or_else(|| {
-                        self.screen_notice = Some(format!("The projector's screen {n} is not connected: showing on the main screen."));
+                        let n = format!("The projector's screen {n} is not connected: showing on the main screen.");
+                        log::warn(&n);
+                        self.start_notices.push(n);
                         el.primary_monitor()
                     }),
                     (None, None) => el.primary_monitor(),
@@ -911,7 +968,7 @@ impl App {
         };
         say(&line);
         let egui = egui_glow::EguiGlow::new(el, gl.clone(), None, Some(window.scale_factor() as f32), false);
-        Ok(Win { egui, gl, config, srgb, surface, context, window })
+        Ok(Win { egui, gl, config, srgb, surface, interval, context, window })
     }
 
     fn start(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
@@ -926,10 +983,7 @@ impl App {
                             s.notices.push(format!("The world {w} cannot be shown: {e}."));
                         }
                     }
-                    if let Some(n) = self.screen_notice.take() {
-                        log::warn(&n);
-                        s.notices.push(n);
-                    }
+                    s.notices.append(&mut self.start_notices);
                     self.sandbox = Some(s);
                 }
                 Err(e) if self.opts.test_run() => return Err(e),
@@ -1095,6 +1149,14 @@ impl ApplicationHandler for App {
                     s.release_water_keys();
                 }
             }
+            WindowEvent::Resized(size) => {
+                if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
+                    win.surface.resize(&win.context, w, h);
+                    if let Some(s) = self.sandbox.as_mut() {
+                        s.resize((size.width as usize, size.height as usize));
+                    }
+                }
+            }
             WindowEvent::RedrawRequested => self.redraw(el),
             _ => {}
         }
@@ -1115,7 +1177,7 @@ impl ApplicationHandler for App {
             ed.close();
         }
         if let Some(mut s) = self.sandbox.take() {
-            s.delete();
+            s.stop();
         }
     }
 }
@@ -1129,8 +1191,8 @@ fn say(line: &str) {
 
 /// Runs the sandbox until the quit key, the window closing, `quit` on the control port, or the end of `--frames`.
 pub fn run(opts: Options) -> Result<(), String> {
-    let (settings, _warnings) = settings::load(&opts.settings_file());
-    let settings = settings.scaled();
+    // Each already in the log; on screen too, as a whole file ignored for one typo looks like a change that did nothing.
+    let (settings, start_notices) = settings::load(&opts.settings_file());
     // The control port is also the lock that keeps a second sandbox from starting. Test runs take any free port,
     // so they can run beside a sandbox in use; they print it for the test that talks to them.
     let port = ControlPort::start(if opts.test_run() { 0 } else { settings.control_port });
@@ -1147,7 +1209,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     };
     let _screen = (!opts.test_run() && message.is_none()).then(platform::keep_screen_on);
     let el = EventLoop::new().map_err(|e| format!("Cannot open a window on this display: {e}"))?;
-    let mut app = App { opts, settings, port, win: None, sandbox: None, message, error: None, last_move: Instant::now(), pointer_hidden: false, screen_notice: None, editor: None };
+    let mut app = App { opts, settings, port, win: None, sandbox: None, message, error: None, last_move: Instant::now(), pointer_hidden: false, start_notices, editor: None };
     el.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.error {
         Some(e) => Err(e),

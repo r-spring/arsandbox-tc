@@ -222,7 +222,7 @@ impl DepthFile {
         if version >= 4 {
             let degree = src.u32()?;
             let segments = [src.u32()?, src.u32()?];
-            let n = (segments[1] as u64 + degree as u64) * (segments[0] as u64 + degree as u64);
+            let n = (segments[1] as u64 + degree as u64).saturating_mul(segments[0] as u64 + degree as u64);
             if n > 1 << 20 {
                 return Err(bad("implausible depth correction size"));
             }
@@ -324,7 +324,10 @@ impl DepthSource for FileSource {
             while running.load(Ordering::SeqCst) {
                 match file.reader.next_frame() {
                     Ok(Some(frame)) => {
-                        let due = Duration::from_secs_f64(frame.time.max(0.0));
+                        let Ok(due) = Duration::try_from_secs_f64(frame.time.max(0.0)) else {
+                            log::warn(&format!("Stopped playing {prefix}.depth: a frame time of {} s", frame.time));
+                            break;
+                        };
                         while running.load(Ordering::SeqCst) {
                             let now = start.elapsed();
                             if now >= due {
@@ -351,11 +354,65 @@ impl DepthSource for FileSource {
     }
 }
 
+impl Drop for FileSource {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 use crate::log;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A version 6 file of 2 by 2 pixels: lens values 0.5 to 9.5, matrix values 100 to 115, a degree 1 correction,
+    /// both Huffman trees two leaves, and one frame: 1000 and 985 in a run, then a span of two without a reading.
+    fn tiny_v6() -> Vec<u8> {
+        let mut b = Vec::new();
+        let u = |b: &mut Vec<u8>, v: u32| b.extend(v.to_le_bytes());
+        let f = |b: &mut Vec<u8>, v: f64| b.extend(v.to_le_bytes());
+        for v in [6, 1, 1, 1] {
+            u(&mut b, v); // version, degree, segments
+        }
+        for k in 0..4 {
+            b.extend((k as f32).to_le_bytes());
+            b.extend((k as f32 * 10.0).to_le_bytes());
+        }
+        b.push(0); // not lossy
+        (0..10).for_each(|i| f(&mut b, i as f64 + 0.5));
+        (0..16).for_each(|i| f(&mut b, 100.0 + i as f64));
+        (0..8).for_each(|_| f(&mut b, 0.0)); // extrinsics
+        for v in [2, 2, 2, 0, 1, 2, 0, 1] {
+            u(&mut b, v); // size, delta tree, span tree
+        }
+        f(&mut b, 0.25);
+        // 1, 1000 in 11 bits, delta leaf 1 (-15), delta leaf 0 (end), then a span: 0, span leaf 1 (two pixels).
+        u(&mut b, 0b1011_1110_1000_1001 << 16);
+        b
+    }
+
+    #[test]
+    fn a_tiny_file_reads_back_and_a_cut_one_fails() {
+        let dir = std::env::temp_dir().join(format!("arsandbox-tc-depth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("tiny").to_string_lossy().into_owned();
+        let bytes = tiny_v6();
+        std::fs::write(format!("{prefix}.depth"), &bytes).unwrap();
+        let mut file = DepthFile::open(&prefix).unwrap();
+        assert_eq!(file.intrinsics.depth_lens_distortion.0, [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5]);
+        assert_eq!(file.intrinsics.depth_projection[1], [104.0, 105.0, 106.0, 107.0]);
+        let c = file.correction.as_ref().unwrap();
+        assert_eq!((c.degree, c.segments, c.control_points[3].offset), (1, [1, 1], 30.0));
+        let frame = file.reader.next_frame().unwrap().unwrap();
+        assert_eq!((frame.time, frame.data), (0.25, vec![1000, INVALID_DEPTH, 985, INVALID_DEPTH]));
+        assert!(file.reader.next_frame().unwrap().is_none());
+
+        std::fs::write(format!("{prefix}.depth"), &bytes[..bytes.len() - 2]).unwrap();
+        let mut cut = DepthFile::open(&prefix).unwrap();
+        assert!(cut.reader.next_frame().is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn hilbert_covers_every_pixel_once() {

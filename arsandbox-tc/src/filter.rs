@@ -11,7 +11,9 @@ use crate::geom::{mag, transpose_multiply, Mat4, Plane};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-const INVALID_SAMPLE: u16 = 2048;
+/// An empty averaging slot. The C++ program's 2048 is a reading for sensors with a wider range than the Kinect v1;
+/// `NO_READING` is never stored, so a slot holding it is empty for any sensor.
+const INVALID_SAMPLE: u16 = NO_READING;
 
 /// The filter's settings, with the sandbox's defaults (`Sandbox.cpp`, not the filter class's own).
 #[derive(Clone, Debug)]
@@ -39,12 +41,12 @@ pub struct FrameFilter {
     num_slots: usize,
     averaging: Vec<u16>,
     slot: usize,
-    stats: Vec<u32>,
+    /// Per pixel: samples, their sum and the sum of their squares. 64 bits, where the C++ program's 32 wrap around
+    /// from about 85 averaging slots (or a sensor with a wider range), and noise then passes as stable.
+    stats: Vec<u64>,
     min_num_samples: u32,
     max_variance: u32,
     hysteresis: f32,
-    retain_valids: bool,
-    instable_value: f32,
     spatial_filter: bool,
     valid: Vec<f32>,
     output: Vec<f32>,
@@ -91,8 +93,6 @@ impl FrameFilter {
             min_num_samples: num_slots.div_ceil(2),
             max_variance: 4,
             hysteresis: 0.1,
-            retain_valids: true,
-            instable_value: 0.0,
             spatial_filter: true,
             valid,
             output: vec![0.0; n],
@@ -113,15 +113,12 @@ impl FrameFilter {
     ) -> FrameFilter {
         let mut f = FrameFilter::new(width, height, settings.num_averaging_slots, correction, depth_projection, base_plane);
         f.set_valid_elevation_interval(depth_projection, base_plane, elevation_range.0, elevation_range.1);
-        f.min_num_samples = settings.min_num_samples;
+        // More samples than slots would never be reached, and the sand would stay flat.
+        f.min_num_samples = settings.min_num_samples.min(settings.num_averaging_slots.max(1));
         f.max_variance = settings.max_variance;
         f.hysteresis = settings.hysteresis;
         f.spatial_filter = settings.spatial_filter;
         f
-    }
-
-    pub fn size(&self) -> (usize, usize) {
-        (self.width, self.height)
     }
 
     pub fn set_valid_depth_interval(&mut self, min: u32, max: u32) {
@@ -143,76 +140,47 @@ impl FrameFilter {
         }
     }
 
-    pub fn set_stable_parameters(&mut self, min_num_samples: u32, max_variance: u32) {
-        self.min_num_samples = min_num_samples;
-        self.max_variance = max_variance;
-    }
-
-    pub fn set_hysteresis(&mut self, h: f32) {
-        self.hysteresis = h;
-    }
-
-    pub fn set_spatial_filter(&mut self, on: bool) {
-        self.spatial_filter = on;
-    }
-
-    pub fn set_retain_valids(&mut self, on: bool, instable_value: f32) {
-        self.retain_valids = on;
-        self.instable_value = instable_value;
-    }
-
     /// Enters one raw frame and returns the filtered frame (`FrameFilter::filterThreadMethod`, one iteration).
     pub fn process(&mut self, raw: &[u16]) -> &[f32] {
         let (w, h) = (self.width, self.height);
         assert_eq!(raw.len(), w * h, "raw frame size does not match the filter");
         let ab_base = self.slot * w * h;
         let (minp, maxp) = (self.min_plane, self.max_plane);
-        let (mns, mv) = (self.min_num_samples, self.max_variance);
+        let (mns, mv) = (u64::from(self.min_num_samples), u64::from(self.max_variance));
         let mut i = 0;
         for y in 0..h {
             let py = y as f32 + 0.5;
             for x in 0..w {
                 let px = x as f32 + 0.5;
-                let old = self.averaging[ab_base + i] as u32;
-                let new = raw[i] as u32;
+                let old = self.averaging[ab_base + i];
+                let new = raw[i];
                 let pdc = self.correction[i];
                 let cval = pdc.correct(new as f32);
                 let min_d = minp[0] * px + minp[1] * py + minp[2] * cval + minp[3];
                 let max_d = maxp[0] * px + maxp[1] * py + maxp[2] * cval + maxp[3];
                 let s = &mut self.stats[i * 3..i * 3 + 3];
                 // NO_READING is the source's "nothing seen" (`depth::mark_no_reading`), whatever the planes say.
-                if min_d >= 0.0 && max_d <= 0.0 && new != u32::from(NO_READING) {
-                    self.averaging[ab_base + i] = new as u16;
-                    s[0] = s[0].wrapping_add(1);
-                    s[1] = s[1].wrapping_add(new);
-                    s[2] = s[2].wrapping_add(new.wrapping_mul(new));
-                    if old != INVALID_SAMPLE as u32 {
-                        s[0] = s[0].wrapping_sub(1);
-                        s[1] = s[1].wrapping_sub(old);
-                        s[2] = s[2].wrapping_sub(old.wrapping_mul(old));
-                    }
-                } else if !self.retain_valids {
-                    self.averaging[ab_base + i] = INVALID_SAMPLE;
-                    if old != INVALID_SAMPLE as u32 {
-                        s[0] = s[0].wrapping_sub(1);
-                        s[1] = s[1].wrapping_sub(old);
-                        s[2] = s[2].wrapping_sub(old.wrapping_mul(old));
+                // A reading out of range leaves the slot as it was: the last valid value is kept (retainValids).
+                if min_d >= 0.0 && max_d <= 0.0 && new != NO_READING {
+                    self.averaging[ab_base + i] = new;
+                    let new = u64::from(new);
+                    s[0] += 1;
+                    s[1] += new;
+                    s[2] += new * new;
+                    if old != INVALID_SAMPLE {
+                        let old = u64::from(old);
+                        s[0] -= 1;
+                        s[1] -= old;
+                        s[2] -= old * old;
                     }
                 }
-                let stable = s[0] >= mns
-                    && s[2].wrapping_mul(s[0])
-                        <= mv.wrapping_mul(s[0]).wrapping_mul(s[0]).wrapping_add(s[1].wrapping_mul(s[1]));
-                if stable {
+                if s[0] >= mns && s[2] * s[0] <= mv * s[0] * s[0] + s[1] * s[1] {
                     let filtered = pdc.correct(s[1] as f32 / s[0] as f32);
                     if (filtered - self.valid[i]).abs() >= self.hysteresis {
                         self.valid[i] = filtered;
                     }
-                    self.output[i] = self.valid[i];
-                } else if self.retain_valids {
-                    self.output[i] = self.valid[i];
-                } else {
-                    self.output[i] = self.instable_value;
                 }
+                self.output[i] = self.valid[i];
                 i += 1;
             }
         }
@@ -255,19 +223,9 @@ impl FrameFilter {
     }
 }
 
-/// A filtered frame and the raw frame's time stamp.
-#[derive(Clone, Debug)]
-pub struct FilteredFrame {
-    pub width: usize,
-    pub height: usize,
-    pub time: f64,
-    pub data: Vec<f32>,
-}
-
 struct Shared {
-    input: Option<(Vec<u16>, f64)>,
-    output: Option<FilteredFrame>,
-    paused: bool,
+    input: Option<Vec<u16>>,
+    output: Option<Vec<f32>>,
     stop: bool,
 }
 
@@ -279,10 +237,10 @@ pub struct FilterThread {
 
 impl FilterThread {
     pub fn start(mut filter: FrameFilter) -> FilterThread {
-        let shared = Arc::new((Mutex::new(Shared { input: None, output: None, paused: false, stop: false }), Condvar::new()));
+        let shared = Arc::new((Mutex::new(Shared { input: None, output: None, stop: false }), Condvar::new()));
         let s = shared.clone();
         let thread = std::thread::spawn(move || loop {
-            let (raw, time) = {
+            let raw = {
                 let mut g = s.0.lock().unwrap();
                 while g.input.is_none() && !g.stop {
                     g = s.1.wait(g).unwrap();
@@ -292,45 +250,26 @@ impl FilterThread {
                 }
                 g.input.take().unwrap()
             };
-            let (width, height) = filter.size();
             let data = filter.process(&raw).to_vec();
             let mut g = s.0.lock().unwrap();
-            g.output = Some(FilteredFrame { width, height, time, data });
+            g.output = Some(data);
             s.1.notify_all();
         });
         FilterThread { shared, thread: Some(thread) }
     }
 
-    /// A sink for a depth source. While paused ("pause topography"), frames are dropped.
+    /// A sink for a depth source.
     pub fn sink(&self) -> impl FnMut(crate::depth::RawFrame) + Send + 'static {
         let s = self.shared.clone();
         move |f| {
-            let mut g = s.0.lock().unwrap();
-            if !g.paused {
-                g.input = Some((f.data, f.time));
-                s.1.notify_all();
-            }
+            s.0.lock().unwrap().input = Some(f.data);
+            s.1.notify_all();
         }
-    }
-
-    pub fn set_paused(&self, paused: bool) {
-        self.shared.0.lock().unwrap().paused = paused;
     }
 
     /// The newest filtered frame, if one arrived since the last call.
-    pub fn take_new(&self) -> Option<FilteredFrame> {
+    pub fn take_new(&self) -> Option<Vec<f32>> {
         self.shared.0.lock().unwrap().output.take()
-    }
-
-    /// Waits for the next filtered frame (lock-step test runs).
-    pub fn wait_new(&self) -> FilteredFrame {
-        let mut g = self.shared.0.lock().unwrap();
-        loop {
-            if let Some(f) = g.output.take() {
-                return f;
-            }
-            g = self.shared.1.wait(g).unwrap();
-        }
     }
 }
 
@@ -394,6 +333,24 @@ mod tests {
             f.process(&[if i % 2 == 0 { 880 } else { 920 }]);
         }
         assert_eq!(f.process(&[900])[0], 1000.0);
+    }
+
+    #[test]
+    fn many_slots_do_not_wrap_noise_into_stable() {
+        // 750 and 1075 in turn over 100 slots: in 32 bits the sums wrap so that the variance test passes (the C++).
+        let mut s = FilterSettings { num_averaging_slots: 100, spatial_filter: false, ..FilterSettings::default() };
+        let mut f = FrameFilter::for_sandbox(1, 1, &s, vec![], &ortho(), &base(), (-10.0, 25.0));
+        for i in 0..200 {
+            f.process(&[if i % 2 == 0 { 750 } else { 1075 }]);
+        }
+        assert_eq!(f.process(&[750])[0], 1000.0);
+        // More samples needed than there are slots: as many as there are.
+        (s.num_averaging_slots, s.min_num_samples) = (5, 40);
+        let mut f = FrameFilter::for_sandbox(1, 1, &s, vec![], &ortho(), &base(), (-10.0, 25.0));
+        for _ in 0..4 {
+            assert_eq!(f.process(&[900])[0], 1000.0);
+        }
+        assert_eq!(f.process(&[900])[0], 900.0);
     }
 
     #[test]

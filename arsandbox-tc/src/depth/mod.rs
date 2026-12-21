@@ -77,9 +77,10 @@ pub struct DepthCorrection {
 }
 
 impl DepthCorrection {
-    /// Only a degree above 0 is a real correction (`DepthCorrection::isValid`).
+    /// A degree above 0 is a real correction (`DepthCorrection::isValid`). Also refused, as files can be damaged:
+    /// a degree above the C++ program's 15 and an empty grid, which `per_pixel` cannot evaluate.
     pub fn is_valid(&self) -> bool {
-        self.degree > 0
+        (1..=15).contains(&self.degree) && !self.segments.contains(&0)
     }
 
     /// The correction evaluated at every pixel centre (`DepthCorrection::getPixelCorrection(frameSize)`).
@@ -183,6 +184,29 @@ pub fn open(spec: &str, smooth: bool) -> Result<Box<dyn DepthSource>, String> {
 
 #[cfg(test)]
 mod registry_tests {
+    use super::{DepthCorrection, PixelCorrection};
+
+    #[test]
+    fn depth_correction_follows_its_grid() {
+        // Degree 1 is linear between control points: point (row i, column j) = (scale j, offset i) gives each pixel
+        // its position on the grid, so swapped column and row counts show.
+        let (deg, segments) = (1u32, [3u32, 2u32]);
+        let control_points = (0..segments[1] + deg)
+            .flat_map(|i| (0..segments[0] + deg).map(move |j| PixelCorrection { scale: j as f32, offset: i as f32 }))
+            .collect();
+        let c = DepthCorrection { degree: deg, segments, control_points };
+        assert!(c.is_valid());
+        let p = c.per_pixel(6, 4);
+        for (y, x) in [(0, 0), (1, 4), (3, 5)] {
+            let want = ((x as f32 + 0.5) * 3.0 / 6.0, (y as f32 + 0.5) * 2.0 / 4.0);
+            let got = p[y * 6 + x];
+            assert!((got.scale - want.0).abs() < 1e-6 && (got.offset - want.1).abs() < 1e-6, "{x},{y}: {got:?}");
+        }
+        for (degree, segments) in [(0, [3, 2]), (16, [3, 2]), (1, [0, 2])] {
+            assert!(!DepthCorrection { degree, segments, control_points: vec![] }.is_valid(), "{degree} {segments:?}");
+        }
+    }
+
     #[test]
     fn open_names_the_choices_for_an_unknown_kind() {
         let e = super::open("lidar:x", true).err().unwrap();

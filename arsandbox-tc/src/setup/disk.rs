@@ -120,7 +120,7 @@ impl DiskFinder {
         intrinsics: &Intrinsics,
         correction: Vec<PixelCorrection>,
         layout: &BoxLayout,
-    ) -> Result<DiskFinder, String> {
+    ) -> DiskFinder {
         // DiskExtractor undistorts each blob's pixels instead; resampling the frame keeps the fit below unchanged.
         let lookup = undistorted_lookup(intrinsics, width, height);
         let correction = match &lookup {
@@ -128,7 +128,7 @@ impl DiskFinder {
             Some(table) => resample(table, &correction, PixelCorrection { scale: 1.0, offset: 0.0 }),
             None => correction,
         };
-        Ok(DiskFinder {
+        DiskFinder {
             width,
             height,
             depth_projection: intrinsics.depth_projection,
@@ -136,7 +136,7 @@ impl DiskFinder {
             layout: layout.clone(),
             lookup,
             disk_radius: DISK_RADIUS,
-        })
+        }
     }
 
     /// The discs in a raw frame whose background was removed (`DiskExtractor::processFrame`): patches of
@@ -289,7 +289,7 @@ mod tests {
     }
 
     fn finder(layout: &BoxLayout) -> DiskFinder {
-        DiskFinder::new(W, H, &intrinsics(), Vec::new(), layout).unwrap()
+        DiskFinder::new(W, H, &intrinsics(), Vec::new(), layout)
     }
 
     #[test]
@@ -307,7 +307,7 @@ mod tests {
         mirrored.corners.swap(0, 1);
         mirrored.corners.swap(2, 3);
         let corr = vec![PixelCorrection { scale: 1.0, offset: -100.0 }; W * H];
-        let d = DiskFinder::new(W, H, &intrinsics(), corr, &mirrored).unwrap().find(&f);
+        let d = DiskFinder::new(W, H, &intrinsics(), corr, &mirrored).find(&f);
         assert_eq!(d.len(), 1);
         assert!(dist(d[0].center, [12.3, -7.7, -70.0]) < 0.5, "{:?}", d[0]);
 
@@ -351,7 +351,7 @@ mod tests {
         let pinhole = |q: [f64; 2]| ((q[0] - 100.5).hypot(q[1] - 80.5) <= 40.0).then_some(800).unwrap_or(NO_READING);
         let g = crate::depth::lens::grid_positions(&i, W, H);
         let frame: Vec<u16> = (0..W * H).map(|k| pinhole([g[2 * k] as f64, g[2 * k + 1] as f64])).collect();
-        let mut finder = DiskFinder::new(W, H, &i, Vec::new(), &wide).unwrap();
+        let mut finder = DiskFinder::new(W, H, &i, Vec::new(), &wide);
         finder.disk_radius = 40.0 * 80.0 / f; // 40 px at 80 cm
         let d = finder.find(&frame);
         assert_eq!(d.len(), 1, "{d:?}");

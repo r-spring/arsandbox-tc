@@ -65,8 +65,6 @@ impl Editor {
         let surface_attrs = window.build_surface_attributes(SurfaceAttributesBuilder::new()).map_err(|e| e.to_string())?;
         let surface = unsafe { win.config.display().create_window_surface(&win.config, &surface_attrs) }.map_err(|e| e.to_string())?;
         win.context.make_current(&surface).map_err(|e| e.to_string())?;
-        // The sandbox's own swap waits for the screen; this one must not wait a second time.
-        let _ = surface.set_swap_interval(&win.context, SwapInterval::DontWait);
         let egui = egui_glow::EguiGlow::new(el, win.gl.clone(), None, Some(window.scale_factor() as f32), false);
         win.context.make_current(&win.surface).map_err(|e| e.to_string())?;
         let mut form = Form::default();
@@ -96,6 +94,9 @@ impl Editor {
             crate::log::warn(&format!("Cannot draw the editor: {e}"));
             return;
         }
+        // The sandbox's own swap waits for the screen; this one must not wait a second time. Set on every draw, both
+        // ways, as some drivers (WGL) keep one interval per context, not per window.
+        let _ = self.surface.set_swap_interval(&win.context, SwapInterval::DontWait);
         let size = self.window.inner_size();
         let gl = &win.gl;
         unsafe {
@@ -114,6 +115,7 @@ impl Editor {
         if let Err(e) = win.context.make_current(&win.surface) {
             crate::log::warn(&format!("Cannot go back to the sandbox's window: {e}"));
         }
+        let _ = win.surface.set_swap_interval(&win.context, win.interval);
         unsafe {
             if win.srgb {
                 gl.enable(glow::FRAMEBUFFER_SRGB);
@@ -262,6 +264,8 @@ impl Form {
             if let Err(e) = s.preview_colors(self.stops.clone()) {
                 self.message = e;
             }
+            // Edits, not a file's colours: read the file again once the sandbox drops them (another world or map).
+            self.stops_of = None;
         }
         if s.preview_stops.is_some() {
             ui.label(RichText::new("Changed colours are kept when you save the world.").weak());

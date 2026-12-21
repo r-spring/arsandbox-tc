@@ -333,7 +333,11 @@ impl Camera {
                 if desc.iSerialNumber == 0 {
                     return Ok(String::new());
                 }
-                return Handle::open(device)?.serial(desc.iSerialNumber);
+                // Only a convenience: without access to the audio device, the camera runs without its serial number.
+                return Ok(Handle::open(device).and_then(|h| h.serial(desc.iSerialNumber)).unwrap_or_else(|e| {
+                    log::warn(&format!("Could not read the serial number from the Kinect's audio device ({e})."));
+                    String::new()
+                }));
             }
         }
         Ok(String::new())
@@ -404,6 +408,7 @@ impl Camera {
     }
 
     fn wake(&mut self, stop: &AtomicBool) {
+        let mut failed = Vec::new();
         for _ in 0..5 {
             let result = self.message(0x0000, &[], 128, Some(stop))
                 .and_then(|_| self.message(0x0005, &[], 128, Some(stop)));
@@ -411,9 +416,13 @@ impl Camera {
                 return;
             }
             if let Err(error) = result {
-                log::warn(&format!("Could not wake the Kinect camera ({error}), retrying."));
+                failed.push(error);
                 thread::sleep(Duration::from_millis(100));
             }
+        }
+        // One line per try to wake it: a camera that never answers is tried again every few seconds, for days.
+        if let Some(last) = failed.last() {
+            log::warn(&format!("Could not wake the Kinect camera {} of 5 times ({last}).", failed.len()));
         }
     }
 

@@ -10,7 +10,8 @@ where they were written for it; like the rest of AR Sandbox TC they are under th
 ## Adding your own
 
 Put a `.fs` file in the `animations` folder next to your `sandbox.toml` (the editor shows the folder), then press
-"Reload animations" in the editor. A file there with the same name as one here takes its place.
+"Reload animations" in the editor. A file there with the same name as one here takes its place. A world that names
+an animation nobody has yet shows an error until you add the file and press "Reload animations".
 
 The file is a Shadertoy-style fragment shader: it defines
 

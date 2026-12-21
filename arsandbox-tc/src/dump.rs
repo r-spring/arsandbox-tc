@@ -6,7 +6,51 @@
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Saves a set-up file: an existing one is first copied to `<path>.bak-<date>-<time>` (a second save within the same
+/// second keeps the first copy), then the new one goes in through `write_atomic` and must read back exactly. `what`
+/// names the file in messages; `now` is seconds since 1970.
+pub fn save_keeping_old(path: &Path, bytes: &[u8], what: &str, now: u64) -> io::Result<()> {
+    let context = |msg: String| move |e: io::Error| io::Error::new(e.kind(), format!("{msg}: {e}"));
+    if let Some(folder) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(folder).map_err(context(format!("cannot create {}", folder.display())))?;
+    }
+    if path.exists() {
+        let mut bak = path.as_os_str().to_owned();
+        bak.push(format!(".bak-{}", stamp(now)));
+        let bak = PathBuf::from(bak);
+        if !bak.exists() {
+            std::fs::copy(path, &bak).map_err(context(format!("cannot keep the old {what} as {}", bak.display())))?;
+        }
+        crate::log::info(&format!("kept the old {what} as {}", bak.display()));
+    }
+    write_atomic(path, bytes, &[])?;
+    if std::fs::read(path).map_err(context(format!("cannot read back {}", path.display())))? != bytes {
+        return Err(io::Error::other(format!("{} does not read back as written.", path.display())));
+    }
+    Ok(())
+}
+
+/// Seconds since 1970, now.
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// `YYYYmmdd-HHMMSS` of seconds since 1970, with the civil date by H. Hinnant's civil_from_days.
+// shortcut: UTC, as std knows no time zones; the Python box tool names its copies in local time.
+pub fn stamp(secs: u64) -> String {
+    let (days, s) = (secs / 86_400, secs % 86_400);
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = era * 400 + yoe + u64::from(month <= 2);
+    format!("{year:04}{month:02}{day:02}-{:02}{:02}{:02}", s / 3600, s / 60 % 60, s % 60)
+}
 
 /// Writes `data` to `<file>.tmp`, then renames it, so a reader never sees half a file.
 pub fn write_atomic(path: &Path, header: &[u8], data: &[u8]) -> io::Result<()> {
@@ -67,6 +111,23 @@ pub fn read(path: &Path) -> io::Result<Dump> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backup_names_are_dated() {
+        // time.strftime("%Y%m%d-%H%M%S", time.gmtime(secs)) in Python.
+        for (secs, want) in [
+            (0, "19700101-000000"),
+            (951_782_400, "20000229-000000"),
+            (1_709_164_800, "20240229-000000"),
+            (1_709_251_198, "20240229-235958"),
+            (1_797_625_800, "20261218-203000"),
+            (1_797_782_399, "20261220-155959"),
+            (4_102_444_799, "20991231-235959"),
+            (4_107_542_400, "21000301-000000"),
+        ] {
+            assert_eq!(super::stamp(secs), want);
+        }
+    }
+
     #[test]
     fn round_trip() {
         let dir = std::env::temp_dir().join(format!("tc-dump-{}", std::process::id()));

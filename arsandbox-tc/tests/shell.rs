@@ -60,8 +60,12 @@ fn every_command_gets_its_answer() {
         .map_while(Result::ok)
         .find_map(|l| l.strip_prefix("CONTROLPORT ").map(|p| p.parse().unwrap()))
         .expect("the sandbox prints its control port");
-    let shot = dir.join("shot one.png");
-    let shot_line = format!("screenshot {}", shot.display());
+    // The port writes bare names into the settings folder's screenshots folder, and nowhere else.
+    let shot = dir.join("screenshots").join("shot one.png");
+    let shot_line = "screenshot shot one.png".to_string();
+    let outside = format!("screenshot {}", dir.join("outside.png").display());
+    // A file that cannot be written (a folder is in its place) is logged; the sandbox goes on.
+    std::fs::create_dir_all(dir.join("screenshots").join("taken.png")).unwrap();
     let cases: &[(&str, &str)] = &[
         ("waterSpeed 1.5", "ok"),
         ("waterMaxSteps 20", "ok"),
@@ -87,6 +91,9 @@ fn every_command_gets_its_answer() {
         ("ping", "pong"),
         ("ping hello", "pong hello"),
         (&shot_line, "ok"),
+        (&outside, "error give a file name only"),
+        ("screenshot taken.png", "ok"),
+        ("ping after", "pong after"),
         ("toy 1", "error not in this version"),
         ("frobnicate", "error unknown command"),
     ];
@@ -97,6 +104,7 @@ fn every_command_gets_its_answer() {
     // A refused colour map changed nothing.
     assert_eq!(control::send(port, "get heightColorMap").unwrap(), "ClassicRainbow.cpt");
     assert!(shot.is_file(), "the screenshot was written by the time of the next answer");
+    assert!(!dir.join("outside.png").exists());
     assert_eq!(control::send(port, "quit").unwrap(), "ok");
     assert!(run.0.wait().unwrap().success());
     drop(out);

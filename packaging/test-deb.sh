@@ -96,17 +96,21 @@ if root "grep -qx 'Exec=arsandbox-tc' $DESK && grep -qx 'Name=AR Sandbox TC' $DE
 	pass "menu entries" "$(root "grep -h -m1 '^Name=' $DESK $SDESK | tr '\n' ' '")run arsandbox-tc and arsandbox-tc --setup"
 else fail "menu entries" "$DESK or $SDESK missing, or a Name or Exec line is not as expected"; fi
 
-# Each id once, each with the uaccess tag; the file's number below 73, where 73-seat-late.rules applies uaccess.
-if root "[ \"\$(grep -c 'ATTR{idVendor}==\"045e\", ATTR{idProduct}==\"02ae\", TAG+=\"uaccess\"' $RULE)\" = 1 ] \
-	&& [ \"\$(grep -c 'ATTR{idVendor}==\"045e\", ATTR{idProduct}==\"02bf\", TAG+=\"uaccess\"' $RULE)\" = 1 ]" \
-	&& [ "$(basename "$RULE" | cut -c1-2)" -lt 73 ]; then
-	pass "udev rule" "$RULE: 045e:02ae and 045e:02bf tagged uaccess"
-else fail "udev rule" "$RULE missing, or it does not tag both 045e:02ae and 045e:02bf with uaccess"; fi
+# Each id once, each with the uaccess tag (the cameras 02ae and 02bf, and the audio devices 02ad and 02be that hold the
+# newer models' serial numbers); the file's number below 73, where 73-seat-late.rules applies uaccess.
+tagged=1
+for id in 02ae 02bf 02ad 02be; do
+	root "[ \"\$(grep -c 'ATTR{idVendor}==\"045e\", ATTR{idProduct}==\"$id\", TAG+=\"uaccess\"' $RULE)\" = 1 ]" || tagged=0
+done
+if [ "$tagged" = 1 ] && [ "$(basename "$RULE" | cut -c1-2)" -lt 73 ]; then
+	pass "udev rule" "$RULE: 045e:02ae, 02bf, 02ad and 02be tagged uaccess"
+else fail "udev rule" "$RULE missing, or it does not tag each of 045e:02ae, 02bf, 02ad and 02be with uaccess once"; fi
 
 if root "grep -q 'License: GPL-2+' /usr/share/doc/arsandbox-tc/copyright && grep -q 'License: GPL-3+' /usr/share/doc/arsandbox-tc/copyright \
-	&& [ -f /usr/share/common-licenses/GPL-2 ] && [ -f /usr/share/common-licenses/GPL-3 ]"; then
-	pass copyright "/usr/share/doc/arsandbox-tc/copyright: GPL-2+ (source), GPL-3+ (program); both texts in /usr/share/common-licenses"
-else fail copyright "/usr/share/doc/arsandbox-tc/copyright missing, or it does not name GPL-2+ and GPL-3+"; fi
+	&& [ -f /usr/share/common-licenses/GPL-2 ] && [ -f /usr/share/common-licenses/GPL-3 ] \
+	&& zgrep -q 'Used by:' /usr/share/doc/arsandbox-tc/THIRD-PARTY.txt.gz"; then
+	pass copyright "/usr/share/doc/arsandbox-tc/copyright: GPL-2+ (source), GPL-3+ (program); both texts in /usr/share/common-licenses; libraries' licences in THIRD-PARTY.txt.gz"
+else fail copyright "/usr/share/doc/arsandbox-tc/copyright missing or not naming GPL-2+ and GPL-3+, or THIRD-PARTY.txt.gz missing"; fi
 
 # --- 3. validators, installed only now so they cannot stand in for a missing dependency ---
 if ! root "export DEBIAN_FRONTEND=noninteractive; apt-get install -y --no-install-recommends desktop-file-utils appstream" \

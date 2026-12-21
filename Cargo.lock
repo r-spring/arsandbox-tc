@@ -101,7 +101,6 @@ name = "arsandbox-tc"
 version = "0.1.0"
 dependencies = [
  "egui",
- "egui-winit",
  "egui_glow",
  "glow 0.17.0",
  "glutin",
