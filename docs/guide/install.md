@@ -4,8 +4,9 @@ guide"), settle each VERIFY marker (fix the sentence, then delete the marker), a
 comments do not show on the page. -->
 
 > **Not tried yet.** No step on this page has yet been carried out on a clean system, on Windows or on Linux. The
-> words on buttons and in warnings are written from what Windows and Linux usually show, and may differ. This
-> preview does not draw the sandbox yet.
+> words on buttons and in warnings are written from what Windows and Linux usually show, and may differ. The sandbox
+> has been verified on Linux software rendering (Mesa llvmpipe, G1 exact match) and AMD Radeon 660M (synthetic scenes),
+> but has not yet been tested on a live Kinect v1, a physical projector, NVIDIA/Intel GPUs, or Windows.
 
 # AR Sandbox TC: download and install
 
@@ -229,7 +230,10 @@ file you downloaded, what you clicked and what happened. A photo of the screen h
 
 ## Credit and licence
 
-AR Sandbox TC is a new version of the AR Sandbox by Oliver Kreylos (UC Davis): <https://github.com/vrui-vr/arsandbox>.
+AR Sandbox TC is a Rust rewrite of the AR Sandbox (SARndbox) by Dr. Oliver Kreylos (UC Davis):
+<https://github.com/vrui-vr/arsandbox>, originally built on his Vrui VR Toolkit:
+<https://github.com/vrui-vr/vrui> (project pages: <https://web.cs.ucdavis.edu/~okreylos/ResDev/SARndbox/> and
+<https://web.cs.ucdavis.edu/~okreylos/ResDev/Vrui/>).
 It is free software. Its source code is under the GNU General Public License, version 2 or later, and the program
 files on this page are under version 3 of that licence; the source code is attached to this release under **Source
 code**. The Windows installer is made with Inno Setup by Jordan Russell and Martijn Laan.
