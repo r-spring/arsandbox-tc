@@ -12,7 +12,7 @@ up to eight **animation layers** moving over the sand. The sandbox comes with 14
 
 ## The look editor
 
-Press `E` while the sandbox runs (or start it with `arsandbox-tc --editor`). Every change shows on the sand at once.
+Press `E` or the middle mouse button (`MouseMiddle`) while the sandbox runs (or start it with `arsandbox-tc --editor`). Pressing it again hides the editor. Every change shows on the sand at once.
 When the sandbox fills the only screen, the editor opens on top of the sand picture: drag it by its title, fold it
 with the arrow, close it with the cross. With a second screen (or a sandbox started with `--window`) it opens in a
 window of its own, as tall as what it shows. Close it when you are done; the sandbox keeps running.
@@ -25,7 +25,7 @@ window of its own, as tall as what it shows. Close it when you are done; the san
 - **Contour lines**: on or off, and how far apart.
 - **Water**: its colour, the colour of its glints, and how deep water must be to hide the sand. The editor lists the
   water keys: `1` rain everywhere and `2` drain, `R` rain and `F` dry under the mouse, all while held.
-- **Sculpting**: hold the left mouse button over the sand to raise it, the right button to dig. Undo the sculpting
+- **Sculpting**: hold the left mouse button over the sand to raise it, the right button to dig (both can be rebound in **Controls**). Undo the sculpting
   smooths it all away. The sculpted sand is shown, rained on and animated like real sand, on a camera too; it is not
   kept when the sandbox stops.
 - **Animation layers**: add a layer, choose its animation, and set:
@@ -36,6 +36,18 @@ window of its own, as tall as what it shows. Close it when you are done; the san
   - **Only between**: shows the layer only where the sand is between two heights, for example only in the valleys.
 
   Layers are drawn in list order; Up and Down change it. Water and contour lines always stay on top.
+- **Controls**: bind keyboard keys, mouse buttons (`MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack`,
+  `MouseForward`, `MouseN`) and USB game controllers or arcade button encoders (`Pad button 1`, `Pad left`,
+  `Pad hat up`, `Pad axis 5+`) to every action — each action takes a comma-separated list of inputs. Click **Add** and
+  press the key, mouse button (over the sand), or controller button to bind it; click **×** to remove one (the last
+  binding for an action cannot be removed so you can never lock yourself out). Binding an input already used by another
+  action moves it over, unless it was that action's only binding. Click **Save controls** to write your bindings to
+  `sandbox.toml` (keeping the previous file as `.bak-<date>-<time>`), or **Default controls** to restore the defaults.
+  All bindings work on Linux (`/dev/input/js*`) and Windows (`winmm` `joyGetPosEx`) with no extra drivers or daemons.
+
+Default control settings: `keyRain = "1"`, `keyDrain = "2"`, `keyRainAtPointer = "R"`, `keyDryAtPointer = "F"`,
+`keyPreviousColorMap = "3"`, `keyNextColorMap = "4"`, `keyPreviousWorld = "PageUp"`, `keyNextWorld = "PageDown"`,
+`keyEditor = "E, MouseMiddle"`, `keyRaiseSand = "MouseLeft"`, `keyDigSand = "MouseRight"`, and `keyQuit = "Escape"`.
 
 ## Where the files are
 

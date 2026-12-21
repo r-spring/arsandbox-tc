@@ -115,11 +115,21 @@ Stack up to **8 layers** simultaneously per world, reorder them at will, mask ea
 
 ### Live Look Editor (`egui`)
 
-Press **`E`** while running (or launch with `--editor`) to tweak every visual live:
+Press **`E`** or **middle-click** (`MouseMiddle`) while running (or launch with `--editor`) to toggle the editor and tweak every visual live:
 
 - **Single-screen mode:** opens as a compact, draggable, collapsible overlay directly on top of the fullscreen sandbox.
 - **Dual-screen or `--window` mode:** opens in its own dedicated, content-sized window so visitors only see the sand.
-- Real-time controls for **Worlds** (switch, name, label, save custom TOML), **Sand Colors** (pick `.cpt` or edit individual height/color stops), **Contour Lines** (toggle & spacing), **Water** (color, glint reflection color, opacity), **Sculpting** (smooth undo), and **Animation Layers** (add/remove/reorder, blend mode, opacity, speed, elevation band, reload custom shaders).
+- Real-time controls for **Worlds** (switch, name, label, save custom TOML), **Sand Colors** (pick `.cpt` or edit individual height/color stops), **Contour Lines** (toggle & spacing), **Water** (color, glint reflection color, opacity), **Sculpting** (smooth undo), **Animation Layers** (add/remove/reorder, blend mode, opacity, speed, elevation band, reload custom shaders), and **Controls** (see below).
+
+### Controls Editor & Gamepad / Arcade Controller Support
+
+Rebind **every** sandbox action (`keyRain`, `keyDrain`, `keyRainAtPointer`, `keyDryAtPointer`, `keyPreviousColorMap`, `keyNextColorMap`, `keyPreviousWorld`, `keyNextWorld`, `keyEditor`, `keyRaiseSand`, `keyDigSand`, `keyQuit`) to a comma-separated list of:
+
+- **Keyboard keys**
+- **Mouse buttons** (`MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack`, `MouseForward`, `MouseN`)
+- **USB game controllers & arcade button encoders** (`Pad button 1`, `Pad left`, `Pad hat up`, `Pad axis 5+`, etc.)
+
+Built directly on each OS's plain joystick API (**Linux `/dev/input/js*`**, **Windows `winmm` `joyGetPosEx`**) with **zero extra crate dependencies** and no Python background daemon. In the editor's **Controls** section: click **Add** and press any key, mouse button (over the sand), or controller button; click **×** to remove a binding (never the last one, so you can't lock yourself out); conflicting inputs move cleanly from their previous action unless it was that action's only binding; **Save controls** writes `sandbox.toml` while keeping a dated `.bak-<date>-<time>` backup; **Default controls** restores defaults. *(Note: the Windows `winmm` path still awaits its first Windows build/hardware check.)*
 
 ### Interactive Mouse Sand Sculpting
 
@@ -164,7 +174,7 @@ These features from the C++ fork are planned in [docs/scopes/09-fork-features.md
 - **The Abyss game** (whale, squids, fish, turtle, gulls) with **original open-licensed TC creature art**
 - **Hand & fist gesture detection** (open-hand rain, fist-bump shockwaves, hearts celebration)
 - **Easter eggs** (Volcano, TwinPeaks, Lagoon, Flat, DeepDig triggers & payoffs)
-- **Exhibit automation:** world auto-cycle, playlists, and built-in game-controller / arcade button support
+- **Exhibit automation:** world auto-cycle, playlists, and arcade stick whale steering (once the abyss game lands)
 
 ---
 
@@ -180,7 +190,7 @@ These features from the C++ fork are planned in [docs/scopes/09-fork-features.md
 | Send a command to the running sandbox | `arsandbox-tc --send "world coral-lagoon"` |
 | List all CLI options | `arsandbox-tc --help` |
 
-**Default controls:** `1` rain everywhere · `2` drain everywhere · `R` rain at pointer · `F` dry at pointer · `3`/`4` previous/next color map · `PageUp`/`PageDown` previous/next world · `E` toggle Look Editor · `Left click` raise sand · `Right click` dig sand · `Esc` quit.
+**Default controls:** `1` rain everywhere · `2` drain everywhere · `R` rain at pointer · `F` dry at pointer · `3`/`4` previous/next color map · `PageUp`/`PageDown` previous/next world · `E` or `MouseMiddle` toggle Look Editor · `MouseLeft` raise sand · `MouseRight` dig sand · `Esc` quit. (All rebindable to keys, mouse buttons, or USB gamepad / arcade buttons in the Look Editor's **Controls** section.)
 
 ---
 

@@ -12,7 +12,8 @@ It runs natively on **Windows 10/11 & Linux** from a single Rust codebase with *
 - **Realistic shallow-water physics:** 2nd-order Kurganov–Petrova RK2 GPU fluid solver (`WaterTable2` port, OpenGL core GLSL), amortized CFL stepping, **closed edge walls** by default (holding closed-box volume within **−0.0020%** over 1,000 sub-steps; `--cpp-edge-walls` preserves legacy C++ edges for comparison), global/local rain & drain, and animated surface water shading.
 - **14 curated Worlds & 20 color maps (`.cpt`):** Switch live with `PageUp`/`PageDown` (worlds) or `3`/`4` (color maps), via `sandbox.toml`, or over the control port.
 - **12 organic GPU animation layers:** `AuroraCrown`, `ContourFlow`, `EmberStorm`, `FlowNoise`, `GalaxyBasin`, `Hearts`, `MercuryFlow`, `OrbitTrap`, `Popcorn`, `StormLattice`, `VoidPortal`, and `WarpMarble` — terrain- and water-aware GLSL 3.30 shaders stackable up to **8 layers** with **7 blend modes** (`Add`, `Screen`, `Mix`, `Multiply`, `Portal`, `SoftLight`, `Warp`), opacity, speed, elevation masks, and hot-reload for custom user shaders.
-- **Live Look Editor (`egui`):** Press `E` (or `--editor`) for an overlay on single-screen setups or a dedicated window on dual-screen setups — edit worlds, sand color stops, contours, water styling, and animation layers in real time ([docs/guide/worlds-and-editor.md](docs/guide/worlds-and-editor.md)).
+- **Controls editor & gamepad / arcade controller support:** Every action (`keyRain`, `keyDrain`, `keyRainAtPointer`, `keyDryAtPointer`, `keyPreviousColorMap`, `keyNextColorMap`, `keyPreviousWorld`, `keyNextWorld`, `keyEditor`, `keyRaiseSand`, `keyDigSand`, `keyQuit`) accepts a list of keyboard keys, mouse buttons (`MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack`, `MouseForward`, `MouseN`), and USB game controllers or arcade button encoders (`Pad button 1`, `Pad left`, `Pad hat up`, `Pad axis 5+`) via Linux `/dev/input/js*` and Windows `winmm` (`joyGetPosEx`) with zero extra crates. Rebind live in the Look Editor (`Add`, `×`, conflict-safe moves, `Save controls` with `.bak-<date>-<time>` backup, `Default controls`).
+- **Live Look Editor (`egui`):** Press `E` or middle-click (or `--editor`) to toggle an overlay on single-screen setups or a dedicated window on dual-screen setups — edit worlds, sand color stops, contours, water styling, animation layers, and controls in real time ([docs/guide/worlds-and-editor.md](docs/guide/worlds-and-editor.md)).
 - **Interactive mouse sand sculpting:** Hold left-click to raise sand and right-click to dig, with smooth undo in the editor.
 - **Built-in GUI setup & calibration wizard (`--setup`):** Three-step `egui` workflow for projector screen selection, box corner fitting (`BoxLayout.txt`), and two-height disc projector calibration (`ProjectorMatrix.dat`), with lens-distortion resampling.
 - **TCP control port, TOML config & diagnostics:** Localhost-only control port (`127.0.0.1:7263`, `--send`), validated `sandbox.toml` config, rotating `arsandbox-tc.log`, cross-platform screen keep-awake, single-instance lock, and `arsandbox-tc camera` diagnostics.
@@ -21,7 +22,7 @@ It runs natively on **Windows 10/11 & Linux** from a single Rust codebase with *
 
 - **Verified on Linux software rendering** (Mesa 25.0.7 llvmpipe, OpenGL 4.5 core, Xvfb, sRGB off): **19 of 19** G1 comparisons match the C++ reference build bit for bit, and the closed-wall water volume test passes at **−0.0020%** ([docs/results/](docs/results/)).
 - **Not tested yet on real hardware:** live Kinect v1, a projector, discrete graphics cards (NVIDIA/AMD/Intel), Windows 10/11 runtime, the Windows installer / WinUSB driver step, and clean-VM `.deb` install walkthroughs. Treat this release as a preview.
-- **Roadmap (Scope 9, not yet ported):** reaction-diffusion, crust, slime (Physarum), the abyss game with original TC creature art, hand/fist gesture detection & open-hand rain, easter eggs, world auto-cycle/playlists, and built-in arcade button controller support ([docs/scopes/09-fork-features.md](docs/scopes/09-fork-features.md)).
+- **Roadmap (Scope 9, not yet ported):** reaction-diffusion, crust, slime (Physarum), the abyss game with original TC creature art, hand/fist gesture detection & open-hand rain, easter eggs, world auto-cycle/playlists, and arcade whale-steering integration ([docs/scopes/09-fork-features.md](docs/scopes/09-fork-features.md)).
 
 ## Use
 
@@ -34,8 +35,8 @@ It runs natively on **Windows 10/11 & Linux** from a single Rust codebase with *
 | `arsandbox-tc --source synthetic:maui` | Run a built-in landscape without a camera. Add `--window 1280x800` for a window and `--editor` for the look editor. |
 | `arsandbox-tc --help` | Every command-line option. |
 
-**Keys:** `1` rain everywhere and `2` drain (held) · `R` rain and `F` dry under the mouse pointer (held) · `3` and `4` step through the 20 colour maps · `PageUp` and `PageDown` step through the 14 worlds · `E` toggles the look editor · `Esc` quits.
-**Mouse:** left button raises the sand under the pointer, right button digs it (held).
+**Keys:** `1` rain everywhere and `2` drain (held) · `R` rain and `F` dry under the mouse pointer (held) · `3` and `4` step through the 20 colour maps · `PageUp` and `PageDown` step through the 14 worlds · `E` or middle-click toggles the look editor · `Esc` quits.
+**Mouse & controllers:** left button raises the sand under the pointer, right button digs it (held); every action can be bound to keyboard keys, mouse buttons, or USB gamepad / arcade buttons in the editor's **Controls** section.
 
 Settings live in `sandbox.toml` in `~/.config/arsandbox` (Linux) or `%APPDATA%\arsandbox` (Windows); every setting is optional and keeps its default if omitted. The log, `arsandbox-tc.log`, is in the same folder.
 
