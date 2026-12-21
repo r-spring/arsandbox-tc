@@ -255,7 +255,8 @@ pub fn send(port: u16, line: &str) -> Result<String, String> {
         return Err("Give one command, on one line.".into());
     }
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).map_err(|e| match e.kind() {
+    // Windows retries a refused loopback connect for about 2 s before saying so; a shorter limit reads as a timeout.
+    let stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).map_err(|e| match e.kind() {
         io::ErrorKind::ConnectionRefused => format!("The sandbox is not running (nothing listens on 127.0.0.1:{port})."),
         _ => format!("The sandbox cannot be reached on 127.0.0.1:{port}: {e}"),
     })?;
@@ -395,7 +396,8 @@ mod tests {
         let e = ControlPort::start(first.port()).err().unwrap();
         assert!(e.starts_with("The sandbox is already running"), "{e}");
         let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
-        assert!(send(free, "ping").unwrap_err().starts_with("The sandbox is not running"));
+        let e = send(free, "ping").unwrap_err();
+        assert!(e.starts_with("The sandbox is not running"), "{e}");
         assert_eq!(send(first.port(), "ping\nquit"), Err("Give one command, on one line.".into()));
     }
 }
