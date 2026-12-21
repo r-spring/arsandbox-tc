@@ -29,13 +29,15 @@ jobs:
           git diff --exit-code packaging/THIRD-PARTY.txt \
             || { echo "::error::packaging/THIRD-PARTY.txt is out of date: run packaging/third-party.sh and commit it"; exit 1; }
 
-      - name: Build the .debs (Debian 13; Ubuntu 24.04 and Mint 22)
-        run: packaging/build-deb.sh debian13 ubuntu24.04
+      - name: Build the .debs (Debian 13 & 12; Ubuntu 24.04/Mint 22 & Ubuntu 22.04/Mint 21)
+        run: packaging/build-deb.sh debian13 debian12 ubuntu24.04 ubuntu22.04
 
       - name: Install test of each .deb in a clean container
         run: |
           packaging/test-deb.sh dist/arsandbox-tc-*-debian13.deb debian:trixie
+          packaging/test-deb.sh dist/arsandbox-tc-*-debian12.deb debian:bookworm
           packaging/test-deb.sh dist/arsandbox-tc-*-mint22-ubuntu24.04.deb ubuntu:24.04
+          packaging/test-deb.sh dist/arsandbox-tc-*-mint21-ubuntu22.04.deb ubuntu:22.04
 
       - uses: actions/upload-artifact@v4
         with:

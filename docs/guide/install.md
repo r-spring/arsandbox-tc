@@ -33,9 +33,10 @@ It installs next to the older AR Sandbox for Linux (the `arsandbox` package) and
 |---|---|
 | Windows 10 or Windows 11 | `arsandbox-tc-<version>-windows-setup.exe` |
 | Windows, but you are not allowed to install programs | `arsandbox-tc-<version>-windows-x64.zip` |
-| Linux Mint 22, 22.1, 22.2 or 22.3 | `arsandbox-tc-<version>-mint22-ubuntu24.04.deb` |
-| Ubuntu 24.04 | `arsandbox-tc-<version>-mint22-ubuntu24.04.deb` |
-| Debian 13 ("trixie") | `arsandbox-tc-<version>-debian13.deb` |
+| Linux Mint 22, 22.1, 22.2 or 22.3 / Ubuntu 24.04 | `arsandbox-tc-<version>-mint22-ubuntu24.04.deb` |
+| Linux Mint 21, 21.1, 21.2 or 21.3 / Ubuntu 22.04 | `arsandbox-tc-<version>-mint21-ubuntu22.04.deb` |
+| Debian 13 ("trixie") / LMDE 7 | `arsandbox-tc-<version>-debian13.deb` |
+| Debian 12 ("bookworm") / LMDE 6 | `arsandbox-tc-<version>-debian12.deb` |
 
 Not sure what your system is?
 
@@ -183,7 +184,7 @@ Do the set-up once before the first start. The sandbox then fills the projector'
 3. Install it the same way as the first time. On Windows the installer replaces the old version; the camera step does
    not need doing again. On Linux Mint and Debian the button has the same name as the first time.
    On Ubuntu, App Center cannot update it. Open the terminal instead (press the key with the Windows logo on it, type
-   `terminal`, press Enter), type `sudo apt install ~/Downloads/arsandbox-tc-<version>-mint22-ubuntu24.04.deb` with the
+   `terminal`, press Enter), type `sudo apt install ~/Downloads/arsandbox-tc-<version>-mint22-ubuntu24.04.deb` (or `mint21-ubuntu22.04.deb` on Ubuntu 22.04) with the
    new file's version, press Enter, then type your password and press Enter (nothing appears while you type it). When
    it asks `Do you want to continue? [Y/n]`, type `y` and press Enter.
 

@@ -3,21 +3,23 @@
 # build-deb.sh: build the arsandbox-tc .deb in a clean container per system family, so the program is
 # compiled against the libraries of the system it is for.
 #
-# Usage:  packaging/build-deb.sh [debian13] [ubuntu24.04]    (default: both)
-# Output: dist/arsandbox-tc-<version>-<label>.deb (label: debian13, mint22-ubuntu24.04)
+# Usage:  packaging/build-deb.sh [debian13] [debian12] [ubuntu24.04] [ubuntu22.04]    (default: all)
+# Output: dist/arsandbox-tc-<version>-<label>.deb (label: debian13, debian12, mint22-ubuntu24.04, mint21-ubuntu22.04)
 # Needs:  docker, network (base image, Rust toolchain, crates). Each build starts from the bare base image
 #         and leaves no container, image or build cache behind (docker run --rm, no docker build).
 ###############################################################################
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-[ $# -gt 0 ] || set -- debian13 ubuntu24.04
+[ $# -gt 0 ] || set -- debian13 debian12 ubuntu24.04 ubuntu22.04
 
 # Family: base image, and the label in the file name (the systems its users will recognise).
 family_of() {
 	case "$1" in
 		debian13) echo debian:trixie debian13 ;;
+		debian12) echo debian:bookworm debian12 ;;
 		ubuntu24.04) echo ubuntu:24.04 mint22-ubuntu24.04 ;;
-		*) echo "build-deb: unknown system family '$1' (known: debian13 ubuntu24.04)" >&2; return 1 ;;
+		ubuntu22.04) echo ubuntu:22.04 mint21-ubuntu22.04 ;;
+		*) echo "build-deb: unknown system family '$1' (known: debian13 debian12 ubuntu24.04 ubuntu22.04)" >&2; return 1 ;;
 	esac
 }
 
