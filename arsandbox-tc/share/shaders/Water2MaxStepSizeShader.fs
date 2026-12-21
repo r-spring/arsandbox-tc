@@ -1,7 +1,7 @@
 /***********************************************************************
 Water2MaxStepSizeShader - Shader to compute the maximum step size for a
 subsequent Runge-Kutta integration step by reducing the maximum step
-size texture.
+size texture (8x8 tile reduction per pass; pass 0 reads derivative.a).
 Copyright (c) 2012 Oliver Kreylos
 Upgraded to GLSL 3.30 core for AR Sandbox TC, 2026.
 
@@ -22,25 +22,52 @@ with the Augmented Reality Sandbox; if not, write to the Free Software
 Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 ***********************************************************************/
 
-uniform vec2 fullTextureSize;
+#ifndef FROM_DERIVATIVE
+#define FROM_DERIVATIVE 0
+#endif
+
+uniform ivec2 maxCoord;
 uniform sampler2DRect maxStepSizeSampler;
 
 out vec4 fragColor;
 
+float sampleStep(ivec2 c)
+	{
+#if FROM_DERIVATIVE
+	return texelFetch(maxStepSizeSampler,c).a;
+#else
+	return texelFetch(maxStepSizeSampler,c).r;
+#endif
+	}
+
 void main()
 	{
-	/* Calculate the base position of a 2x2 tile of pixels: */
-	vec2 frag=gl_FragCoord.xy*2.0-vec2(0.5,0.5);
-	
-	/* Accumulate the minimum value of the 2x2 tile: */
-	float maxStepSize=texture(maxStepSizeSampler,frag).r;
-	if(frag.x<fullTextureSize.x)
-		maxStepSize=min(maxStepSize,texture(maxStepSizeSampler,vec2(frag.x+1.0,frag.y)).r);
-	if(frag.y<fullTextureSize.y)
-		maxStepSize=min(maxStepSize,texture(maxStepSizeSampler,vec2(frag.x,frag.y+1.0)).r);
-	if(frag.x<fullTextureSize.x&&frag.y<fullTextureSize.y)
-		maxStepSize=min(maxStepSize,texture(maxStepSizeSampler,vec2(frag.x+1.0,frag.y+1.0)).r);
-	
-	/* Assign the maximum of the 2x2 tile to the result frame buffer: */
+	/* Calculate the base position of an 8x8 tile of pixels: */
+	ivec2 base=ivec2(gl_FragCoord.xy)*8;
+
+	/* Accumulate the minimum value of the 8x8 tile: */
+	float maxStepSize=1.0e30;
+	if(base.x+7<=maxCoord.x&&base.y+7<=maxCoord.y)
+		{
+		for(int dy=0;dy<8;++dy)
+			{
+			int y=base.y+dy;
+			float r0=min(min(sampleStep(ivec2(base.x,y)),sampleStep(ivec2(base.x+1,y))),
+			             min(sampleStep(ivec2(base.x+2,y)),sampleStep(ivec2(base.x+3,y))));
+			float r1=min(min(sampleStep(ivec2(base.x+4,y)),sampleStep(ivec2(base.x+5,y))),
+			             min(sampleStep(ivec2(base.x+6,y)),sampleStep(ivec2(base.x+7,y))));
+			maxStepSize=min(maxStepSize,min(r0,r1));
+			}
+		}
+	else
+		{
+		for(int dy=0;dy<8;++dy)
+			{
+			int y=min(base.y+dy,maxCoord.y);
+			for(int dx=0;dx<8;++dx)
+				maxStepSize=min(maxStepSize,sampleStep(ivec2(min(base.x+dx,maxCoord.x),y)));
+			}
+		}
+
 	fragColor=vec4(maxStepSize,0.0,0.0,0.0);
 	}
