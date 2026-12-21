@@ -1,0 +1,11 @@
+# Converted from the fork's bin/ world script for lava-world.
+# In the C++ fork this world also has crust, reaction-diffusion, wave bursts, which AR Sandbox TC does not have yet.
+label = "Lava World"
+heightColorMap = "VolcanicInferno.cpt"
+useContourLines = false
+waterColor = [0.43, 0.0, 0.0]
+waterReflectionColor = [0.35, 0.83, 1.0]
+waterSpeed = 0.95
+waterAttenuation = 0.9
+evaporationRate = -0.2
+rainStrength = 0.24

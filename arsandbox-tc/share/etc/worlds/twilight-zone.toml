@@ -1,0 +1,12 @@
+# Converted from the fork's bin/ world script for twilight-zone.
+# In the C++ fork this world also has reaction-diffusion, the abyss creatures, which AR Sandbox TC does not have yet.
+label = "Twilight Zone"
+heightColorMap = "TwilightZone.cpt"
+useContourLines = true
+contourLineSpacing = 5.0
+waterColor = [0.18, 0.0, 0.45]
+waterReflectionColor = [0.94, 0.35, 0.81]
+waterSpeed = 0.5
+waterAttenuation = 0.95
+evaporationRate = -0.06
+rainStrength = 0.05

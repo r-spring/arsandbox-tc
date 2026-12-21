@@ -12,7 +12,7 @@ and the water's colour on the surface.
   `runSimulationStep` loop).
 - Shaders, from `share/Shaders/`: `Water2BathymetryUpdateShader.fs`, `Water2SlopeAndFluxAndDerivativeShader.fs`,
   `Water2MaxStepSizeShader.fs`, `Water2EulerStepShader.fs`, `Water2RungeKuttaStepShader.fs`, `Water2BoundaryShader.fs`,
-  `Water2WaterAddShader` (.vs/.fs), `Water2WaterUpdateShader.fs`, `Water2WaterAdaptShader.fs`, and
+  `Water2WaterAddShader` (.vs/.fs), `Water2WaterUpdateShader.fs`, and
   `SurfaceAddWaterColor.fs`.
 
 ## In scope

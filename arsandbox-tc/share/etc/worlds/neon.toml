@@ -1,0 +1,12 @@
+# Converted from the fork's bin/ world script for neon.
+# In the C++ fork this world also has reaction-diffusion, which AR Sandbox TC does not have yet.
+label = "Neon"
+heightColorMap = "NeonRainbow.cpt"
+useContourLines = true
+contourLineSpacing = 5.0
+waterColor = [0.35, 0.0, 0.86]
+waterReflectionColor = [1.0, 1.0, 0.35]
+waterSpeed = 1.45
+waterAttenuation = 0.93
+evaporationRate = -0.1
+rainStrength = 0.14

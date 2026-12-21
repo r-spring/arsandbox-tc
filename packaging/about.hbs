@@ -1,0 +1,16 @@
+AR Sandbox TC is built with the libraries below. Each section is one licence text, with the libraries that use
+it. AR Sandbox TC itself is under the GPL (see COPYING).
+
+Made by packaging/third-party.sh; do not edit by hand.
+{{#each licenses}}
+
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

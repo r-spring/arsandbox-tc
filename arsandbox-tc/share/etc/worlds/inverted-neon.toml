@@ -1,0 +1,12 @@
+# Converted from the fork's bin/ world script for inverted-neon.
+# In the C++ fork this world also has reaction-diffusion, which AR Sandbox TC does not have yet.
+label = "Inverted Neon"
+heightColorMap = "InvertedNeon.cpt"
+useContourLines = true
+contourLineSpacing = 5.0
+waterColor = [0.24, 0.0, 0.51]
+waterReflectionColor = [1.0, 0.94, 0.35]
+waterSpeed = 1.4
+waterAttenuation = 0.93
+evaporationRate = -0.12
+rainStrength = 0.12

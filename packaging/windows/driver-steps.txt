@@ -1,0 +1,19 @@
+ONE MORE STEP FOR THE KINECT CAMERA
+
+AR Sandbox TC is installed. Before it can use a Kinect camera, Windows has to be told once to use its own driver "WinUsb Device" for the camera. If you have no Kinect, or you only want to try the program, skip this and click Next.
+
+Do this once, with the Kinect plugged in (its power adapter in the wall socket, its USB plug in this PC):
+
+1. Right-click the Start button, then click "Device Manager".
+2. Find "Xbox NUI Camera". It can be under "Other devices", "Kinect for Windows" or "Universal Serial Bus devices". Click the small arrow in front of each to open it. Choose the camera only: "Xbox NUI Motor" and "Xbox NUI Audio" stay as they are.
+3. Right-click "Xbox NUI Camera" and click "Update driver".
+4. Click "Browse my computer for drivers".
+5. Click "Let me pick from a list of available drivers on my computer".
+6. If a list of device types appears, click "Universal Serial Bus devices", then "Next". If instead a short list appears with a tick in "Show compatible hardware", click the tick to remove it.
+7. On the left, click "WinUsb Device". On the right, click "WinUsb Device". Click "Next".
+8. A warning says Windows cannot confirm the driver is right for the device. Click "Yes".
+9. Windows says it has updated the driver. Click "Close".
+
+You can also do this later: the install guide on the page you downloaded AR Sandbox TC from has the same steps.
+
+Removing AR Sandbox TC later leaves this setting as it is.

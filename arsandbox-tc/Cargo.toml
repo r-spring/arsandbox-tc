@@ -1,0 +1,28 @@
+[package]
+name = "arsandbox-tc"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+publish = false
+description = "AR Sandbox TC: the Augmented Reality Sandbox in Rust"
+
+[dependencies]
+winit = "0.30"
+glutin = "0.32"
+glutin-winit = "0.5"
+glow = "0.17"
+raw-window-handle = "0.6"
+libusb1-sys = { version = "0.7", features = ["vendored"] }
+nalgebra = "0.35"
+egui = { version = "0.38", features = ["default_fonts"] }
+egui_glow = { version = "0.38", features = ["winit"] }
+toml = "1"
+serde = { version = "1", features = ["derive"] }
+png = "0.18"
+
+# Keeping the screen on (platform.rs): the ScreenSaver Inhibit over D-Bus on Linux, SetThreadExecutionState on Windows.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Power", "Win32_System_Console", "Win32_Media_Multimedia"] }

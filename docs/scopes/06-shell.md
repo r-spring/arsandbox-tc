@@ -66,7 +66,8 @@ can be changed in the settings file.
 - Command words and arguments are today's, for the commands whose features exist in this version: `waterSpeed`,
   `waterMaxSteps`, `waterAttenuation`, `rainStrength`, `evaporationRate`, `snowLine`, `snowMelt`, `addWater`,
   `addWaterGentle`, `waterClear`, `colorMap`, `heightMapPlane`, `useContourLines`, `contourLineSpacing`, `ping`.
-  Plus `get <setting>`, `set <setting> <value>` and `screenshot <file>`.
+  Plus `get <setting>`, `set <setting> <value>` and `screenshot <file>`. `<file>` is a file name only: the picture
+  goes in the `screenshots` folder next to `sandbox.toml`, so the port cannot write anywhere else.
 - A command for a feature not yet in TC answers `error not in this version`; an unknown word answers
   `error unknown command`. World scripts written for the C++ program can then be pointed at TC later without
   silent failures.

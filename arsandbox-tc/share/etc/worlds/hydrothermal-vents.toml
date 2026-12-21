@@ -1,0 +1,12 @@
+# Converted from the fork's bin/ world script for hydrothermal-vents.
+# In the C++ fork this world also has crust, reaction-diffusion, which AR Sandbox TC does not have yet.
+label = "Hydrothermal Vents"
+heightColorMap = "HydrothermalVents.cpt"
+useContourLines = true
+contourLineSpacing = 5.0
+waterColor = [0.47, 0.0, 0.04]
+waterReflectionColor = [0.35, 0.91, 0.81]
+waterSpeed = 0.8
+waterAttenuation = 0.93
+evaporationRate = -0.14
+rainStrength = 0.09

@@ -13,7 +13,8 @@ File names in these scopes that are not in this folder (source files such as `Sa
 are files of the C++ fork, https://github.com/r-spring/arsandbox. `01-inventory.md`, `02-windows-landscape.md`,
 `03-review.md` and the "December plan" (`WINDOWS-REWRITE-PLAN.md`) are in the fork's `docs/rewrite/`.
 
-Status: scopes approved by the owner on 2026-12-20. Nothing is built yet.
+Status: scopes 1 to 8 approved by the owner on 2026-12-20; their code is on the branch, G1 passed on Linux, G2 to G4
+still open. Scope 9 (the fork features) written 2026-12-21, waiting for the owner.
 
 ## Decided
 
@@ -28,6 +29,13 @@ Status: scopes approved by the owner on 2026-12-20. Nothing is built yet.
 | TC lives in a new repository of its own | owner, 2026-12-20 |
 | One named Windows PC, with an NVIDIA card, is the Windows test PC | owner, 2026-12-20 |
 | The repository is `r-spring/arsandbox-tc`, public | owner, 2026-12-20 |
+| Water edge walls are closed: no water crosses the box edge, so TC's water differs from the C++ program's near the edge (`--cpp-edge-walls` keeps the C++ edges for the comparisons) | owner, 2026-12-20 |
+| Worlds next, before a scope for the fork features, with a look editor (colours, animation and fractal layers) in a window of its own | owner, 2026-12-20 |
+| The fork's abyss sprite art is dropped; TC makes creature art of its own | owner, 2026-12-21 |
+| Only open hands make rain; closed fists only make gestures | owner, 2026-12-21 |
+| The easter eggs are in scope 9 | owner, 2026-12-21 |
+| Mouse sculpting is back: left button raises, right digs | owner, 2026-12-21 |
+| The sandbox fills its screen; the look editor sits on top of it when there is one screen, sized to what it shows | owner, 2026-12-21 |
 
 ## What already exists, and what this replaces
 
@@ -98,6 +106,7 @@ These are my calls unless the table above says the owner decided them. Each is o
 | 6 | Program shell | Window, start-up, settings, keys, control port, logging | | `06-shell.md` |
 | 7 | Packaging | Linux package, Windows installer, automatic builds, guide | 1, 5, 6 | `07-packaging.md` |
 | 8 | Verification | Reference data from the C++ program, gates, rig and Windows checks | see below | `08-verification.md` |
+| 9 | Fork features | Overlays, colour cycling, world label, abyss game, hands, easter eggs, auto-cycle and arcade buttons | 2, 3, 4, 6 | `09-fork-features.md` |
 
 The shell's bare form (a window, the frame loop, settings) needs nothing and comes first; parts 1 to 5 then plug
 into it, and its commands and settings grow with them. Verification runs both ways: its reference build, dump tools

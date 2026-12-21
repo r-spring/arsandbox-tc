@@ -1,0 +1,11 @@
+# Converted from the fork's bin/ world script for alien-toxic.
+# In the C++ fork this world also has slime (physarum), which AR Sandbox TC does not have yet.
+label = "Alien Toxic"
+heightColorMap = "AlienToxic.cpt"
+useContourLines = false
+waterColor = [0.24, 0.0, 0.43]
+waterReflectionColor = [0.91, 0.35, 1.0]
+waterSpeed = 1.35
+waterAttenuation = 0.93
+evaporationRate = -0.22
+rainStrength = 0.17

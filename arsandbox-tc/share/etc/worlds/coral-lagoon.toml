@@ -1,0 +1,12 @@
+# Converted from the fork's bin/ world script for coral-lagoon.
+# In the C++ fork this world also has slime (physarum), which AR Sandbox TC does not have yet.
+label = "Coral Lagoon"
+heightColorMap = "CoralLagoon.cpt"
+useContourLines = true
+contourLineSpacing = 4.0
+waterColor = [0.0, 0.27, 0.82]
+waterReflectionColor = [1.0, 0.5, 0.43]
+waterSpeed = 0.85
+waterAttenuation = 0.93
+evaporationRate = -0.04
+rainStrength = 0.11
