@@ -67,6 +67,7 @@ fn hill_elevation(x: i32, _y: i32) -> f64 {
     MID_LO + (LOW - MID_LO) * ((t - x_b) / (1.0 - x_b))
 }
 
+#[cfg(test)]
 fn inside_synthetic_box(x: i32, y: i32) -> bool {
     x >= 0 && x < W as i32 && y >= ACTIVE_Y0 && y < ACTIVE_Y0 + ACTIVE_H
 }
@@ -475,14 +476,51 @@ fn maui_rift(x: f64, y: f64, a: MauiPt, b: MauiPt, lambda: f64) -> f64 {
     d + lambda * along * (b.x - a.x).hypot(b.y - a.y)
 }
 
-fn maui_raw(x: f64, y: f64) -> f64 {
+struct MauiPts {
+    m: MauiPt,
+    sh: MauiPt,
+    sh_east: MauiPt,
+    sw: MauiPt,
+    sw_north: MauiPt,
+    rift_a: MauiPt,
+    rift_b: MauiPt,
+    trench1_a: MauiPt,
+    trench1_b: MauiPt,
+    trench2_a: MauiPt,
+    trench2_b: MauiPt,
+    caldera: MauiPt,
+    west_trench_a: MauiPt,
+    west_trench_b: MauiPt,
+}
+
+fn maui_pts() -> &'static MauiPts {
+    static PTS: OnceLock<MauiPts> = OnceLock::new();
+    PTS.get_or_init(|| MauiPts {
+        m: maui_cm(-156.496, 20.633),
+        sh: maui_cm(-156.253, 20.709),
+        sh_east: maui_cm(-156.135, 20.714),
+        sw: maui_cm(-156.592, 20.872),
+        sw_north: maui_cm(-156.566, 20.945),
+        rift_a: maui_cm(-156.420, 20.612),
+        rift_b: maui_cm(-156.012, 20.748),
+        trench1_a: maui_cm(-156.165, 20.722),
+        trench1_b: maui_cm(-156.150, 20.862),
+        trench2_a: maui_cm(-156.140, 20.700),
+        trench2_b: maui_cm(-156.128, 20.642),
+        caldera: maui_cm(-156.190, 20.713),
+        west_trench_a: maui_cm(-156.568, 20.886),
+        west_trench_b: maui_cm(-156.500, 20.889),
+    })
+}
+
+fn maui_raw(x: f64, y: f64, pts: &MauiPts) -> f64 {
     let d = maui_coast_distance(x + 0.7 * nat_fbm(x / 6.0, y / 6.0, 61), y + 0.7 * nat_fbm(x / 6.0 + 9.1, y / 6.0 + 3.7, 67));
     if d < 0.0 {
         let out = -d;
         let deep = smoother_step((0.6 * x + 0.8 * y + 18.0) / 45.0);
         let mut e = -(3.0 + 6.5 * deep) * smoother_step(out / (8.0 + 10.0 * deep));
         e += 0.3 * smoother_step(out / 5.0) * nat_fbm(x / 14.0, y / 14.0, 71);
-        let m = maui_cm(-156.496, 20.633);
+        let m = pts.m;
         let mr = (x - m.x).hypot(y - m.y);
         let ma = (y - m.y).atan2(x - m.x);
         let open = smoother_step(((ma - 0.8).cos() - 0.35) / 0.4);
@@ -490,32 +528,27 @@ fn maui_raw(x: f64, y: f64) -> f64 {
         return cmax(e, e + (0.9 - e) * rim * (1.0 - open));
     }
 
-    let sh = maui_cm(-156.253, 20.709);
-    let sh_east = maui_cm(-156.135, 20.714);
-    let sw = maui_cm(-156.592, 20.872);
-    let sw_north = maui_cm(-156.566, 20.945);
     let rh = cmin3(
-        segment_distance(x, y, sh, sh_east, None),
-        maui_rift(x, y, sh, maui_cm(-156.420, 20.612), 0.55),
-        maui_rift(x, y, sh_east, maui_cm(-156.012, 20.748), 0.55),
+        segment_distance(x, y, pts.sh, pts.sh_east, None),
+        maui_rift(x, y, pts.sh, pts.rift_a, 0.55),
+        maui_rift(x, y, pts.sh_east, pts.rift_b, 0.55),
     );
-    let rw = segment_distance(x, y, sw, sw_north, None);
+    let rw = segment_distance(x, y, pts.sw, pts.sw_north, None);
     let th = d / (d + rh);
     let tw = d / (d + rw);
 
-    let ah = (y - sh.y).atan2(x - sh.x);
+    let ah = (y - pts.sh.y).atan2(x - pts.sh.x);
     let windward = smoother_step((0.45 * ah.cos() + 0.9 * ah.sin() + 0.2) / 0.9);
     let mut eh = 6.6 * th.powf(1.2);
-    eh *= 1.0 - (0.03 + 0.16 * windward) * maui_gulch(x, y, sh, 73) * 4.0 * th * (1.0 - th);
-    eh *= 1.0 - 0.28 * maui_trench(x, y, maui_cm(-156.165, 20.722), maui_cm(-156.150, 20.862), 4.0 * MAUI_SCALE);
-    eh *= 1.0 - 0.28 * maui_trench(x, y, maui_cm(-156.140, 20.700), maui_cm(-156.128, 20.642), 3.5 * MAUI_SCALE);
-    let c = maui_cm(-156.190, 20.713);
-    let q = ((x - c.x) / (5.5 * MAUI_SCALE)).hypot((y - c.y) / (2.6 * MAUI_SCALE));
+    eh *= 1.0 - (0.03 + 0.16 * windward) * maui_gulch(x, y, pts.sh, 73) * 4.0 * th * (1.0 - th);
+    eh *= 1.0 - 0.28 * maui_trench(x, y, pts.trench1_a, pts.trench1_b, 4.0 * MAUI_SCALE);
+    eh *= 1.0 - 0.28 * maui_trench(x, y, pts.trench2_a, pts.trench2_b, 3.5 * MAUI_SCALE);
+    let q = ((x - pts.caldera.x) / (5.5 * MAUI_SCALE)).hypot((y - pts.caldera.y) / (2.6 * MAUI_SCALE));
     eh -= 0.8 * (1.0 - smoother_step(q));
 
     let mut ew = 4.0 * tw.powf(1.15);
-    ew *= 1.0 - 0.25 * maui_gulch(x, y, sw, 79) * 4.0 * tw * (1.0 - tw);
-    ew *= 1.0 - 0.35 * maui_trench(x, y, maui_cm(-156.568, 20.886), maui_cm(-156.500, 20.889), 3.0 * MAUI_SCALE);
+    ew *= 1.0 - 0.25 * maui_gulch(x, y, pts.sw, 79) * 4.0 * tw * (1.0 - tw);
+    ew *= 1.0 - 0.35 * maui_trench(x, y, pts.west_trench_a, pts.west_trench_b, 3.0 * MAUI_SCALE);
 
     cmax(eh, ew) + 0.15 * smoother_step(d / 0.6)
 }
@@ -565,10 +598,13 @@ fn build_maui() -> Vec<f64> {
     let n = (w as usize) * (h as usize);
     let mut land = vec![0.0; n];
     let mut sea = vec![0.0; n];
+    let pts = maui_pts();
     for y in 0..h {
+        let yc = depth_pixel_y_to_cm(y + ACTIVE_Y0);
+        let row = (y as usize) * (w as usize);
         for x in 0..w {
-            let e = maui_raw(depth_pixel_x_to_cm(x), depth_pixel_y_to_cm(y + ACTIVE_Y0));
-            let i = (y as usize) * (w as usize) + (x as usize);
+            let e = maui_raw(depth_pixel_x_to_cm(x), yc, pts);
+            let i = row + (x as usize);
             land[i] = cmax(e, 0.0);
             sea[i] = -cmin(e, 0.0);
         }
@@ -591,20 +627,58 @@ fn build_maui() -> Vec<f64> {
         ksum += kern[(i + 9) as usize];
     }
     let mut tmp = vec![0.0; n];
-    for pass in 0..2 {
-        for y in 0..h {
-            for x in 0..w {
+    let wu = w as usize;
+    let hu = h as usize;
+    // Horizontal pass: interior columns avoid clamp_px.
+    for y in 0..hu {
+        let src = &elev[y * wu..(y + 1) * wu];
+        let dst = &mut tmp[y * wu..(y + 1) * wu];
+        for x in 0..9 {
+            let mut s = 0.0;
+            for i in -9..=9 {
+                s += kern[(i + 9) as usize] * src[clamp_px(x as i32 + i, w - 1) as usize];
+            }
+            dst[x] = s / ksum;
+        }
+        for x in 9..wu - 9 {
+            let mut s = 0.0;
+            for (k, &wgt) in kern.iter().enumerate() {
+                s += wgt * src[x - 9 + k];
+            }
+            dst[x] = s / ksum;
+        }
+        for x in wu - 9..wu {
+            let mut s = 0.0;
+            for i in -9..=9 {
+                s += kern[(i + 9) as usize] * src[clamp_px(x as i32 + i, w - 1) as usize];
+            }
+            dst[x] = s / ksum;
+        }
+    }
+    std::mem::swap(&mut elev, &mut tmp);
+    // Vertical pass: interior rows avoid clamp_px.
+    for y in 0..hu {
+        let dst = &mut tmp[y * wu..(y + 1) * wu];
+        if y >= 9 && y < hu - 9 {
+            for (x, out) in dst.iter_mut().enumerate() {
+                let mut s = 0.0;
+                for (k, &wgt) in kern.iter().enumerate() {
+                    s += wgt * elev[(y - 9 + k) * wu + x];
+                }
+                *out = s / ksum;
+            }
+        } else {
+            for (x, out) in dst.iter_mut().enumerate() {
                 let mut s = 0.0;
                 for i in -9..=9 {
-                    let xx = if pass == 0 { clamp_px(x + i, w - 1) } else { x };
-                    let yy = if pass == 0 { y } else { clamp_px(y + i, h - 1) };
-                    s += kern[(i + 9) as usize] * elev[(yy as usize) * (w as usize) + (xx as usize)];
+                    let yy = clamp_px(y as i32 + i, h - 1) as usize;
+                    s += kern[(i + 9) as usize] * elev[yy * wu + x];
                 }
-                tmp[(y as usize) * (w as usize) + (x as usize)] = s / ksum;
+                *out = s / ksum;
             }
         }
-        std::mem::swap(&mut elev, &mut tmp);
     }
+    std::mem::swap(&mut elev, &mut tmp);
     elev
 }
 
@@ -710,7 +784,39 @@ const WM_VALLEYS: [[f64; 4]; 9] = [
     [-25.0, 4.0, -19.5, -2.5],
 ];
 
+struct Maui2Consts {
+    gullies: [[f64; 5]; 7], // ax, ay, bx, by, h_a - 0.8
+    cones: [[f64; 2]; 4],   // cxc, cyc
+    ca: f64,
+    sa: f64,
+}
+
+fn maui2_consts() -> &'static Maui2Consts {
+    static C: OnceLock<Maui2Consts> = OnceLock::new();
+    C.get_or_init(|| {
+        let gullies = std::array::from_fn(|g| {
+            let ang = (-10.0 + (g as f64) * 16.0) * PI / 180.0;
+            let ang_u = if ang < 0.0 { ang + 2.0 * PI } else { ang };
+            let coast_i = (((ang_u * 12.0) / PI).floor() as i32) % 24;
+            let r0 = 6.0;
+            let r1 = HALEAKALA.coast[coast_i as usize] + 0.5;
+            let ax = 12.0 + r0 * ang.cos();
+            let ay = -4.0 + r0 * ang.sin();
+            let bx = 12.0 + r1 * ang.cos();
+            let by = -4.0 + r1 * ang.sin();
+            let h_a = maui2_volcano_height(ax, ay, &HALEAKALA);
+            [ax, ay, bx, by, h_a - 0.8]
+        });
+        let cones = std::array::from_fn(|c| {
+            let s = 0.25 + 0.17 * (c as f64);
+            [12.0 + s * (-16.5), -4.0 + s * (-16.5)]
+        });
+        Maui2Consts { gullies, cones, ca: 0.35_f64.cos(), sa: 0.35_f64.sin() }
+    })
+}
+
 fn maui2_elevation(x: i32, y: i32) -> f64 {
+    let mc = maui2_consts();
     let x0 = depth_pixel_x_to_cm(x);
     let y0 = depth_pixel_y_to_cm(y);
     let xc = x0 + 1.1 * nat_fbm(x0 / 8.0, y0 / 8.0, 71);
@@ -739,34 +845,19 @@ fn maui2_elevation(x: i32, y: i32) -> f64 {
     h = maui2_smin(h, 6.5 + 3.5 * cmax(0.0, er - 1.0), 0.6);
     h = maui2_carve(h, xc, yc, 15.5, -2.5, 18.5, 8.0, 6.5, -0.4, 1.3, 0.9);
     h = maui2_carve(h, xc, yc, 17.5, -6.0, 21.5, -17.5, 6.5, -0.4, 1.2, 0.9);
-    for g in 0..7 {
-        let ang = (-10.0 + (g as f64) * 16.0) * PI / 180.0;
-        let ang_u = if ang < 0.0 { ang + 2.0 * PI } else { ang };
-        let coast_i = (((ang_u * 12.0) / PI).floor() as i32) % 24;
-        let r0 = 6.0;
-        let r1 = HALEAKALA.coast[coast_i as usize] + 0.5;
-        let ax = 12.0 + r0 * ang.cos();
-        let ay = -4.0 + r0 * ang.sin();
-        let bx = 12.0 + r1 * ang.cos();
-        let by = -4.0 + r1 * ang.sin();
-        let h_a = maui2_volcano_height(ax, ay, &HALEAKALA);
-        h = maui2_carve(h, xc, yc, ax, ay, bx, by, h_a - 0.8, -0.3, 0.25, 1.0);
+    for g in &mc.gullies {
+        h = maui2_carve(h, xc, yc, g[0], g[1], g[2], g[3], g[4], -0.3, 0.25, 1.0);
     }
-    for c in 0..4 {
-        let s = 0.25 + 0.17 * (c as f64);
-        let cxc = 12.0 + s * (-16.5);
-        let cyc = -4.0 + s * (-16.5);
-        let d = ((xc - cxc) * (xc - cxc) + (yc - cyc) * (yc - cyc)).sqrt();
+    for c in &mc.cones {
+        let d = ((xc - c[0]) * (xc - c[0]) + (yc - c[1]) * (yc - c[1])).sqrt();
         h += 0.7 * cmax(0.0, 1.0 - d / 1.3);
     }
 
     {
         let kx = xc + 19.0;
         let ky = yc + 27.5;
-        let ca = 0.35_f64.cos();
-        let sa = 0.35_f64.sin();
-        let u = (kx * ca + ky * sa) / 8.5;
-        let v = (-kx * sa + ky * ca) / 4.2;
+        let u = (kx * mc.ca + ky * mc.sa) / 8.5;
+        let v = (-kx * mc.sa + ky * mc.ca) / 4.2;
         let r = (u * u + v * v).sqrt();
         let kh = if r <= 1.0 {
             2.4 * (1.0 - r) * (1.0 + 0.6 * (1.0 - r)) / 1.6
@@ -874,32 +965,40 @@ fn synthetic_box_layout() -> BoxLayout {
 }
 
 /// One xorshift stream for the whole recording. Pixels at or past 2047 do not step it.
-fn apply_sensor_noise(base: &[i32], seed: &mut u32) -> Vec<u16> {
-    let mut out = Vec::with_capacity(base.len());
-    for &rv0 in base {
-        if rv0 >= INVALID_RAW_DEPTH {
-            out.push(INVALID_RAW_DEPTH as u16);
-            continue;
-        }
+fn noise_step(rv0: i32, seed: &mut u32) -> u16 {
+    if rv0 >= INVALID_RAW_DEPTH {
+        return INVALID_RAW_DEPTH as u16;
+    }
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 17;
+    *seed ^= *seed << 5;
+    let mut rv = rv0;
+    if (*seed & 0x3f) == 0 {
         *seed ^= *seed << 13;
         *seed ^= *seed >> 17;
         *seed ^= *seed << 5;
-        let mut rv = rv0;
-        if (*seed & 0x3f) == 0 {
-            *seed ^= *seed << 13;
-            *seed ^= *seed >> 17;
-            *seed ^= *seed << 5;
-            rv += (*seed % 9) as i32 - 4;
-        }
-        if rv < 1 {
-            rv = 1;
-        }
-        if rv > 2046 {
-            rv = 2046;
-        }
-        out.push(rv as u16);
+        rv += (*seed % 9) as i32 - 4;
     }
+    rv.clamp(1, 2046) as u16
+}
+
+fn apply_sensor_noise(base: &[i32], seed: &mut u32) -> Vec<u16> {
+    let mut out = Vec::with_capacity(base.len());
+    out.extend(base.iter().map(|&rv0| noise_step(rv0, seed)));
     out
+}
+
+fn apply_sensor_noise_into(base: &[i32], seed: &mut u32, out: &mut Vec<u16>) {
+    if out.len() != base.len() {
+        out.resize(base.len(), 0);
+    }
+    for (&rv0, dst) in base.iter().zip(out.iter_mut()) {
+        *dst = noise_step(rv0, seed);
+    }
+}
+
+fn abyss_dig(t: f64) -> f64 {
+    ((t - DIG_START) / (DIG_END - DIG_START)).clamp(0.0, 1.0)
 }
 
 fn morph_factor(t: f64) -> f64 {
@@ -914,7 +1013,8 @@ fn morph_factor(t: f64) -> f64 {
 pub struct SceneGenerator {
     scene: Scene,
     changing: bool,
-    frame: u32,
+    frame: u64,
+    last_abyss_dig: f64,
     base: Vec<i32>,
     seed: u32,
 }
@@ -926,7 +1026,8 @@ impl SceneGenerator {
             scene,
             changing: matches!(scene, Scene::Abyss | Scene::IslandMorph),
             frame: 0,
-            base: vec![0; W * H],
+            last_abyss_dig: abyss_dig(0.0),
+            base: vec![INVALID_RAW_DEPTH; W * H],
             seed: NOISE_SEED,
         };
         gen.fill_base(0.0);
@@ -935,12 +1036,31 @@ impl SceneGenerator {
 
     fn fill_base(&mut self, t: f64) {
         let morph = morph_factor(t);
-        for y in 0..H as i32 {
+        for y in ACTIVE_Y0..ACTIVE_Y0 + ACTIVE_H {
+            let row = (y as usize) * W;
             for x in 0..W as i32 {
-                let i = (y as usize) * W + (x as usize);
-                self.base[i] = if inside_synthetic_box(x, y) { raw_depth(scene_elevation(self.scene, x, y, t, morph)) } else { INVALID_RAW_DEPTH };
+                self.base[row + (x as usize)] = raw_depth(scene_elevation(self.scene, x, y, t, morph));
             }
         }
+    }
+
+    fn update_base(&mut self, t: f64) {
+        if self.scene == Scene::Abyss {
+            let dig = abyss_dig(t);
+            if dig == self.last_abyss_dig {
+                return;
+            }
+            self.last_abyss_dig = dig;
+            let raw = raw_depth(RIDGE_E + (CHANNEL_E - RIDGE_E) * dig);
+            let y0 = (CY as i32 - CHANNEL_HALF).max(ACTIVE_Y0);
+            let y1 = (CY as i32 + CHANNEL_HALF).min(ACTIVE_Y0 + ACTIVE_H - 1);
+            for y in y0..=y1 {
+                let row = (y as usize) * W;
+                self.base[row + RIDGE_X0 as usize..row + RIDGE_X1 as usize].fill(raw);
+            }
+            return;
+        }
+        self.fill_base(t);
     }
 
     /// Frame f = 0, 1, 2, ... (t = f / 30 s), W*H values, row 0 first.
@@ -948,11 +1068,22 @@ impl SceneGenerator {
         let f = self.frame;
         let t = (f as f64) / 30.0;
         if self.changing && f != 0 && f % 4 == 0 {
-            self.fill_base(t);
+            self.update_base(t);
         }
         let frame = apply_sensor_noise(&self.base, &mut self.seed);
         self.frame += 1;
         frame
+    }
+
+    /// Same as `next_frame`, reusing `out`'s allocation.
+    pub fn next_frame_into(&mut self, out: &mut Vec<u16>) {
+        let f = self.frame;
+        let t = (f as f64) / 30.0;
+        if self.changing && f != 0 && f % 4 == 0 {
+            self.update_base(t);
+        }
+        apply_sensor_noise_into(&self.base, &mut self.seed, out);
+        self.frame += 1;
     }
 }
 
@@ -973,7 +1104,7 @@ impl SyntheticSource {
 fn stream_frames(scene: Scene, running: Arc<AtomicBool>, mut sink: Box<dyn FnMut(RawFrame) + Send>) {
     let mut gen = SceneGenerator::new(scene);
     let start = Instant::now();
-    let mut f = 0u32;
+    let mut f = 0u64;
     while running.load(Ordering::Acquire) {
         let data = gen.next_frame();
         sink(RawFrame { width: W, height: H, time: (f as f64) / 30.0, data });

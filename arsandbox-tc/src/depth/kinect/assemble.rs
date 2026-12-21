@@ -20,12 +20,23 @@ pub enum Push {
 pub struct FrameAssembler {
     flag_base: u8,
     raw_frame_bytes: usize,
-    in_progress: Option<(Vec<u8>, bool)>,
+    buf: Vec<u8>,
+    spare: Option<Vec<u8>>,
+    active: bool,
+    broken: bool,
 }
 
 impl FrameAssembler {
     pub fn new(flag_base: u8, raw_frame_bytes: usize) -> Self {
-        Self { flag_base, raw_frame_bytes, in_progress: None }
+        Self { flag_base, raw_frame_bytes, buf: Vec::new(), spare: None, active: false, broken: false }
+    }
+
+    /// Returns a frame buffer handed out by `Push::Frame` so the next frame does not allocate.
+    pub fn recycle(&mut self, mut buf: Vec<u8>) {
+        if self.spare.is_none() && buf.capacity() >= self.raw_frame_bytes {
+            buf.clear();
+            self.spare = Some(buf);
+        }
     }
 
     pub fn push(&mut self, packet: &[u8]) -> Push {
@@ -33,30 +44,40 @@ impl FrameAssembler {
             return Push::Nothing;
         }
         let kind = i16::from(packet[3]) - i16::from(self.flag_base);
-        let frame = match kind {
-            1 => Some((Vec::new(), false)),
-            2 | 5 => self.in_progress.take(),
+        match kind {
+            1 => {
+                if self.buf.capacity() < self.raw_frame_bytes {
+                    self.buf = self.spare.take().unwrap_or_else(|| Vec::with_capacity(self.raw_frame_bytes));
+                }
+                self.buf.clear();
+                self.active = true;
+                self.broken = false;
+            }
+            2 | 5 if self.active => {}
             _ => return Push::Nothing,
-        };
-        let Some((mut bytes, mut broken)) = frame else {
-            return Push::Nothing;
-        };
+        }
 
-        let payload = &packet[HEADER_BYTES..];
-        if payload.len() <= self.raw_frame_bytes - bytes.len() {
-            bytes.extend_from_slice(payload);
-        } else {
-            broken = true;
+        if !self.broken {
+            let payload = &packet[HEADER_BYTES..];
+            if payload.len() <= self.raw_frame_bytes - self.buf.len() {
+                self.buf.extend_from_slice(payload);
+            } else {
+                self.broken = true;
+            }
         }
         if kind != 5 {
-            self.in_progress = Some((bytes, broken));
             return Push::Nothing;
         }
 
+        self.active = false;
+        let broken = self.broken;
+        self.broken = false;
         // Kreylos submits short frames with the intact check disabled. Drop them here so diagnostics can count them.
-        if !broken && bytes.len() == self.raw_frame_bytes {
-            Push::Frame(bytes)
+        if !broken && self.buf.len() == self.raw_frame_bytes {
+            let next = self.spare.take().unwrap_or_default();
+            Push::Frame(std::mem::replace(&mut self.buf, next))
         } else {
+            self.buf.clear();
             Push::Dropped
         }
     }
@@ -157,5 +178,23 @@ mod tests {
         assert!(matches!(assembler.push(&middle), Push::Nothing));
         assert!(matches!(assembler.push(&end), Push::Dropped));
         assert!(matches!(assembler.push(&end), Push::Nothing));
+    }
+
+    #[test]
+    fn assemble_recycles_buffer() {
+        let frame = raw_frame();
+        let (packets, end) = frame_packets(&frame);
+        let mut assembler = FrameAssembler::new(DEPTH_FLAG_BASE, RAW_FRAME_BYTES);
+        for packet in &packets {
+            assert!(matches!(assembler.push(packet), Push::Nothing));
+        }
+        let Push::Frame(buf) = assembler.push(&end) else { panic!("expected frame") };
+        let ptr = buf.as_ptr();
+        assembler.recycle(buf);
+        for packet in &packets {
+            assert!(matches!(assembler.push(packet), Push::Nothing));
+        }
+        let Push::Frame(buf2) = assembler.push(&end) else { panic!("expected frame") };
+        assert_eq!(buf2.as_ptr(), ptr);
     }
 }

@@ -5,7 +5,7 @@
 // Public License as published by the Free Software Foundation; either version 2 of the License, or (at your
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 /// Saves a set-up file: an existing one is first copied to `<path>.bak-<date>-<time>` (a second save within the same
@@ -52,16 +52,16 @@ pub fn stamp(secs: u64) -> String {
     format!("{year:04}{month:02}{day:02}-{:02}{:02}{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// Writes `data` to `<file>.tmp`, then renames it, so a reader never sees half a file.
-pub fn write_atomic(path: &Path, header: &[u8], data: &[u8]) -> io::Result<()> {
+/// Writes using `writer` to `<file>.tmp`, then renames it, so a reader never sees half a file.
+fn write_atomic_with(path: &Path, writer: impl FnOnce(&mut BufWriter<std::fs::File>) -> io::Result<()>) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
     let r = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(header)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+        let mut f = BufWriter::with_capacity(64 * 1024, std::fs::File::create(&tmp)?);
+        writer(&mut f)?;
+        f.flush()?;
+        f.get_ref().sync_all()?;
         std::fs::rename(&tmp, path)
     })();
     if r.is_err() {
@@ -70,12 +70,36 @@ pub fn write_atomic(path: &Path, header: &[u8], data: &[u8]) -> io::Result<()> {
     r.map_err(|e| io::Error::new(e.kind(), format!("cannot write {}: {e}", path.display())))
 }
 
+/// Writes `data` to `<file>.tmp`, then renames it, so a reader never sees half a file.
+pub fn write_atomic(path: &Path, header: &[u8], data: &[u8]) -> io::Result<()> {
+    write_atomic_with(path, |f| {
+        f.write_all(header)?;
+        f.write_all(data)
+    })
+}
+
 /// `ARSANDBOX-DUMP 1`: five text lines, then `w*h` little-endian 32-bit floats, row 0 first.
 pub fn write(path: &Path, kind: &str, width: usize, height: usize, frame: u64, values: &[f32]) -> io::Result<()> {
-    assert_eq!(values.len(), width * height);
-    let header = format!("ARSANDBOX-DUMP 1\nkind {kind}\nsize {width} {height}\nframe {frame}\nend\n");
-    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    write_atomic(path, header.as_bytes(), &bytes)
+    let expected = width.checked_mul(height).expect("dump dimensions overflow");
+    assert_eq!(values.len(), expected);
+    write_atomic_with(path, |f| {
+        writeln!(f, "ARSANDBOX-DUMP 1\nkind {kind}\nsize {width} {height}\nframe {frame}\nend")?;
+        // Stream in a fixed stack chunk so large dumps allocate zero heap bytes.
+        const CHUNK: usize = 4096;
+        let mut buf = [0u8; CHUNK * 4];
+        let mut chunks = values.chunks_exact(CHUNK);
+        for chunk in &mut chunks {
+            for (dst, &v) in buf.chunks_exact_mut(4).zip(chunk) {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
+            f.write_all(&buf)?;
+        }
+        let rem = chunks.remainder();
+        for (dst, &v) in buf.chunks_exact_mut(4).zip(rem) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        f.write_all(&buf[..rem.len() * 4])
+    })
 }
 
 pub struct Dump {
@@ -102,7 +126,12 @@ pub fn read(path: &Path) -> io::Result<Dump> {
     let kind = lines[1].strip_prefix("kind ").ok_or_else(|| bad("no kind line"))?.to_string();
     let size: Vec<usize> = lines[2].strip_prefix("size ").unwrap_or("").split(' ').filter_map(|s| s.parse().ok()).collect();
     let frame = lines[3].strip_prefix("frame ").and_then(|s| s.parse().ok()).ok_or_else(|| bad("no frame line"))?;
-    if size.len() != 2 || bytes.len() - pos != size[0] * size[1] * 4 {
+    let expected_bytes = if size.len() == 2 {
+        size[0].checked_mul(size[1]).and_then(|n| n.checked_mul(4))
+    } else {
+        None
+    };
+    if expected_bytes != Some(bytes.len() - pos) {
         return Err(bad("size line does not match the data"));
     }
     let values = bytes[pos..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -137,6 +166,10 @@ mod tests {
         let d = super::read(&p).unwrap();
         assert_eq!((d.kind.as_str(), d.width, d.height, d.frame, d.values), ("water", 2, 1, 7, vec![1.5, -2.0]));
         assert_eq!(std::fs::read(&p).unwrap().len(), 49 + 8);
+        // Huge dimensions must be rejected cleanly instead of overflowing usize.
+        let bad = dir.join("overflow.dump");
+        std::fs::write(&bad, b"ARSANDBOX-DUMP 1\nkind water\nsize 4294967296 4294967296\nframe 1\nend\n").unwrap();
+        assert!(super::read(&bad).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

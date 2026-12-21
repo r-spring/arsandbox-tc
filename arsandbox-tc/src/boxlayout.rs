@@ -38,6 +38,9 @@ impl BoxLayout {
         };
         let p = next("base plane", 4)?;
         let mut base_plane = Plane { normal: [p[0], p[1], p[2]], offset: p[3] };
+        if !base_plane.offset.is_finite() || base_plane.normal.iter().any(|c| !c.is_finite()) {
+            return Err("the base plane contains a non-finite number".into());
+        }
         if crate::geom::mag(base_plane.normal) == 0.0 {
             return Err("the base plane's normal is zero".into());
         }
@@ -45,6 +48,9 @@ impl BoxLayout {
         let mut corners = [[0.0; 3]; 4];
         for (i, c) in corners.iter_mut().enumerate() {
             let v = next(&format!("corner {}", i + 1), 3)?;
+            if v.iter().any(|x| !x.is_finite()) {
+                return Err(format!("corner {} contains a non-finite number", i + 1));
+            }
             *c = base_plane.project([v[0], v[1], v[2]]);
         }
         Ok(BoxLayout { base_plane, corners })
@@ -53,10 +59,12 @@ impl BoxLayout {
     /// BoxLayout.txt exactly as the Python tool writes it: the normal with nine decimals, plain decimals only, and
     /// no comment lines (the sandbox's reader throws on '#').
     pub fn to_text(&self) -> String {
+        use std::fmt::Write;
         let n = self.base_plane.normal;
-        let mut s = format!("({:.9}, {:.9}, {:.9}), {:.6}\n", n[0], n[1], n[2], self.base_plane.offset);
+        let mut s = String::with_capacity(192);
+        let _ = writeln!(s, "({:.9}, {:.9}, {:.9}), {:.6}", n[0], n[1], n[2], self.base_plane.offset);
         for c in &self.corners {
-            s.push_str(&format!("({:.6}, {:.6}, {:.6})\n", c[0], c[1], c[2]));
+            let _ = writeln!(s, "({:.6}, {:.6}, {:.6})", c[0], c[1], c[2]);
         }
         s
     }
@@ -87,5 +95,6 @@ mod tests {
     #[test]
     fn says_what_is_missing() {
         assert!(BoxLayout::parse("(0,0,1), -100\n(0,0,-100)").unwrap_err().contains("corner 2"));
+        assert!(BoxLayout::parse("(0,0,inf), -100\n(0,0,-100)\n(1,0,-100)\n(0,1,-100)\n(1,1,-100)").is_err());
     }
 }

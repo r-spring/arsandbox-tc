@@ -73,13 +73,15 @@ pub fn parse_depth_correction(bytes: &[u8]) -> io::Result<DepthCorrection> {
         .checked_mul(columns)
         .filter(|&count| count <= pairs.len() as u64)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "The depth correction control points are incomplete."))?;
-    let control_points = pairs
-        .take(count as usize)
-        .map(|pair| PixelCorrection {
-            scale: f32::from_le_bytes(pair[..4].try_into().unwrap()),
-            offset: f32::from_le_bytes(pair[4..].try_into().unwrap()),
-        })
-        .collect();
+    let mut control_points = Vec::with_capacity(count as usize);
+    for pair in pairs.take(count as usize) {
+        let scale = f32::from_le_bytes(pair[..4].try_into().unwrap());
+        let offset = f32::from_le_bytes(pair[4..].try_into().unwrap());
+        if !scale.is_finite() || !offset.is_finite() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "The depth correction holds numbers that are not finite."));
+        }
+        control_points.push(PixelCorrection { scale, offset });
+    }
     Ok(DepthCorrection { degree, segments, control_points })
 }
 

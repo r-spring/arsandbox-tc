@@ -13,30 +13,42 @@ pub const RAW_FRAME_BYTES: usize = 422_400;
 /// Eight 11-bit values from each 11 bytes, as many groups as both hold.
 pub fn unpack_11bit(packed: &[u8], out: &mut [u16]) {
     for (bytes, values) in packed.chunks_exact(11).zip(out.chunks_exact_mut(8)) {
-        let byte = |i: usize| u16::from(bytes[i]);
-        values[0] = (byte(0) << 3) | (byte(1) >> 5);
-        values[1] = ((byte(1) & 0x1f) << 6) | (byte(2) >> 2);
-        values[2] = ((byte(2) & 0x03) << 9) | (byte(3) << 1) | (byte(4) >> 7);
-        values[3] = ((byte(4) & 0x7f) << 4) | (byte(5) >> 4);
-        values[4] = ((byte(5) & 0x0f) << 7) | (byte(6) >> 1);
-        values[5] = ((byte(6) & 0x01) << 10) | (byte(7) << 2) | (byte(8) >> 6);
-        values[6] = ((byte(8) & 0x3f) << 5) | (byte(9) >> 3);
-        values[7] = ((byte(9) & 0x07) << 8) | byte(10);
+        let b: &[u8; 11] = bytes.try_into().unwrap();
+        let v: &mut [u16; 8] = values.try_into().unwrap();
+        let mut buf = [0u8; 16];
+        buf[5..16].copy_from_slice(b);
+        let w = u128::from_be_bytes(buf);
+        v[0] = ((w >> 77) & 0x7ff) as u16;
+        v[1] = ((w >> 66) & 0x7ff) as u16;
+        v[2] = ((w >> 55) & 0x7ff) as u16;
+        v[3] = ((w >> 44) & 0x7ff) as u16;
+        v[4] = ((w >> 33) & 0x7ff) as u16;
+        v[5] = ((w >> 22) & 0x7ff) as u16;
+        v[6] = ((w >> 11) & 0x7ff) as u16;
+        v[7] = (w & 0x7ff) as u16;
     }
 }
 
-/// A whole frame; `None` for anything else (the assembler hands over whole frames only).
-pub fn decode_depth_frame(packed: &[u8]) -> Option<Vec<u16>> {
+/// Decodes a whole frame into `out`, reusing its allocation; returns `false` for wrong input length.
+pub fn decode_depth_frame_into(packed: &[u8], out: &mut Vec<u16>) -> bool {
     if packed.len() != RAW_FRAME_BYTES {
-        return None;
+        return false;
     }
-
-    let mut out = vec![0; DEPTH_W * DEPTH_H];
+    let n = DEPTH_W * DEPTH_H;
+    if out.len() != n {
+        out.resize(n, 0);
+    }
     // Stream rows arrive bottom-first.
     for (bytes, row) in packed.chunks_exact(DEPTH_W * 11 / 8).zip(out.chunks_exact_mut(DEPTH_W).rev()) {
         unpack_11bit(bytes, row);
     }
-    Some(out)
+    true
+}
+
+/// A whole frame; `None` for anything else (the assembler hands over whole frames only).
+pub fn decode_depth_frame(packed: &[u8]) -> Option<Vec<u16>> {
+    let mut out = Vec::new();
+    decode_depth_frame_into(packed, &mut out).then_some(out)
 }
 
 #[cfg(test)]

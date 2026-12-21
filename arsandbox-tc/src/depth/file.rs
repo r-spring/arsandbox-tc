@@ -86,7 +86,7 @@ pub struct DepthFrameReader<R: Read> {
     span_leaves: u32,
     span_nodes: Vec<(u32, u32)>,
     bits: u32,
-    mask: u32,
+    bits_left: u8,
 }
 
 impl<R: Read> DepthFrameReader<R> {
@@ -124,32 +124,39 @@ impl<R: Read> DepthFrameReader<R> {
             span_leaves,
             span_nodes,
             bits: 0,
-            mask: 0,
+            bits_left: 0,
         })
     }
 
-    fn bit(&mut self) -> io::Result<u32> {
-        if self.mask == 0 {
-            self.bits = self.src.u32()?;
-            self.mask = 0x8000_0000;
+    #[inline(always)]
+    fn next_bit(src: &mut Le<R>, bits: &mut u32, bits_left: &mut u8) -> io::Result<u32> {
+        if *bits_left == 0 {
+            *bits = src.u32()?;
+            *bits_left = 32;
         }
-        let b = (self.bits & self.mask != 0) as u32;
-        self.mask >>= 1;
+        let b = *bits >> 31;
+        *bits <<= 1;
+        *bits_left -= 1;
         Ok(b)
     }
 
-    fn decode(&mut self, delta: bool) -> io::Result<u32> {
-        let leaves = if delta { self.delta_leaves } else { self.span_leaves };
+    #[inline]
+    fn decode_sym(src: &mut Le<R>, bits: &mut u32, bits_left: &mut u8, leaves: u32, nodes: &[(u32, u32)]) -> io::Result<u32> {
         let mut v = 2 * leaves - 2;
+        let mut steps = 0u32;
         while v >= leaves {
-            let n = if delta { self.delta_nodes[(v - leaves) as usize] } else { self.span_nodes[(v - leaves) as usize] };
-            v = if self.bit()? != 0 { n.1 } else { n.0 };
+            if steps >= leaves {
+                return Err(bad("cyclic Huffman tree"));
+            }
+            let n = nodes[(v - leaves) as usize];
+            v = if Self::next_bit(src, bits, bits_left)? != 0 { n.1 } else { n.0 };
+            steps += 1;
         }
         Ok(v)
     }
 
-    /// The next frame, or `None` at the end of the stream.
-    pub fn next_frame(&mut self) -> io::Result<Option<RawFrame>> {
+    /// Decodes the next frame into `data`, reusing its allocation; returns `Ok(None)` at EOF.
+    pub fn next_frame_into(&mut self, data: &mut Vec<u16>) -> io::Result<Option<f64>> {
         let mut ts = [0u8; 8];
         match self.src.0.read(&mut ts[..1])? {
             0 => return Ok(None),
@@ -157,18 +164,31 @@ impl<R: Read> DepthFrameReader<R> {
         }
         let time = f64::from_le_bytes(ts);
         let n = self.width * self.height;
-        let mut data = vec![INVALID_DEPTH; n];
+        if data.len() != n {
+            data.resize(n, INVALID_DEPTH);
+        }
+        let (src, hilbert) = (&mut self.src, &self.hilbert);
+        let (delta_leaves, delta_nodes) = (self.delta_leaves, self.delta_nodes.as_slice());
+        let (span_leaves, span_nodes) = (self.span_leaves, self.span_nodes.as_slice());
+        let mut bits = self.bits;
+        let mut bits_left = self.bits_left;
         let mut i = 0usize;
         while i < n {
-            if self.bit()? != 0 {
+            if Self::next_bit(src, &mut bits, &mut bits_left)? != 0 {
                 let mut value = 0u32;
-                for _ in 0..11 {
-                    value = (value << 1) | self.bit()?;
+                if bits_left >= 11 {
+                    value = bits >> 21;
+                    bits <<= 11;
+                    bits_left -= 11;
+                } else {
+                    for _ in 0..11 {
+                        value = (value << 1) | Self::next_bit(src, &mut bits, &mut bits_left)?;
+                    }
                 }
                 loop {
-                    data[self.hilbert[i] as usize] = value as u16;
+                    data[hilbert[i] as usize] = value as u16;
                     i += 1;
-                    let delta = self.decode(true)?;
+                    let delta = Self::decode_sym(src, &mut bits, &mut bits_left, delta_leaves, delta_nodes)?;
                     if delta == 0 {
                         break;
                     }
@@ -178,17 +198,27 @@ impl<R: Read> DepthFrameReader<R> {
                     value = value.wrapping_add(delta).wrapping_sub(16);
                 }
             } else {
-                let span = self.decode(false)? as usize + 1;
-                if i + span > n {
+                let span = Self::decode_sym(src, &mut bits, &mut bits_left, span_leaves, span_nodes)? as usize + 1;
+                if span > n - i {
                     return Err(bad("depth frame overruns its size"));
                 }
-                for _ in 0..span {
-                    data[self.hilbert[i] as usize] = INVALID_DEPTH;
-                    i += 1;
+                for &off in &hilbert[i..i + span] {
+                    data[off as usize] = INVALID_DEPTH;
                 }
+                i += span;
             }
         }
-        self.mask = 0; // frames start at a 32-bit word boundary
+        self.bits = bits;
+        self.bits_left = 0; // frames start at a 32-bit word boundary
+        Ok(Some(time))
+    }
+
+    /// The next frame, or `None` at the end of the stream.
+    pub fn next_frame(&mut self) -> io::Result<Option<RawFrame>> {
+        let mut data = Vec::new();
+        let Some(time) = self.next_frame_into(&mut data)? else {
+            return Ok(None);
+        };
         Ok(Some(RawFrame { width: self.width, height: self.height, time, data }))
     }
 }
@@ -209,7 +239,7 @@ impl DepthFile {
     pub fn open(prefix: &str) -> io::Result<DepthFile> {
         let path = format!("{prefix}.depth");
         let f = File::open(&path).map_err(|e| io::Error::new(e.kind(), format!("cannot open {path}: {e}")))?;
-        Self::from_reader(BufReader::new(f)).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))
+        Self::from_reader(BufReader::with_capacity(64 * 1024, f)).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))
     }
 
     fn from_reader(r: BufReader<File>) -> io::Result<DepthFile> {
@@ -237,7 +267,8 @@ impl DepthFile {
         } else if version >= 2 && src.u8()? != 0 {
             let w = src.u32()? as u64;
             let h = src.u32()? as u64;
-            src.skip(w * h * 2 * 4)?;
+            let skip = w.checked_mul(h).and_then(|n| n.checked_mul(8)).filter(|_| w <= 4096 && h <= 4096).ok_or_else(|| bad("implausible depth correction size"))?;
+            src.skip(skip)?;
         }
         if version >= 3 && src.u8()? != 0 {
             return Err(bad("lossy (Theora) depth streams are not supported"));
@@ -411,7 +442,25 @@ mod tests {
         std::fs::write(format!("{prefix}.depth"), &bytes[..bytes.len() - 2]).unwrap();
         let mut cut = DepthFile::open(&prefix).unwrap();
         assert!(cut.reader.next_frame().is_err());
+
+        std::fs::write(format!("{prefix}.depth"), &bytes).unwrap();
+        let mut f2 = DepthFile::open(&prefix).unwrap();
+        let mut buf = Vec::with_capacity(4);
+        let ptr = buf.as_ptr();
+        assert!(f2.reader.next_frame_into(&mut buf).unwrap().is_some());
+        assert_eq!(buf, vec![1000, INVALID_DEPTH, 985, INVALID_DEPTH]);
+        assert_eq!(buf.as_ptr(), ptr);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cyclic_huffman_tree_errors_instead_of_hanging() {
+        let mut b = tiny_v6();
+        // Delta tree starts right after width(4)+height(4)+leaves(4) before the final frame(12 bytes) and span tree(12 bytes).
+        let delta_l = b.len() - 12 - 12 - 8;
+        b[delta_l..delta_l + 4].copy_from_slice(&2u32.to_le_bytes()); // root node 2 points to itself
+        let mut reader = DepthFrameReader::new(Le(std::io::Cursor::new(&b[b.len() - 12 - 12 - 20..]))).unwrap();
+        assert!(reader.next_frame().is_err());
     }
 
     #[test]

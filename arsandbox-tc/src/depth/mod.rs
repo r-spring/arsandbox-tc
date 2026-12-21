@@ -23,8 +23,10 @@ pub const NO_READING: u16 = u16::MAX;
 
 /// Sets every value outside a source's valid range to `NO_READING`.
 pub fn mark_no_reading(data: &mut [u16], (lo, hi): (u16, u16)) {
-    for d in data.iter_mut().filter(|d| !(lo..=hi).contains(*d)) {
-        *d = NO_READING;
+    for d in data.iter_mut() {
+        if *d < lo || *d > hi {
+            *d = NO_READING;
+        }
     }
 }
 
@@ -80,54 +82,67 @@ impl DepthCorrection {
     /// A degree above 0 is a real correction (`DepthCorrection::isValid`). Also refused, as files can be damaged:
     /// a degree above the C++ program's 15 and an empty grid, which `per_pixel` cannot evaluate.
     pub fn is_valid(&self) -> bool {
-        (1..=15).contains(&self.degree) && !self.segments.contains(&0)
+        if !(1..=15).contains(&self.degree) || self.segments.contains(&0) {
+            return false;
+        }
+        let deg = self.degree as usize;
+        let needed = (self.segments[0] as usize)
+            .checked_add(deg)
+            .and_then(|cols| (self.segments[1] as usize).checked_add(deg).and_then(|rows| cols.checked_mul(rows)));
+        needed.is_some_and(|n| self.control_points.len() >= n)
     }
 
     /// The correction evaluated at every pixel centre (`DepthCorrection::getPixelCorrection(frameSize)`).
     pub fn per_pixel(&self, width: usize, height: usize) -> Vec<PixelCorrection> {
+        let n = width.checked_mul(height).expect("depth correction size overflow");
+        if !self.is_valid() || n == 0 {
+            return vec![PixelCorrection::IDENTITY; n];
+        }
         let deg = self.degree as usize;
         let row = self.segments[0] as usize + deg;
-        let mut out = Vec::with_capacity(width * height);
+        let mut out = Vec::with_capacity(n);
+        let mut t = [PixelCorrection::IDENTITY; 16 * 16];
         for y in 0..height {
             let dy = ((y as f32 + 0.5) * self.segments[1] as f32) / height as f32;
             for x in 0..width {
                 let dx = ((x as f32 + 0.5) * self.segments[0] as f32) / width as f32;
-                out.push(self.bspline(row, dx, dy));
+                out.push(self.bspline(row, dx, dy, &mut t));
             }
         }
         out
     }
 
-    fn bspline(&self, row: usize, x: f32, y: f32) -> PixelCorrection {
+    fn bspline(&self, row: usize, x: f32, y: f32, t: &mut [PixelCorrection; 16 * 16]) -> PixelCorrection {
         let deg = self.degree as usize;
-        let i0 = y.floor() as usize;
-        let j0 = x.floor() as usize;
-        let mut t = vec![vec![PixelCorrection::IDENTITY; deg + 1]; deg + 1];
+        let stride = deg + 1;
+        let i0 = (y.floor().max(0.0) as usize).min(self.segments[1] as usize - 1);
+        let j0 = (x.floor().max(0.0) as usize).min(self.segments[0] as usize - 1);
         for i in 0..=deg {
-            for j in 0..=deg {
-                t[i][j] = self.control_points[(i0 + i) * row + (j0 + j)];
-            }
+            let src = (i0 + i) * row + j0;
+            t[i * stride..i * stride + stride].copy_from_slice(&self.control_points[src..src + stride]);
         }
         for ni in 0..deg {
             let sd = deg - ni;
             for j in 0..sd {
                 let w0 = ((j0 + j + 1) as f32 - x) / sd as f32;
                 let w1 = 1.0 - w0;
-                for ti in t.iter_mut().take(sd + 1) {
-                    ti[j].scale = w1 * ti[j + 1].scale + w0 * ti[j].scale;
-                    ti[j].offset = w1 * ti[j + 1].offset + w0 * ti[j].offset;
+                for i in 0..=sd {
+                    let idx = i * stride + j;
+                    t[idx].scale = w1 * t[idx + 1].scale + w0 * t[idx].scale;
+                    t[idx].offset = w1 * t[idx + 1].offset + w0 * t[idx].offset;
                 }
             }
             for i in 0..sd {
                 let w0 = ((i0 + i + 1) as f32 - y) / sd as f32;
                 let w1 = 1.0 - w0;
                 for j in 0..=sd {
-                    t[i][j].scale = w1 * t[i + 1][j].scale + w0 * t[i][j].scale;
-                    t[i][j].offset = w1 * t[i + 1][j].offset + w0 * t[i][j].offset;
+                    let idx = i * stride + j;
+                    t[idx].scale = w1 * t[idx + stride].scale + w0 * t[idx].scale;
+                    t[idx].offset = w1 * t[idx + stride].offset + w0 * t[idx].offset;
                 }
             }
         }
-        t[0][0]
+        t[0]
     }
 }
 

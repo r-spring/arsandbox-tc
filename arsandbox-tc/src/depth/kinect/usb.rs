@@ -161,14 +161,22 @@ impl Context {
         Ok(())
     }
 
-    pub(super) fn poll(&mut self) -> (bool, Vec<Push>) {
+    pub(super) fn poll(&mut self, ready: &mut Vec<Push>) -> bool {
         let result = handle_events(self.raw, EVENT_WAIT);
         let stream = self.stream.as_mut().unwrap();
         let state = stream.state();
         if result < 0 && result != LIBUSB_ERROR_INTERRUPTED {
             state.lost = true;
         }
-        (state.lost || state.pending.is_empty(), std::mem::take(&mut state.ready))
+        ready.clear();
+        std::mem::swap(ready, &mut state.ready);
+        state.lost || state.pending.is_empty()
+    }
+
+    pub(super) fn recycle_frame(&mut self, buf: Vec<u8>) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.state().assembler.recycle(buf);
+        }
     }
 
     pub(super) fn close_camera(&mut self, graceful: bool) {
@@ -264,6 +272,7 @@ impl Handle {
         let len = check(unsafe {
             libusb_get_string_descriptor_ascii(self.0, index, bytes.as_mut_ptr(), bytes.len() as i32)
         })? as usize;
+        let len = len.min(bytes.len());
         Ok(String::from_utf8_lossy(&bytes[..len]).into_owned())
     }
 }
@@ -483,12 +492,16 @@ fn command_succeeded(reply: &[u8]) -> bool {
     reply.len() == 10 && reply[2..4] == [1, 0] && reply[8..10] == [0, 0]
 }
 
-fn packet_slices<'a>(buffer: &'a [u8], actual_lengths: &[usize], packet_bytes: usize) -> Vec<&'a [u8]> {
-    actual_lengths.iter().enumerate().map(|(index, &length)| {
+fn packet_slices<'a>(
+    buffer: &'a [u8],
+    actual_lengths: &'a [usize],
+    packet_bytes: usize,
+) -> impl Iterator<Item = &'a [u8]> {
+    actual_lengths.iter().enumerate().map(move |(index, &length)| {
         let start = index.saturating_mul(packet_bytes).min(buffer.len());
-        let end = start.saturating_add(length).min(buffer.len());
+        let end = start.saturating_add(length.min(packet_bytes)).min(buffer.len());
         &buffer[start..end]
-    }).collect()
+    })
 }
 
 fn depth_stream_commands(smooth: bool, kinect_for_windows: bool) -> Vec<(u16, u16)> {
@@ -703,8 +716,8 @@ mod tests {
     #[test]
     fn packet_slices_use_the_fixed_stride_and_clamp_to_the_buffer() {
         let buffer = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-        assert_eq!(packet_slices(&buffer, &[2, 0, 4, 1], 4),
-                   vec![&buffer[..2], &buffer[4..4], &buffer[8..11], &buffer[11..11]]);
+        let got: Vec<_> = packet_slices(&buffer, &[2, 0, 4, 1], 4).collect();
+        assert_eq!(got, vec![&buffer[..2], &buffer[4..4], &buffer[8..11], &buffer[11..11]]);
     }
 
     #[test]

@@ -76,6 +76,9 @@ impl LensDistortion {
             let j10 = d[1] * dr * d[0] + 2.0 * r0 * d[0] + 2.0 * r1 * d[1];
             let j11 = radial + d[1] * dr * d[1] + 2.0 * r1 * d[0] + 6.0 * r0 * d[1];
             let det = j00 * j11 - j01 * j10;
+            if det == 0.0 || !det.is_finite() {
+                break;
+            }
             p[0] -= (j11 * fp[0] - j01 * fp[1]) / det;
             p[1] -= (j00 * fp[1] - j10 * fp[0]) / det;
         }
@@ -132,13 +135,18 @@ pub fn undistorted_lookup(intrinsics: &Intrinsics, w: usize, h: usize) -> Option
         return None;
     }
     let (i2t, t2i) = image_tangent_maps(intrinsics);
-    let pixel = |i: usize| {
-        let q = apply(&t2i, lens.distort(apply(&i2t, [(i % w) as f64 + 0.5, (i / w) as f64 + 0.5])));
-        let (x, y) = (q[0].floor(), q[1].floor());
-        let inside = (0.0..w as f64).contains(&x) && (0.0..h as f64).contains(&y);
-        if inside { y as usize * w + x as usize } else { usize::MAX }
-    };
-    Some((0..w * h).map(pixel).collect())
+    let mut table = Vec::with_capacity(w * h);
+    let (wf, hf) = (w as f64, h as f64);
+    for y in 0..h {
+        let py = y as f64 + 0.5;
+        for x in 0..w {
+            let q = apply(&t2i, lens.distort(apply(&i2t, [x as f64 + 0.5, py])));
+            let (sx, sy) = (q[0].floor(), q[1].floor());
+            let inside = (0.0..wf).contains(&sx) && (0.0..hf).contains(&sy);
+            table.push(if inside { sy as usize * w + sx as usize } else { usize::MAX });
+        }
+    }
+    Some(table)
 }
 
 /// `picture` resampled through an `undistorted_lookup` table; `missing` where the camera saw nothing.

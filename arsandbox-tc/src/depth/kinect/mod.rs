@@ -239,12 +239,17 @@ impl DepthSource for KinectSource {
                 }
                 first = false;
                 let mut last_frame = Instant::now();
+                let mut frames = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
-                    let (lost, frames) = context.poll();
-                    for push in frames {
+                    let lost = context.poll(&mut frames);
+                    for push in frames.drain(..) {
                         let data = match push {
                             Push::Nothing => continue,
-                            Push::Frame(bytes) => decode_depth_frame(&bytes),
+                            Push::Frame(bytes) => {
+                                let decoded = decode_depth_frame(&bytes);
+                                context.recycle_frame(bytes);
+                                decoded
+                            }
                             Push::Dropped => None,
                         };
                         if let Some(data) = data {
@@ -333,11 +338,22 @@ fn valid_share(data: &[u16]) -> f64 {
 }
 
 fn write_pgm(path: &Path, width: usize, height: usize, data: &[u16]) -> io::Result<()> {
-    let mut file = BufWriter::new(File::create(path)?);
+    let mut file = BufWriter::with_capacity(64 * 1024, File::create(path)?);
     writeln!(file, "P5\n{width} {height}\n{INVALID_DEPTH}")?;
-    for value in data {
-        file.write_all(&value.to_be_bytes())?;
+    const CHUNK: usize = 4096;
+    let mut buf = [0u8; CHUNK * 2];
+    let mut chunks = data.chunks_exact(CHUNK);
+    for chunk in &mut chunks {
+        for (dst, &value) in buf.chunks_exact_mut(2).zip(chunk) {
+            dst.copy_from_slice(&value.to_be_bytes());
+        }
+        file.write_all(&buf)?;
     }
+    let rem = chunks.remainder();
+    for (dst, &value) in buf.chunks_exact_mut(2).zip(rem) {
+        dst.copy_from_slice(&value.to_be_bytes());
+    }
+    file.write_all(&buf[..rem.len() * 2])?;
     file.flush()
 }
 
