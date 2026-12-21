@@ -34,7 +34,7 @@ First and foremost: **all credit for the vision, science, and magic of the Augme
 
 - **One Rust codebase for Linux and Windows 10/11 (x64)** — no Linux-only Vrui toolkit, no separate Kinect SDK package, no Python runtime, and no install-time root jobs.
 - **Native packages for both platforms:**
-  - **Linux:** `.deb` packages for **Debian 13 (trixie)** and **Ubuntu 24.04 / Linux Mint 22**, complete with a Kinect udev rule, desktop menu entries, and AppStream metadata. Installs **side-by-side** with the older `arsandbox` C++ package without touching it.
+  - **Linux:** `.deb` packages for **Debian 13 & 12 (LMDE 7 & 6)** and **Ubuntu 24.04 / Linux Mint 22 & Ubuntu 22.04 / Linux Mint 21**, complete with a Kinect udev rule, desktop menu entries, and AppStream metadata. Installs **side-by-side** with the older `arsandbox` C++ package without touching it.
   - **Windows 10/11 (x64):** standalone Inno Setup `.exe` installer **and** a portable `.zip` archive (no admin rights needed for running without a Kinect).
 - **Built-in native Kinect v1 USB driver** — communicates directly with the Xbox 360 Kinect (`045E:02AE`) and Kinect for Windows (`045E:02BF`) over vendored `libusb1-sys` with isochronous USB transfers (no vendor SDK required). Automatically fetches factory calibration into the user's config folder without root, reconnects every 2 seconds if unplugged, and detects missing WinUSB assignment on Windows with clear instructions.
 - **Pluggable `DepthSource` architecture** — swap depth inputs with `--source` or `sandbox.toml`:
@@ -236,8 +236,10 @@ These features from the C++ fork are planned in [docs/scopes/09-fork-features.md
 |---|---|
 | Windows 10 or Windows 11 (x64) | `arsandbox-tc-0.1.0-windows-setup.exe` |
 | Windows 10/11 portable (no install) | `arsandbox-tc-0.1.0-windows-x64.zip` |
-| Linux Mint 22 / Ubuntu 24.04 (amd64) | `arsandbox-tc-0.1.0-mint22-ubuntu24.04.deb` |
-| Debian 13 "trixie" (amd64) | `arsandbox-tc-0.1.0-debian13.deb` |
+| Linux Mint 22.x / Ubuntu 24.04 (amd64) | `arsandbox-tc-0.1.0-mint22-ubuntu24.04.deb` |
+| Linux Mint 21.x / Ubuntu 22.04 LTS (amd64) | `arsandbox-tc-0.1.0-mint21-ubuntu22.04.deb` |
+| Debian 13 "trixie" / LMDE 7 (amd64) | `arsandbox-tc-0.1.0-debian13.deb` |
+| Debian 12 "bookworm" / LMDE 6 (amd64) | `arsandbox-tc-0.1.0-debian12.deb` |
 
 Step-by-step instructions for non-technical users (including the one-time Windows WinUSB camera step and SmartScreen explanation): **[docs/guide/install.md](../guide/install.md)**.
 
