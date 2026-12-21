@@ -1,0 +1,12 @@
+# Converted from the fork's bin/ world script for abyss.
+# In the C++ fork this world also has reaction-diffusion, the abyss creatures, which AR Sandbox TC does not have yet.
+label = "The Abyss"
+heightColorMap = "Abyss.cpt"
+useContourLines = true
+contourLineSpacing = 10.0
+waterColor = [0.14, 0.0, 0.35]
+waterReflectionColor = [0.77, 0.53, 1.0]
+waterSpeed = 0.35
+waterAttenuation = 0.95
+evaporationRate = -0.03
+rainStrength = 0.04

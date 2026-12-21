@@ -1,0 +1,12 @@
+# Converted from the fork's bin/ world script for kelp-forest.
+# In the C++ fork this world also has slime (physarum), which AR Sandbox TC does not have yet.
+label = "Kelp Forest"
+heightColorMap = "KelpForest.cpt"
+useContourLines = true
+contourLineSpacing = 5.0
+waterColor = [0.0, 0.27, 0.43]
+waterReflectionColor = [0.78, 0.5, 1.0]
+waterSpeed = 0.55
+waterAttenuation = 0.93
+evaporationRate = -0.08
+rainStrength = 0.08

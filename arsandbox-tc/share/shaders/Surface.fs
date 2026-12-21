@@ -1,7 +1,8 @@
 /***********************************************************************
 Surface - Fragment shader main function of the sand surface, as
 SurfaceRenderer.cpp assembles it. The pieces SurfaceAddContourLines.fs and
-SurfaceAddWaterColor.fs come before it when in use.
+SurfaceAddWaterColor.fs come before it when in use, and TC's
+SurfaceAddLayers.fs.
 Copyright (c) 2012-2025 Oliver Kreylos
 Upgraded to GLSL 3.30 core for AR Sandbox TC, 2026.
 
@@ -18,9 +19,11 @@ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
 General Public License for more details.
 ***********************************************************************/
 
+#ifndef LAYERS // SurfaceAddLayers.fs declares them
 uniform sampler1D heightColorMapSampler;
 
 in float heightColorMapTexCoord; // Texture coordinate for the height color map
+#endif
 
 out vec4 fragColor;
 
@@ -28,6 +31,11 @@ void main()
 	{
 	/* Get the fragment's color from the height color map: */
 	vec4 baseColor=texture(heightColorMapSampler,heightColorMapTexCoord);
+	
+	#ifdef LAYERS
+	/* TC: the animation layers, before the lines and the water so both stay on top: */
+	addLayers(baseColor);
+	#endif
 	
 	#ifdef CONTOUR_LINES
 	/* Modulate the base color by contour line color: */

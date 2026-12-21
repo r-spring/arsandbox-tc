@@ -85,6 +85,9 @@ impl Program {
     pub fn vec4(&self, gl: &glow::Context, name: &str, v: [f32; 4]) {
         unsafe { gl.uniform_4_f32_slice(self.loc(gl, name).as_ref(), &v) }
     }
+    pub fn vec4s(&self, gl: &glow::Context, name: &str, v: &[[f32; 4]]) {
+        unsafe { gl.uniform_4_f32_slice(self.loc(gl, name).as_ref(), v.as_flattened()) }
+    }
     /// Uploads a row-major double matrix as the C++ program does: each entry rounded to float.
     pub fn mat4(&self, gl: &glow::Context, name: &str, m: &Mat4) {
         unsafe { gl.uniform_matrix_4_f32_slice(self.loc(gl, name).as_ref(), false, &column_major(m)) }

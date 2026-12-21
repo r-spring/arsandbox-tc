@@ -8,6 +8,9 @@ the projector. It has its own camera code for the Kinect v1 (Xbox 360 Kinect) an
 
 - The sandbox runs: sand colours, contour lines, water, rain and drain keys, colour maps, a settings file and a
   control port for commands.
+- Worlds: 14 looks from the C++ fork, and a look editor in a window of its own for sand colours, water colours and
+  up to eight animation layers (fractals and other patterns) over the sand
+  ([docs/guide/worlds-and-editor.md](docs/guide/worlds-and-editor.md)).
 - The set-up screens find the box and calibrate the projector.
 - Depth comes from a Kinect v1, from a recording, or from built-in landscapes when no camera is plugged in. Other
   depth cameras can be added in one module ([docs/guide/adding-a-sensor.md](docs/guide/adding-a-sensor.md)).
@@ -28,7 +31,8 @@ the projector. It has its own camera code for the Kinect v1 (Xbox 360 Kinect) an
 | `arsandbox-tc --help` | Every option. |
 
 Keys: `1` rain everywhere and `2` drain, while held; `R` rain and `F` dry under the mouse pointer, while held; `3` and
-`4` step through the colour maps; `Esc` quits.
+`4` step through the colour maps; `PageUp` and `PageDown` step through the worlds; `E` opens the look editor; `Esc`
+quits.
 
 Settings are in `sandbox.toml` in `~/.config/arsandbox` (Linux) or `%APPDATA%\arsandbox` (Windows). The file is
 optional; each setting it leaves out keeps its default. The log, `arsandbox-tc.log`, is in the same folder.
@@ -53,7 +57,8 @@ recorded output and runs with [tools/g1/run-g1.sh](tools/g1/run-g1.sh).
 - Scopes, one per part: [docs/scopes/](docs/scopes/README.md)
 - Plan for step 0: [docs/plans/2026-12-20-step-0-proofs.md](docs/plans/2026-12-20-step-0-proofs.md)
 - Results of proof and comparison runs: [docs/results/](docs/results/)
-- Guides: [installing](docs/guide/install.md), [adding a depth camera](docs/guide/adding-a-sensor.md)
+- Guides: [installing](docs/guide/install.md), [worlds and the look editor](docs/guide/worlds-and-editor.md),
+  [adding a depth camera](docs/guide/adding-a-sensor.md)
 
 ## Licence
 

@@ -1,0 +1,11 @@
+# Converted from the fork's bin/ world script for vanilla-default.
+label = "Classic"
+heightColorMap = "HeightColorMap.cpt"
+useContourLines = true
+contourLineSpacing = 0.75
+waterColor = [0.0, 0.22, 0.95]
+waterReflectionColor = [0.82, 0.92, 1.0]
+waterSpeed = 1.0
+waterAttenuation = 0.93
+evaporationRate = -0.05
+rainStrength = 0.1

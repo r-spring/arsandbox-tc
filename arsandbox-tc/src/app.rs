@@ -5,8 +5,10 @@
 // Public License as published by the Free Software Foundation; either version 2 of the License, or (at your
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
+mod editor;
+
 use crate::boxlayout::BoxLayout;
-use crate::colormap::ColorMap;
+use crate::colormap::{self, ColorMap, Stop};
 use crate::control::{self, Command, ControlPort, Request};
 use crate::depth::{self, file::DepthFile, file::FileSource, mark_no_reading, DepthSource, RawFrame};
 use crate::filter::{FilterSettings, FilterThread, FrameFilter};
@@ -15,11 +17,13 @@ use crate::gl::glow;
 use crate::picture::Picture;
 use crate::settings::{self, ColorMode, Settings};
 use crate::setup::{projector, ui::SCREEN_FILE, ui::WINDOW_FILE};
-use crate::terrain::Terrain;
+use crate::layers::{Layer, Layers, WaterGrids};
+use crate::terrain::{Terrain, WaterLook};
 use crate::water::{self, Adders, Rain, Water, WaterSettings};
+use crate::world::{self, World};
 use crate::{dump, log, platform};
 use glow::HasContext;
-use glutin::config::{ConfigTemplateBuilder, GlConfig};
+use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
 use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, NotCurrentGlContext, PossiblyCurrentContext, Version};
 use glutin::display::{GetGlDisplay, GlDisplay};
 use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
@@ -50,6 +54,8 @@ pub struct Options {
     pub script: Option<PathBuf>,
     /// `--cpp-edge-walls`: the C++ program's leaking edge walls, for the comparisons with it (tools/g1).
     pub cpp_edge_walls: bool,
+    /// `--editor`: the look editor opens with the sandbox.
+    pub editor: bool,
     pub screenshots: Vec<(u64, PathBuf)>,
     /// The settings file; `platform::settings_file()` when not given. A missing file means the defaults.
     pub settings: Option<PathBuf>,
@@ -131,6 +137,8 @@ fn window_mismatch(text: &str, viewport: (usize, usize)) -> Option<String> {
 enum KeyAction {
     Quit,
     ColorMap(isize),
+    World(isize),
+    Editor,
     /// Rain everywhere, drain everywhere, rain at the pointer, dry at the pointer: held.
     Water(usize),
 }
@@ -144,6 +152,12 @@ fn key_action(s: &Settings, name: &str) -> Option<KeyAction> {
         Some(KeyAction::ColorMap(-1))
     } else if is(&s.key_next_color_map) {
         Some(KeyAction::ColorMap(1))
+    } else if is(&s.key_previous_world) {
+        Some(KeyAction::World(-1))
+    } else if is(&s.key_next_world) {
+        Some(KeyAction::World(1))
+    } else if is(&s.key_editor) {
+        Some(KeyAction::Editor)
     } else {
         water.iter().position(|k| is(k)).map(KeyAction::Water)
     }
@@ -186,6 +200,8 @@ fn water_settings(s: &Settings) -> WaterSettings {
 enum Feed {
     /// One depth frame read and filtered per drawn frame (`--fixed-step` with a recorded stream).
     Lockstep { file: DepthFile, filter: Box<FrameFilter>, valid: (u16, u16) },
+    /// The same for a built-in landscape: the next generated frame per drawn frame, so test pictures repeat exactly.
+    SyntheticLockstep { generator: Box<depth::synth::SceneGenerator>, filter: Box<FrameFilter>, valid: (u16, u16) },
     Live { filter: FilterThread, source: Box<dyn DepthSource> },
 }
 
@@ -230,6 +246,20 @@ struct Sandbox {
     snow_melt_max: f64,
     sand_changed: bool,
     last_frame: Option<Instant>,
+    /// The settings as the sandbox started, which a world's look goes back to before it sets its own.
+    start_settings: Settings,
+    /// The animation layers on the sand, drawn by `layer_gpu` (`None` when the graphics cannot draw them).
+    layers: Vec<Layer>,
+    layer_gpu: Option<Layers>,
+    /// The latest animation errors, for the editor.
+    layer_errors: Vec<String>,
+    /// The user's folder first, then the program's.
+    world_dirs: Vec<PathBuf>,
+    animation_dirs: Vec<PathBuf>,
+    /// The world shown, by file name.
+    world: Option<String>,
+    /// Colours edited in the editor and not saved yet; shown instead of `heightColorMap`'s.
+    preview_stops: Option<Vec<Stop>>,
 }
 
 fn load_script(path: &Path) -> Result<BTreeMap<u64, Vec<String>>, String> {
@@ -319,8 +349,13 @@ impl Sandbox {
         };
         let correction = src.pixel_correction().unwrap_or_default();
         let filter = FrameFilter::for_sandbox(depth_size.0, depth_size.1, &filter_settings, correction, &intrinsics.depth_projection, &layout.base_plane, elevation);
+        let lockstep_scene = spec.strip_prefix("synthetic:").filter(|_| opts.fixed_step.is_some()).and_then(depth::synth::scene_from_name);
         let feed = match (file_source, live_source) {
             (Some(mut f), _) => Feed::Lockstep { file: f.take_reader().expect("fresh source"), filter: Box::new(filter), valid },
+            (_, Some(_)) if lockstep_scene.is_some() => {
+                let generator = Box::new(depth::synth::SceneGenerator::new(lockstep_scene.expect("checked")));
+                Feed::SyntheticLockstep { generator, filter: Box::new(filter), valid }
+            }
             (_, Some(mut source)) => {
                 let thread = FilterThread::start(filter);
                 let mut sink = thread.sink();
@@ -377,6 +412,13 @@ impl Sandbox {
             .unwrap_or_default();
         color_maps.sort();
         let color_map_index = color_maps.iter().position(|n| *n == s.height_color_map).unwrap_or(0);
+        let layer_gpu = match Layers::new(&gl, &layout, elevation, s.scale_factor / 100.0) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                log::warn(&e);
+                None
+            }
+        };
         unsafe {
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
@@ -385,8 +427,8 @@ impl Sandbox {
         Ok(Sandbox {
             gl,
             terrain,
-            settings: s,
-            settings_dir: dir,
+            settings: s.clone(),
+            settings_dir: dir.clone(),
             layout,
             color_maps,
             color_map_index,
@@ -415,6 +457,14 @@ impl Sandbox {
             snow_melt_max,
             sand_changed: false,
             last_frame: None,
+            start_settings: s.clone(),
+            layers: Vec::new(),
+            layer_gpu,
+            layer_errors: Vec::new(),
+            world_dirs: vec![dir.join("worlds"), opts.etc.join("worlds")],
+            animation_dirs: vec![dir.join("animations"), opts.shaders.join("animations")],
+            world: None,
+            preview_stops: None,
         })
     }
 
@@ -429,6 +479,7 @@ impl Sandbox {
     /// Loads `heightColorMap` and colours from `heightMapPlane`, or the base plane.
     fn load_color_map(&mut self) -> Result<(), String> {
         let map = ColorMap::load(&find_color_map(&self.settings_dir, &self.etc, &self.settings.height_color_map))?;
+        self.preview_stops = None;
         self.terrain.set_color_map(&self.gl, &map, &color_plane(&self.settings, &self.layout));
         Ok(())
     }
@@ -445,6 +496,83 @@ impl Sandbox {
         }
     }
 
+    fn worlds(&self) -> Vec<(String, PathBuf)> {
+        world::named_files(&self.world_dirs, "toml")
+    }
+
+    /// Shows a world: its look settings over the sandbox's own, and its layers. A setting that cannot be used stops
+    /// it there, with the error.
+    fn show_world(&mut self, name: &str, path: &Path) -> Result<(), String> {
+        let w = World::load(path)?;
+        for (n, v) in w.look_values(&self.start_settings) {
+            if self.settings.get(n)? != v {
+                self.set(n, &v).map_err(|e| format!("the world {name}: {e}"))?;
+            }
+        }
+        self.layers = w.layers;
+        self.layer_errors.clear();
+        self.world = Some(name.to_string());
+        log::info(&format!("World {name}"));
+        Ok(())
+    }
+
+    fn show_world_named(&mut self, name: &str) -> Result<(), String> {
+        let found = self.worlds().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
+        let (n, p) = found.ok_or_else(|| format!("there is no world called {name}"))?;
+        self.show_world(&n, &p)
+    }
+
+    /// The next (1) or previous (-1) world in name order; the first or last when none is shown.
+    fn step_world(&mut self, delta: isize) -> Result<(), String> {
+        let worlds = self.worlds();
+        if worlds.is_empty() {
+            return Err("there are no worlds".into());
+        }
+        let n = worlds.len() as isize;
+        let at = self.world.as_ref().and_then(|w| worlds.iter().position(|(m, _)| m.eq_ignore_ascii_case(w)));
+        let i = match at {
+            Some(i) => (i as isize + delta).rem_euclid(n),
+            None if delta > 0 => 0,
+            None => n - 1,
+        } as usize;
+        let (name, path) = &worlds[i];
+        self.show_world(name, path)
+    }
+
+    /// The colours of the map shown: the edited ones, else the file's.
+    fn color_stops(&self) -> Result<Vec<Stop>, String> {
+        match &self.preview_stops {
+            Some(s) => Ok(s.clone()),
+            None => colormap::load_stops(&find_color_map(&self.settings_dir, &self.etc, &self.settings.height_color_map)),
+        }
+    }
+
+    /// Shows edited colours on the sand until they are saved or another colour map is chosen.
+    fn preview_colors(&mut self, stops: Vec<Stop>) -> Result<(), String> {
+        let map = ColorMap::from_stops(&stops)?;
+        self.terrain.set_color_map(&self.gl, &map, &color_plane(&self.settings, &self.layout));
+        self.preview_stops = Some(stops);
+        Ok(())
+    }
+
+    /// Saves what is shown as a world in the user's world folder, with edited colours as a colour map of the same
+    /// name, and shows it as that world. Returns the world file.
+    fn save_world(&mut self, name: &str, label: &str) -> Result<PathBuf, String> {
+        let name = world::file_name(name).ok_or("Give the world a name.")?;
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().expect("a folder")).and_then(|_| std::fs::write(path, text)).map_err(|e| format!("Cannot write {}: {e}", path.display()))
+        };
+        if let Some(stops) = self.preview_stops.clone() {
+            let file = format!("colormaps/{name}.cpt");
+            write(&self.settings_dir.join(&file), &colormap::cpt_text(&stops))?;
+            self.set("heightColorMap", &file)?;
+        }
+        let path = self.settings_dir.join("worlds").join(format!("{name}.toml"));
+        write(&path, &World::of(label.trim(), &self.settings, &self.layers).to_toml())?;
+        self.world = Some(name);
+        Ok(path)
+    }
+
     /// Changes one setting while running, as Sandbox.cpp's control pipe does. Settings that only take effect at
     /// start are refused, so a command never looks as if it worked when it did not; a refused change changes nothing.
     fn set(&mut self, name: &'static str, value: &str) -> Result<(), String> {
@@ -453,7 +581,7 @@ impl Sandbox {
         let (s, ws) = (&self.settings, &mut self.water_settings);
         let applied = match name {
             // Read where they are used, each frame.
-            "useContourLines" | "contourLineSpacing" | "waterOpacity" => Ok(()),
+            "useContourLines" | "contourLineSpacing" | "waterOpacity" | "waterColor" | "waterReflectionColor" => Ok(()),
             "heightColorMap" | "heightMapPlane" => self.load_color_map(),
             "waterSpeed" => Ok(ws.water_speed = s.water_speed),
             "waterMaxSteps" => Ok(ws.water_max_steps = s.water_max_steps),
@@ -513,6 +641,8 @@ impl Sandbox {
                 "ok".into()
             }
             Command::Ping(word) => word.map_or("pong".into(), |w| format!("pong {w}")),
+            Command::World(name) => self.show_world_named(&name).map_or_else(|e| format!("error {e}"), |_| "ok".into()),
+            Command::StepWorld(d) => self.step_world(d).map_or_else(|e| format!("error {e}"), |_| "ok".into()),
             Command::Quit => {
                 self.quit = true;
                 "ok".into()
@@ -571,6 +701,11 @@ impl Sandbox {
                     return Ok(false);
                 }
             },
+            Feed::SyntheticLockstep { generator, filter, valid } => {
+                let mut data = generator.next_frame();
+                mark_no_reading(&mut data, *valid);
+                Some(filter.process(&data).to_vec())
+            }
             Feed::Live { filter, .. } => filter.take_new().map(|f| f.data),
         };
         if let Some(d) = new_depth {
@@ -609,11 +744,36 @@ impl Sandbox {
             self.gl.viewport(0, 0, self.viewport.0 as i32, self.viewport.1 as i32);
             self.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
         }
+        let time = self.app_time();
+        let layer_look = match self.layer_gpu.as_mut() {
+            Some(g) => {
+                let dirs = &self.animation_dirs;
+                let find = |name: &str| world::named_files(dirs, "fs").into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, p)| p);
+                let water = self.water.as_ref().map(|w| {
+                    let (quantity, bathymetry) = w.grids();
+                    WaterGrids { quantity, bathymetry, size: w.size() }
+                });
+                let (look, errors) = g.render(&self.gl, &self.terrain, water, &self.layers, time, self.terrain.color_range(), find);
+                for e in &errors {
+                    log::warn(e);
+                }
+                if !errors.is_empty() {
+                    self.layer_errors = errors;
+                }
+                look
+            }
+            None => None,
+        };
+        unsafe {
+            self.gl.viewport(0, 0, self.viewport.0 as i32, self.viewport.1 as i32);
+        }
         let s = &self.settings;
         let contour = s.use_contour_lines.then(|| 1.0 / s.contour_line_spacing as f32);
-        let (opacity, time) = (s.water_opacity as f32, self.app_time() as f32);
-        let look = self.water.as_mut().map(|w| w.look(&self.gl, opacity, time));
-        self.terrain.draw(&self.gl, self.viewport, &self.projection, contour, look.as_ref())?;
+        let (opacity, time) = (s.water_opacity as f32, time as f32);
+        let rgb = |c: [f64; 3]| c.map(|x| x as f32);
+        let (color, reflection_color) = (rgb(s.water_color), rgb(s.water_reflection_color));
+        let look = self.water.as_mut().map(|w| WaterLook { color, reflection_color, ..w.look(&self.gl, opacity, time) });
+        self.terrain.draw(&self.gl, self.viewport, &self.projection, contour, look.as_ref(), layer_look.as_ref())?;
         if let (Some(w), Some(rain)) = (&self.water, self.pointer_rain()) {
             w.draw_marker(&self.gl, &self.projection, rain.center, rain.radius);
         }
@@ -663,6 +823,8 @@ impl Sandbox {
 struct Win {
     egui: egui_glow::EguiGlow,
     gl: Arc<glow::Context>,
+    /// The GL configuration, for the editor's window.
+    config: Config,
     srgb: bool,
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
@@ -683,6 +845,7 @@ struct App {
     pointer_hidden: bool,
     /// The projector's screen was not found; shown with the sandbox's notices.
     screen_notice: Option<String>,
+    editor: Option<editor::Editor>,
 }
 
 impl App {
@@ -748,7 +911,7 @@ impl App {
         };
         say(&line);
         let egui = egui_glow::EguiGlow::new(el, gl.clone(), None, Some(window.scale_factor() as f32), false);
-        Ok(Win { egui, gl, srgb, surface, context, window })
+        Ok(Win { egui, gl, config, srgb, surface, context, window })
     }
 
     fn start(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
@@ -757,6 +920,12 @@ impl App {
             let size = win.window.inner_size();
             match Sandbox::new(win.gl.clone(), &self.opts, self.settings.clone(), (size.width as usize, size.height as usize)) {
                 Ok(mut s) => {
+                    if let Some(w) = s.settings.world.clone() {
+                        if let Err(e) = s.show_world_named(&w) {
+                            log::warn(&e);
+                            s.notices.push(format!("The world {w} cannot be shown: {e}."));
+                        }
+                    }
                     if let Some(n) = self.screen_notice.take() {
                         log::warn(&n);
                         s.notices.push(n);
@@ -771,7 +940,26 @@ impl App {
             }
         }
         self.win = Some(win);
+        if self.opts.editor {
+            self.open_editor(el);
+        }
         Ok(())
+    }
+
+    /// Opens the look editor, or brings it to the front.
+    fn open_editor(&mut self, el: &ActiveEventLoop) {
+        if let Some(ed) = &self.editor {
+            ed.window.focus_window();
+            return;
+        }
+        let (Some(win), Some(s)) = (&self.win, &self.sandbox) else { return };
+        match editor::Editor::open(el, win, s) {
+            Ok(ed) => {
+                say("EDITOR open");
+                self.editor = Some(ed);
+            }
+            Err(e) => log::warn(&e),
+        }
     }
 
     /// The notices over the sand, or the start error filling the window, drawn with egui on top of the frame.
@@ -839,6 +1027,9 @@ impl App {
                 log::warn(&format!("Cannot show the frame: {e}"));
             }
         }
+        if let (Some(ed), Some(win), Some(s)) = (self.editor.as_mut(), &self.win, self.sandbox.as_mut()) {
+            ed.draw(win, s);
+        }
     }
 }
 
@@ -852,8 +1043,14 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(win) = self.win.as_ref() else { return };
+        if let Some(ed) = self.editor.as_mut().filter(|ed| ed.window.id() == id) {
+            if ed.event(win, &event) {
+                self.editor.take().expect("open").close();
+            }
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
@@ -868,6 +1065,12 @@ impl ApplicationHandler for App {
                 match key_action(&s.settings, &name) {
                     Some(KeyAction::Quit) if pressed => el.exit(),
                     Some(KeyAction::ColorMap(d)) if pressed => s.step_color_map(d),
+                    Some(KeyAction::World(d)) if pressed => {
+                        if let Err(e) = s.step_world(d) {
+                            log::warn(&e);
+                        }
+                    }
+                    Some(KeyAction::Editor) if pressed => self.open_editor(el),
                     Some(KeyAction::Water(k)) => s.water_key(k, pressed),
                     _ => {}
                 }
@@ -908,6 +1111,9 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
+        if let Some(ed) = self.editor.take() {
+            ed.close();
+        }
         if let Some(mut s) = self.sandbox.take() {
             s.delete();
         }
@@ -941,7 +1147,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     };
     let _screen = (!opts.test_run() && message.is_none()).then(platform::keep_screen_on);
     let el = EventLoop::new().map_err(|e| format!("Cannot open a window on this display: {e}"))?;
-    let mut app = App { opts, settings, port, win: None, sandbox: None, message, error: None, last_move: Instant::now(), pointer_hidden: false, screen_notice: None };
+    let mut app = App { opts, settings, port, win: None, sandbox: None, message, error: None, last_move: Instant::now(), pointer_hidden: false, screen_notice: None, editor: None };
     el.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.error {
         Some(e) => Err(e),

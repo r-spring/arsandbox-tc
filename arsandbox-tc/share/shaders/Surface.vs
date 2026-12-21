@@ -26,6 +26,10 @@ uniform mat4 waterTransform; // Transformation from camera space to water level 
 out vec2 waterTexCoord; // Texture coordinate for water level texture
 #endif
 
+#ifdef LAYERS
+uniform mat4 layerTransform; // TC: camera space to the animation layers' 0-1 coordinates
+out vec2 layerTexCoord;
+#endif
 in vec2 position; // Template vertex in depth image space
 
 out float heightColorMapTexCoord; // Texture coordinate for the height color map
@@ -48,6 +52,9 @@ void main()
 	#ifdef WATER
 	/* Transform the vertex from camera space to water level texture coordinate space: */
 	waterTexCoord=(waterTransform*vertexCc).xy;
+	#endif
+	#ifdef LAYERS
+	layerTexCoord=(layerTransform*vertexCc).xy;
 	#endif
 	
 	/* Transform vertex from depth image space to clip space: */

@@ -39,6 +39,10 @@ pub enum Command {
     Screenshot(String),
     DumpFiltered(String),
     DumpWater(String),
+    /// A world by name (a world file's name without `.toml`).
+    World(String),
+    /// The next (1) or previous (-1) world.
+    StepWorld(isize),
     Quit,
 }
 
@@ -58,11 +62,13 @@ const SETTING_WORDS: &[(&str, &str)] = &[
     ("heightMapPlane", "heightMapPlane"),
     ("useContourLines", "useContourLines"),
     ("contourLineSpacing", "contourLineSpacing"),
+    ("waterColor", "waterColor"),
+    ("waterReflectionColor", "waterReflectionColor"),
 ];
 
 /// Every other word of the C++ control pipe: features that come in later versions.
 const NOT_IN_THIS_VERSION: &[&str] = &[
-    "waterMode", "waterRoughness", "waterAbsorption", "waterColor", "waterReflectionColor", "colorCycle", "waveBurst",
+    "waterMode", "waterRoughness", "waterAbsorption", "colorCycle", "waveBurst",
     "heartsBurst", "worldLabel", "worldReset", "dippingBed", "foldedDippingBed", "dippingBedThickness", "toy", "toyLoad",
     "toyReload", "toyOpacity", "toyElev", "toyBlend", "toyMouse", "toyChannel", "toyMask", "toyEvery", "crust",
     "crustReset", "crustBand", "crustBloomTime", "crustDisturb", "crustSlimeSuppress", "rd", "rdSeed", "rdClear",
@@ -111,6 +117,10 @@ pub fn parse(line: &str) -> Result<Command, String> {
         file().map(Command::DumpFiltered)
     } else if is("dumpWater") {
         file().map(Command::DumpWater)
+    } else if is("world") {
+        if rest.is_empty() { err("world takes a world's name".into()) } else { Ok(Command::World(rest.to_string())) }
+    } else if is("nextWorld") || is("previousWorld") {
+        Ok(Command::StepWorld(if is("nextWorld") { 1 } else { -1 }))
     } else if is("quit") {
         Ok(Command::Quit)
     } else if NOT_IN_THIS_VERSION.iter().any(|w| is(w)) {
@@ -331,6 +341,11 @@ mod tests {
             ("screenshot shot 1.png", "ok", Command::Screenshot(file("shot 1.png"))),
             ("dumpFiltered f.dump", "ok", Command::DumpFiltered(file("f.dump"))),
             ("dumpWater w.dump", "ok", Command::DumpWater(file("w.dump"))),
+            ("waterColor 0.2 0.4 0.9", "ok", set("waterColor", "0.2 0.4 0.9")),
+            ("waterReflectionColor 1 1 0", "ok", set("waterReflectionColor", "1 1 0")),
+            ("world Coral Lagoon", "ok", Command::World("Coral Lagoon".into())),
+            ("nextWorld", "ok", Command::StepWorld(1)),
+            ("previousWorld", "ok", Command::StepWorld(-1)),
             ("quit", "ok", Command::Quit),
         ] {
             assert_eq!(send(port, line), Ok(answer.to_string()), "{line}");
@@ -342,7 +357,9 @@ mod tests {
     fn wrong_lines_are_answered_without_reaching_the_main_loop() {
         let control = ControlPort::start(0).unwrap();
         for (line, answer) in [
-            ("waterColor 0.2 0.4 0.9", "error not in this version"),
+            ("waterRoughness 0.2", "error not in this version"),
+            ("waterColor 0.2 0.4 2", "error waterColor must be between 0 and 1"),
+            ("world", "error world takes a world's name"),
             ("RDSEED", "error not in this version"),
             ("frobnicate", "error unknown command"),
             ("waterSpeed", "error waterSpeed takes a number"),

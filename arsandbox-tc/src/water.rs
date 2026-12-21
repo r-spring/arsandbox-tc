@@ -118,7 +118,7 @@ pub fn pointer_on_plane(projection: &Mat4, plane: &Plane, viewport: (usize, usiz
 /// plane, the origin at the corners' centroid. Returns it, its inverse and the corners projected onto the plane.
 // shortcut: built as an orthonormal matrix, not through Vrui's quaternion; equal to rounding (exact for an axis-aligned
 // box), upgrade if a tilted box must match the C++ program bit for bit.
-fn base_transform(layout: &BoxLayout) -> (Mat4, Mat4, [Vec3; 4]) {
+pub(crate) fn base_transform(layout: &BoxLayout) -> (Mat4, Mat4, [Vec3; 4]) {
     let plane = &layout.base_plane;
     let bpc = layout.corners.map(|c| plane.project(c));
     let mut c = [0.0; 3];
@@ -142,7 +142,7 @@ fn base_transform(layout: &BoxLayout) -> (Mat4, Mat4, [Vec3; 4]) {
 }
 
 /// The orthographic projection of the box `(left, right, bottom, top, near, far)`, as WaterTable2 writes it.
-fn ortho(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64) -> Mat4 {
+pub(crate) fn ortho(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64) -> Mat4 {
     let mut m = geom::IDENTITY;
     m[0][0] = 2.0 / (r - l);
     m[0][3] = -(r + l) / (r - l);
@@ -669,6 +669,11 @@ impl Water {
     }
 
     /// What the surface shader needs to colour wet sand (SurfaceRenderer's water uniforms).
+    /// The current water surface (and momentum) grid and bathymetry grid, for the animation layers.
+    pub fn grids(&self) -> (glow::Texture, glow::Texture) {
+        (self.quantity[self.current_quantity], self.bathymetry[self.current_bathymetry])
+    }
+
     pub fn look(&mut self, gl: &glow::Context, opacity: f32, animation_time: f32) -> WaterLook {
         self.apply_pending_clear(gl);
         WaterLook {

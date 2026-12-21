@@ -9,6 +9,7 @@
 use crate::colormap::ColorMap;
 use crate::depth::{lens, Intrinsics};
 use crate::geom::{self, Mat4, Plane};
+use crate::layers::LayerLook;
 use crate::gl::{self, glow, Framebuffer, Mesh, Program};
 use glow::HasContext;
 use std::path::{Path, PathBuf};
@@ -54,8 +55,10 @@ pub struct Terrain {
     depth_tex: glow::Texture,
     mesh: Mesh,
     elevation: Program,
-    /// Surface shaders by (contour lines, water), built when first needed.
-    surface: Vec<((bool, bool), Program)>,
+    /// Surface shaders by (contour lines, water, animation layers), built when first needed.
+    surface: Vec<((bool, bool, bool), Program)>,
+    /// The colour map's heights, lowest and highest, in cm.
+    color_range: (f64, f64),
     colormap_tex: glow::Texture,
     depth_projection: Mat4,
     base_plane_dic: [f32; 4],
@@ -88,6 +91,7 @@ impl Terrain {
             mesh,
             elevation,
             surface: Vec::new(),
+            color_range: (0.0, 1.0),
             colormap_tex,
             depth_projection,
             base_plane_dic,
@@ -117,6 +121,7 @@ impl Terrain {
     /// Sets the colour map and the plane heights are measured from (the base plane, or `heightMapPlane`).
     pub fn set_color_map(&mut self, gl: &glow::Context, map: &ColorMap, plane: &Plane) {
         self.height_plane_eq = map.texture_plane(plane);
+        self.color_range = (map.min, map.max);
         let flat: Vec<f32> = map.entries.iter().flatten().copied().collect();
         unsafe {
             gl.bind_texture(glow::TEXTURE_1D, Some(self.colormap_tex));
@@ -185,12 +190,20 @@ impl Terrain {
         self.draw_grid(gl);
     }
 
-    fn surface_program(&mut self, gl: &glow::Context, contour: bool, water: bool) -> Result<usize, String> {
-        if let Some(i) = self.surface.iter().position(|(k, _)| *k == (contour, water)) {
+    pub fn color_range(&self) -> (f64, f64) {
+        self.color_range
+    }
+
+    fn surface_program(&mut self, gl: &glow::Context, contour: bool, water: bool, layers: bool) -> Result<usize, String> {
+        if let Some(i) = self.surface.iter().position(|(k, _)| *k == (contour, water, layers)) {
             return Ok(i);
         }
         let mut defines = String::new();
         let mut pieces = Vec::new();
+        if layers {
+            defines.push_str("#define LAYERS 1\n");
+            pieces.push(gl::shader_source(&self.shaders, "SurfaceAddLayers.fs")?);
+        }
         if contour {
             defines.push_str("#define CONTOUR_LINES 1\n");
             pieces.push(gl::shader_source(&self.shaders, "SurfaceAddContourLines.fs")?);
@@ -205,20 +218,20 @@ impl Terrain {
         fragment.extend(pieces.iter().map(String::as_str));
         fragment.push(&fs);
         let p = Program::new(gl, "Surface", &[gl::GLSL_VERSION, &defines, &vs], &fragment)?;
-        self.surface.push(((contour, water), p));
+        self.surface.push(((contour, water, layers), p));
         Ok(self.surface.len() - 1)
     }
 
     /// Draws the surface into the current frame buffer with the combined projection and modelview `pmv`
     /// (the projector matrix). `contour_factor` is 1 / contour line spacing, or `None` for no lines.
-    pub fn draw(&mut self, gl: &glow::Context, viewport: (usize, usize), pmv: &Mat4, contour_factor: Option<f32>, water: Option<&WaterLook>) -> Result<(), String> {
+    pub fn draw(&mut self, gl: &glow::Context, viewport: (usize, usize), pmv: &Mat4, contour_factor: Option<f32>, water: Option<&WaterLook>, layers: Option<&LayerLook>) -> Result<(), String> {
         if contour_factor.is_some() {
             self.draw_corner_elevations(gl, viewport, pmv)?;
         } else if let Some(c) = self.contour.take() {
             c.fb.delete(gl);
             unsafe { gl.delete_texture(c.texture) };
         }
-        let i = self.surface_program(gl, contour_factor.is_some(), water.is_some())?;
+        let i = self.surface_program(gl, contour_factor.is_some(), water.is_some(), layers.is_some())?;
         let p = &self.surface[i].1;
         p.bind(gl);
         p.texture(gl, "depthSampler", 0, glow::TEXTURE_RECTANGLE, self.depth_tex);
@@ -241,6 +254,13 @@ impl Terrain {
             p.float(gl, "waterAnimationTime", wl.animation_time);
             p.vec3(gl, "waterColor", wl.color);
             p.vec3(gl, "waterReflectionColor", wl.reflection_color);
+        }
+        if let Some(l) = layers {
+            p.mat4(gl, "layerTransform", &l.transform);
+            p.texture(gl, "layerSampler", 6, glow::TEXTURE_2D_ARRAY, l.texture);
+            p.vec2(gl, "layerSize", l.size);
+            p.int(gl, "layerCount", l.params.len() as i32);
+            p.vec4s(gl, "layerParams", &l.params);
         }
         p.mat4(gl, "projectionModelviewDepthProjection", &geom::mul(pmv, &self.depth_projection));
         self.draw_grid(gl);

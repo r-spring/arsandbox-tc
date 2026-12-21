@@ -23,6 +23,8 @@ pub enum Kind {
     Size,
     /// A plane `nx ny nz offset` in camera space, as `-hmp` takes it.
     Plane,
+    /// Red, green and blue, each 0 to 1.
+    Color,
     Text,
     /// One of the words; a word ending in `:` stands for itself followed by any text.
     Choice(&'static [&'static str]),
@@ -100,12 +102,15 @@ pub const TABLE: &[Def] = &[
     d("waterOpacity", Float, 0.0, 100.0, "2", "per cm", Inverse, "How fast deeper water hides the sand."),
     // Today 3 x Vrui's pick distance: 2 x 0.5 x uiFontTextHeight 0.6 inches, times boxSize/displaySize
     // (78.62 cm / 13.75 in for etc/BoxLayout.txt), so 3 x 0.6 x 5.718 = 10.29 cm on the exhibit.
+    d("waterColor", Color, 0.0, 1.0, "0 0 1", "red green blue, 0 to 1", No, "Colour of the water."),
+    d("waterReflectionColor", Color, 0.0, 1.0, "1 1 1", "red green blue, 0 to 1", No, "Colour of the glints on the water."),
     d("rainRadius", Float, 0.5, 100.0, "10.3", "cm", Scaled, "Radius of the rain disc under the pointer."),
     // The terrain picture (part 3).
     d("heightColorMap", Text, 0.0, 0.0, "HeightColorMap.cpt", "", No, "Colour map: a file in the colour map folders, or a full path."),
     d("heightMapPlane", Plane, -INF, INF, "", "", No, "Plane nx ny nz offset to colour heights from instead of the base plane; not set by default."),
     d("useContourLines", Bool, 0.0, 0.0, "true", "", No, "Draw contour lines."),
     d("contourLineSpacing", Float, 0.1, 100.0, "2", "cm", Scaled, "Height between contour lines."),
+    d("world", Text, 0.0, 0.0, "", "", No, "World to start with: a world file's name without .toml; not set by default."),
     d("colorMode", Choice(&["auto", "srgb", "plain"]), 0.0, 0.0, "auto", "", No, "Gamma-corrected (srgb) or plain colours; auto is srgb when the screen offers it."),
     // Files, by name in the settings folder or as a full path.
     d("boxLayoutFile", Text, 0.0, 0.0, "BoxLayout.txt", "", No, "The box layout."),
@@ -124,6 +129,9 @@ pub const TABLE: &[Def] = &[
     d("keyQuit", Text, 0.0, 0.0, "Escape", "", No, "Key that quits."),
     d("keyPreviousColorMap", Text, 0.0, 0.0, "3", "", No, "Key for the previous colour map."),
     d("keyNextColorMap", Text, 0.0, 0.0, "4", "", No, "Key for the next colour map."),
+    d("keyPreviousWorld", Text, 0.0, 0.0, "PageUp", "", No, "Key for the previous world."),
+    d("keyNextWorld", Text, 0.0, 0.0, "PageDown", "", No, "Key for the next world."),
+    d("keyEditor", Text, 0.0, 0.0, "E", "", No, "Key that opens the look editor."),
     // The set-up (part 5).
     d("discRadius", Float, 1.0, 50.0, "6", "cm", Scaled, "Radius of the disc held up in the projector calibration."),
     d("gridSize", Size, 2.0, 16.0, "4 3", "points", No, "Crosshair positions across and down in the projector calibration."),
@@ -162,12 +170,16 @@ pub struct Settings {
     pub global_water_drain_rate: f64,
     pub rain_elevation_range: [f64; 2],
     pub water_opacity: f64,
+    pub water_color: [f64; 3],
+    pub water_reflection_color: [f64; 3],
     pub rain_radius: f64,
     pub height_color_map: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height_map_plane: Option<[f64; 4]>,
     pub use_contour_lines: bool,
     pub contour_line_spacing: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world: Option<String>,
     pub color_mode: ColorMode,
     pub box_layout_file: String,
     pub projector_matrix_file: String,
@@ -184,6 +196,9 @@ pub struct Settings {
     pub key_quit: String,
     pub key_previous_color_map: String,
     pub key_next_color_map: String,
+    pub key_previous_world: String,
+    pub key_next_world: String,
+    pub key_editor: String,
     pub disc_radius: f64,
     pub grid_size: [u32; 2],
 }
@@ -209,6 +224,11 @@ impl Settings {
     pub fn get(&self, name: &str) -> Result<String, String> {
         let d = find(name).ok_or_else(|| format!("unknown setting {name}"))?;
         Ok(self.table().get(d.name).map_or("none".into(), show))
+    }
+
+    /// The value as the settings file writes it; `None` for a setting that is not set.
+    pub fn value(&self, name: &str) -> Option<Value> {
+        self.table().get(find(name)?.name).cloned()
     }
 
     /// Sets one setting by name; an unknown name, a wrong value or one out of range is an error and changes nothing.
@@ -398,9 +418,10 @@ fn fit(d: &Def, raw: Raw, clamp: bool) -> Result<(Value, Option<String>), String
         (Source, Raw::Text(s)) if crate::depth::KINDS.iter().any(|k| k.0.eq_ignore_ascii_case(s.split(':').next().unwrap_or(""))) => {
             Ok((Value::String(s), None))
         }
-        (Int | Float | Interval | Size | Plane, Raw::Nums(mut n)) => {
+        (Int | Float | Interval | Size | Plane | Color, Raw::Nums(mut n)) => {
             let count = match d.kind {
                 Interval | Size => 2,
+                Color => 3,
                 Plane => 4,
                 _ => 1,
             };
@@ -439,6 +460,7 @@ fn wrong(d: &Def) -> String {
         Interval => "two numbers, low then high".into(),
         Size => "two whole numbers".into(),
         Plane => "four numbers".into(),
+        Color => "three numbers from 0 to 1: red, green, blue".into(),
         Text => "a name".into(),
         Source => format!("a depth source: {}", crate::depth::KINDS.iter().map(|k| k.1).collect::<Vec<_>>().join("; ")),
         Choice(words) => {
@@ -450,7 +472,7 @@ fn wrong(d: &Def) -> String {
 }
 
 /// A value in the form `set` takes: text without quotes, numbers separated by spaces.
-fn show(v: &Value) -> String {
+pub fn show(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Array(a) => a.iter().map(show).collect::<Vec<_>>().join(" "),
@@ -508,11 +530,14 @@ mod tests {
             globalWaterDrainRate = 1.5
             rainElevationRange = [-5, 15]
             waterOpacity = 1.5
+            waterColor = [0.1, 0.2, 0.9]
+            waterReflectionColor = [1, 0.5, 0]
             rainRadius = 8.0
             heightColorMap = "VanillaTopo.cpt"
             heightMapPlane = [0.0, 0.0, 1.0, -120.0]
             useContourLines = false
             contourLineSpacing = 1.5
+            world = "coral-lagoon"
             colorMode = "plain"
             boxLayoutFile = "/srv/sandbox/BoxLayout.txt"
             projectorMatrixFile = 'C:\Sandbox\ProjectorMatrix.dat'
@@ -528,6 +553,9 @@ mod tests {
             keyQuit = "F10"
             keyPreviousColorMap = "PageUp"
             keyNextColorMap = "PageDown"
+            keyPreviousWorld = "Home"
+            keyNextWorld = "End"
+            keyEditor = "F2"
             discRadius = 7.5
             gridSize = [5, 4]
             waterColour = [0.1, 0.2, 0.9]
@@ -558,11 +586,14 @@ mod tests {
             global_water_drain_rate: 1.5,
             rain_elevation_range: [-5.0, 15.0],
             water_opacity: 1.5,
+            water_color: [0.1, 0.2, 0.9],
+            water_reflection_color: [1.0, 0.5, 0.0],
             rain_radius: 8.0,
             height_color_map: "VanillaTopo.cpt".into(),
             height_map_plane: Some([0.0, 0.0, 1.0, -120.0]),
             use_contour_lines: false,
             contour_line_spacing: 1.5,
+            world: Some("coral-lagoon".into()),
             color_mode: ColorMode::Plain,
             box_layout_file: "/srv/sandbox/BoxLayout.txt".into(),
             projector_matrix_file: r"C:\Sandbox\ProjectorMatrix.dat".into(),
@@ -578,6 +609,9 @@ mod tests {
             key_quit: "F10".into(),
             key_previous_color_map: "PageUp".into(),
             key_next_color_map: "PageDown".into(),
+            key_previous_world: "Home".into(),
+            key_next_world: "End".into(),
+            key_editor: "F2".into(),
             disc_radius: 7.5,
             grid_size: [5, 4],
         };

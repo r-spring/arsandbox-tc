@@ -70,35 +70,57 @@ fn vrui_number(s: &str) -> Option<f64> {
     (i == b.len()).then_some(result)
 }
 
+/// One colour map entry: a height and its colour, red, green and blue from 0 to 1.
+pub type Stop = (f64, [f32; 3]);
+
+/// The entries of a colour map, as `ColorMap::parse` reads them.
+pub fn parse_stops(text: &str, cpt: bool) -> Result<Vec<Stop>, String> {
+    let mut stops = Vec::new();
+    for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        let err = || format!("line {} is not a colour map entry", n + 1);
+        let line = if cpt { line.to_string() } else { line.split_once(',').map(|(k, rest)| format!("{k} {rest}")).ok_or_else(err)? };
+        let v: Vec<f64> = line.split_whitespace().map(vrui_number).collect::<Option<_>>().ok_or_else(err)?;
+        if v.len() != 4 {
+            return Err(err());
+        }
+        let s = if cpt { 255.0 } else { 1.0 };
+        stops.push((v[0], [(v[1] / s) as f32, (v[2] / s) as f32, (v[3] / s) as f32]));
+    }
+    Ok(stops)
+}
+
+pub fn load_stops(path: &Path) -> Result<Vec<Stop>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read the colour map {}: {e}", path.display()))?;
+    let cpt = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cpt"));
+    parse_stops(&text, cpt).map_err(|e| format!("The colour map {} cannot be used: {e}.", path.display()))
+}
+
+/// The stops as a `.cpt` file, which the C++ program reads too. Colours are rounded to whole 0-255 steps.
+pub fn cpt_text(stops: &[Stop]) -> String {
+    stops.iter().map(|(h, c)| format!("{h} {} {} {}\n", (c[0] * 255.0).round(), (c[1] * 255.0).round(), (c[2] * 255.0).round())).collect()
+}
+
 impl ColorMap {
     /// Reads a colour map. `.cpt` lines are `key r g b` with 0-255 colours; other files are `key, r g b` with 0-1.
     pub fn parse(text: &str, cpt: bool) -> Result<ColorMap, String> {
-        let mut keys = Vec::new();
-        let mut colors = Vec::new();
-        for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-            let err = || format!("line {} is not a colour map entry", n + 1);
-            let line = if cpt { line.to_string() } else { line.split_once(',').map(|(k, rest)| format!("{k} {rest}")).ok_or_else(err)? };
-            let v: Vec<f64> = line.split_whitespace().map(vrui_number).collect::<Option<_>>().ok_or_else(err)?;
-            if v.len() != 4 {
-                return Err(err());
-            }
-            keys.push(v[0]);
-            let s = if cpt { 255.0 } else { 1.0 };
-            colors.push([(v[1] / s) as f32, (v[2] / s) as f32, (v[3] / s) as f32, 1.0]);
-        }
-        if keys.is_empty() {
-            return Err("the colour map has no entries".into());
-        }
-        if keys.windows(2).any(|k| k[1] < k[0]) {
-            return Err("the colour map keys do not go up".into());
-        }
-        Ok(Self::from_keys(&keys, &colors))
+        Self::from_stops(&parse_stops(text, cpt)?)
     }
 
     pub fn load(path: &Path) -> Result<ColorMap, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read the colour map {}: {e}", path.display()))?;
-        let cpt = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cpt"));
-        Self::parse(&text, cpt).map_err(|e| format!("The colour map {} cannot be used: {e}.", path.display()))
+        Self::from_stops(&load_stops(path)?).map_err(|e| format!("The colour map {} cannot be used: {e}.", path.display()))
+    }
+
+    /// The map of the given stops: heights going up, each with its colour (0 to 1).
+    pub fn from_stops(stops: &[Stop]) -> Result<ColorMap, String> {
+        if stops.is_empty() {
+            return Err("the colour map has no entries".into());
+        }
+        if stops.windows(2).any(|s| s[1].0 < s[0].0) {
+            return Err("the colour map keys do not go up".into());
+        }
+        let keys: Vec<f64> = stops.iter().map(|s| s.0).collect();
+        let colors: Vec<[f32; 4]> = stops.iter().map(|s| [s.1[0], s.1[1], s.1[2], 1.0]).collect();
+        Ok(Self::from_keys(&keys, &colors))
     }
 
     /// Vrui's `GLColorMap::setColors`: piecewise-linear colours sampled at 256 even steps.
@@ -169,6 +191,17 @@ mod tests {
         assert_eq!(other.entries[255], [1.0, 0.0, 0.0, 1.0]);
         assert!(ColorMap::parse("0 0 0\n", true).is_err());
         assert!(ColorMap::parse("1 0 0 0\n0 0 0 0\n", true).is_err());
+    }
+
+    #[test]
+    fn written_stops_read_back() {
+        let stops = vec![(-12.5, [0.0, 0.2, 1.0]), (0.0, [1.0, 1.0, 1.0]), (30.0, [0.5, 0.0, 0.0])];
+        let back = parse_stops(&cpt_text(&stops), true).unwrap();
+        assert_eq!(back.len(), 3);
+        for (a, b) in stops.iter().zip(&back) {
+            assert_eq!(a.0, b.0);
+            assert!(a.1.iter().zip(&b.1).all(|(x, y)| (x - y).abs() <= 0.5 / 255.0 + 1e-6), "{a:?} {b:?}");
+        }
     }
 
     #[test]
