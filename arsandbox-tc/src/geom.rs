@@ -109,7 +109,7 @@ pub fn invert(m: &Mat4) -> Option<Mat4> {
                 piv = row;
             }
         }
-        if a[piv][col] == 0.0 {
+        if !a[piv][col].is_finite() || a[piv][col] == 0.0 {
             return None;
         }
         a.swap(col, piv);
