@@ -13,7 +13,8 @@ File names in these scopes that are not in this folder (source files such as `Sa
 are files of the C++ fork, https://github.com/r-spring/arsandbox. `01-inventory.md`, `02-windows-landscape.md`,
 `03-review.md` and the "December plan" (`WINDOWS-REWRITE-PLAN.md`) are in the fork's `docs/rewrite/`.
 
-Status: scopes approved by the owner on 2026-12-20. Nothing is built yet.
+Status: scopes 1 to 8 approved by the owner on 2026-12-20; their code is on the branch, G1 passed on Linux, G2 to G4
+still open. Scope 9 (the fork features) written 2026-12-21, waiting for the owner.
 
 ## Decided
 
@@ -100,6 +101,7 @@ These are my calls unless the table above says the owner decided them. Each is o
 | 6 | Program shell | Window, start-up, settings, keys, control port, logging | | `06-shell.md` |
 | 7 | Packaging | Linux package, Windows installer, automatic builds, guide | 1, 5, 6 | `07-packaging.md` |
 | 8 | Verification | Reference data from the C++ program, gates, rig and Windows checks | see below | `08-verification.md` |
+| 9 | Fork features | Overlays, colour cycling, world label, abyss game, hands, auto-cycle and arcade buttons | 2, 3, 4, 6 | `09-fork-features.md` |
 
 The shell's bare form (a window, the frame loop, settings) needs nothing and comes first; parts 1 to 5 then plug
 into it, and its commands and settings grow with them. Verification runs both ways: its reference build, dump tools
