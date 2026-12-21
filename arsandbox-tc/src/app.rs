@@ -935,10 +935,7 @@ impl App {
             .build(el, template, |configs| configs.reduce(|a, b| if b.srgb_capable() == want_srgb && a.srgb_capable() != want_srgb { b } else { a }).expect("a GL config"))
             .map_err(|e| format!("This PC's graphics cannot open an OpenGL window: {e}"))?;
         let window = window.ok_or("The window could not be created.")?;
-        let srgb = want_srgb && config.srgb_capable();
-        if self.settings.color_mode == ColorMode::Srgb && !srgb {
-            log::warn("colorMode is srgb, but this screen offers no gamma-corrected colours: plain colours are used.");
-        }
+        let mut srgb = want_srgb && config.srgb_capable();
         let raw = window.window_handle().map_err(|e| e.to_string())?.as_raw();
         let ctx_attrs = ContextAttributesBuilder::new()
             .with_profile(GlProfile::Core)
@@ -946,9 +943,22 @@ impl App {
             .build(Some(raw));
         let display = config.display();
         let not_current = unsafe { display.create_context(&config, &ctx_attrs) }.map_err(|e| format!("This PC's graphics do not offer OpenGL 3.3: {e}"))?;
-        let surface_attrs = window.build_surface_attributes(SurfaceAttributesBuilder::new().with_srgb(Some(srgb))).map_err(|e| e.to_string())?;
-        let surface = unsafe { display.create_window_surface(&config, &surface_attrs) }.map_err(|e| e.to_string())?;
-        let context = not_current.make_current(&surface).map_err(|e| e.to_string())?;
+        let surface_for = |srgb: bool| {
+            let attrs = window.build_surface_attributes(SurfaceAttributesBuilder::new().with_srgb(Some(srgb))).map_err(|e| e.to_string())?;
+            unsafe { display.create_window_surface(&config, &attrs) }.map_err(|e| format!("OpenGL cannot draw into the window: {e}"))
+        };
+        // Some drivers offer gamma-corrected configs but refuse such a window (Mesa on Wayland): plain colours then.
+        let surface = match surface_for(srgb) {
+            Err(_) if srgb => {
+                srgb = false;
+                surface_for(false)?
+            }
+            r => r?,
+        };
+        if self.settings.color_mode == ColorMode::Srgb && !srgb {
+            log::warn("colorMode is srgb, but this screen offers no gamma-corrected colours: plain colours are used.");
+        }
+        let context = not_current.make_current(&surface).map_err(|e| format!("OpenGL cannot start on the window: {e}"))?;
         let interval = if self.opts.fixed_step.is_some() { SwapInterval::DontWait } else { SwapInterval::Wait(NonZeroU32::MIN) };
         if let Err(e) = surface.set_swap_interval(&context, interval) {
             log::warn(&format!("Cannot set the swap interval: {e}"));
