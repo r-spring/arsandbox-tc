@@ -1063,6 +1063,8 @@ struct App {
     /// Shown with the sandbox's notices once it runs: the settings file's problems, a missing projector screen.
     start_notices: Vec<String>,
     editor: Option<editor::Editor>,
+    /// The monitor name the sandbox fullscreen window was placed on, so the look editor opens on the other screen.
+    projector_monitor: Option<String>,
     /// Controllers and arcade buttons; none in test runs.
     pads: Option<Pads>,
 }
@@ -1091,6 +1093,7 @@ impl App {
                     }),
                     (None, None) => el.primary_monitor(),
                 };
+                self.projector_monitor = monitor.as_ref().and_then(|m| m.name());
                 attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor)));
             }
         }
@@ -1179,7 +1182,7 @@ impl App {
             }
         }
         self.win = Some(win);
-        if self.opts.editor {
+        if self.opts.editor || (!self.opts.test_run() && self.sandbox.is_some() && el.available_monitors().count() >= 2) {
             self.toggle_editor(el);
         }
         Ok(())
@@ -1192,7 +1195,7 @@ impl App {
             return;
         }
         let (Some(win), Some(s)) = (&self.win, &self.sandbox) else { return };
-        match editor::Editor::open(el, win, s) {
+        match editor::Editor::open(el, win, s, self.projector_monitor.as_deref()) {
             Ok(ed) => {
                 say("EDITOR open");
                 self.editor = Some(ed);
@@ -1512,7 +1515,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     let _screen = (!opts.test_run() && message.is_none()).then(platform::keep_screen_on);
     let el = EventLoop::new().map_err(|e| format!("Cannot open a window on this display: {e}"))?;
     let pads = (!opts.test_run()).then(Pads::start);
-    let mut app = App { opts, settings, port, requests: Vec::new(), win: None, sandbox: None, message, error: None, last_move: Instant::now(), pointer_hidden: false, start_notices, editor: None, pads };
+    let mut app = App { opts, settings, port, requests: Vec::new(), win: None, sandbox: None, message, error: None, last_move: Instant::now(), pointer_hidden: false, start_notices, editor: None, projector_monitor: None, pads };
     el.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.error {
         Some(e) => Err(e),

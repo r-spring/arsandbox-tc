@@ -121,9 +121,26 @@ fn control_value<'a>(s: &'a Settings, setting: &str) -> &'a str {
     }
 }
 
+/// Picks the monitor index for the look editor window: prefers the primary screen when it is not showing the
+/// sandbox, else the first other screen. Returns `None` when fewer than two screens are connected.
+fn pick_editor_monitor(monitors: &[Option<String>], primary: Option<usize>, sandbox_monitor: Option<&str>) -> Option<usize> {
+    if monitors.len() < 2 {
+        return None;
+    }
+    let is_other = |i: usize| match sandbox_monitor {
+        Some(sb) => monitors[i].as_deref() != Some(sb),
+        None => true,
+    };
+    if let Some(p) = primary.filter(|&i| i < monitors.len() && is_other(i)) {
+        return Some(p);
+    }
+    (0..monitors.len()).find(|&i| is_other(i))
+}
+
 impl Editor {
-    /// Over the sand when the sandbox fills the only screen, else in a window of its own.
-    pub(super) fn open(el: &ActiveEventLoop, win: &Win, s: &Sandbox) -> Result<Editor, String> {
+    /// Over the sand when the sandbox fills the only screen, else in a window of its own (placed on the other
+    /// connected monitor when two or more screens are attached).
+    pub(super) fn open(el: &ActiveEventLoop, win: &Win, s: &Sandbox, sandbox_monitor: Option<&str>) -> Result<Editor, String> {
         let mut form = Form {
             anim_hint: format!("Your own animations: put .fs files in {}", s.animation_dirs[0].display()),
             gradient_dirty: true,
@@ -135,7 +152,7 @@ impl Editor {
         form.shown(s);
         let own = match win.window.fullscreen().is_some() && el.available_monitors().count() < 2 {
             true => None,
-            false => Some(Own::open(el, win)?),
+            false => Some(Own::open(el, win, sandbox_monitor)?),
         };
         Ok(Editor { form, own })
     }
@@ -201,12 +218,28 @@ impl Editor {
 
 impl Own {
     /// Opens the editor's window on the sandbox's own GL context, so both draw with the same textures.
-    fn open(el: &ActiveEventLoop, win: &Win) -> Result<Own, String> {
-        let attrs = Window::default_attributes()
+    fn open(el: &ActiveEventLoop, win: &Win, sandbox_monitor: Option<&str>) -> Result<Own, String> {
+        let current_name = win.window.current_monitor().and_then(|m| m.name());
+        let sb_name = sandbox_monitor.or(current_name.as_deref());
+        let monitors: Vec<_> = el.available_monitors().collect();
+        let names: Vec<Option<String>> = monitors.iter().map(|m| m.name()).collect();
+        let primary_name = el.primary_monitor().and_then(|m| m.name());
+        let primary_idx = primary_name.as_deref().and_then(|pn| names.iter().position(|n| n.as_deref() == Some(pn)));
+        let mut attrs = Window::default_attributes()
             .with_title("AR Sandbox TC: look editor")
             .with_inner_size(winit::dpi::LogicalSize::new(WIDTH, 600.0))
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop);
+        if let Some(target) = pick_editor_monitor(&names, primary_idx, sb_name).and_then(|i| monitors.get(i)) {
+            let pos = winit::dpi::PhysicalPosition::new(target.position().x + 80, target.position().y + 80);
+            crate::log::info(&format!(
+                "editor: placing controls on monitor {} ({},{})",
+                target.name().unwrap_or_else(|| "unknown".into()),
+                pos.x,
+                pos.y
+            ));
+            attrs = attrs.with_position(pos);
+        }
         let window = glutin_winit::finalize_window(el, attrs, &win.config).map_err(|e| format!("The editor window cannot open: {e}"))?;
         let surface_attrs = window.build_surface_attributes(SurfaceAttributesBuilder::new().with_srgb(Some(false))).map_err(|e| e.to_string())?;
         let surface = unsafe { win.config.display().create_window_surface(&win.config, &surface_attrs) }.map_err(|e| e.to_string())?;
@@ -760,8 +793,21 @@ fn bind(s: &mut Settings, setting: &str, input: &str) -> (String, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{bind, control_value, ACTIONS};
+    use super::{bind, control_value, pick_editor_monitor, ACTIONS};
     use crate::settings::Settings;
+
+    #[test]
+    fn pick_editor_monitor_prefers_other_screen() {
+        let two = [Some("DP-0".to_string()), Some("HDMI-0".to_string())];
+        // Projector on HDMI-0 -> editor goes to primary DP-0.
+        assert_eq!(pick_editor_monitor(&two, Some(0), Some("HDMI-0")), Some(0));
+        // Projector on DP-0 (even if primary) -> editor goes to HDMI-0.
+        assert_eq!(pick_editor_monitor(&two, Some(0), Some("DP-0")), Some(1));
+        // Primary unknown -> still picks non-projector screen.
+        assert_eq!(pick_editor_monitor(&two, None, Some("HDMI-0")), Some(0));
+        // Single screen -> None.
+        assert_eq!(pick_editor_monitor(&[Some("DP-0".to_string())], Some(0), Some("DP-0")), None);
+    }
 
     #[test]
     fn binding_moves_an_input_unless_it_is_the_last_one() {
