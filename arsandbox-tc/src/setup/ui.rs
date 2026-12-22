@@ -12,17 +12,19 @@
 
 use super::boxfit::{self, Capture, Dot, Fit, Line, SEA_DEFAULT_CM, SEA_MAX_CM, SEA_MIN_CM};
 use super::disk::{Background, Disk, DiskFinder, Scratch as DiskScratch, DISK_RADIUS, NUM_BACKGROUND_FRAMES};
-use super::projector::{self, Calibration, TiePoint, GRID};
+use super::projector::{self, Calibration, SafeArea, TiePoint, GRID};
 use crate::boxlayout::BoxLayout;
 use crate::depth::{DepthSource, Intrinsics, PixelCorrection, RawFrame};
 use crate::geom::{dist, dot, mag, Plane, Vec3};
 use crate::gl::glow;
 use crate::settings::Settings;
 use crate::{dump, log};
-use egui::{Align, Color32, Key, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, TextStyle, Ui, Vec2};
+use egui::{Align, Color32, Key, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, Ui, UiBuilder, Vec2};
 use glow::HasContext;
-use glutin::config::{ConfigTemplateBuilder, GlConfig};
-use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, NotCurrentGlContext, PossiblyCurrentContext, Version};
+use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
+use glutin::context::{
+    ContextApi, ContextAttributesBuilder, GlProfile, NotCurrentGlContext, PossiblyCurrentContext, PossiblyCurrentGlContext, Version,
+};
 use glutin::display::{GetGlDisplay, GlDisplay};
 use glutin::surface::{GlSurface, Surface, SwapInterval, WindowSurface};
 use glutin_winit::{DisplayBuilder, GlWindow};
@@ -41,6 +43,7 @@ pub const LAYOUT_FILE: &str = "BoxLayout.txt";
 pub const MATRIX_FILE: &str = "ProjectorMatrix.dat";
 pub const SCREEN_FILE: &str = "projector-screen.txt";
 pub const WINDOW_FILE: &str = "projector-window.txt";
+pub const AREA_FILE: &str = "projector-area.txt";
 /// Frames averaged for the picture of the box: two seconds of a Kinect.
 pub const BOX_FRAMES: usize = 60;
 /// Holding the disc still this long records a point.
@@ -60,6 +63,13 @@ const HIT_R: f32 = 34.0;
 const RING: Color32 = Color32::from_rgb(255, 215, 0);
 const RED: Color32 = Color32::from_rgb(0xb0, 0, 0);
 const BIG: f32 = 30.0;
+const CROSS_ARM_PX: f32 = 48.0;
+const CROSS_GAP_PX: f32 = 8.0;
+const CROSS_RING_PX: f32 = 12.0;
+const DISC_CROSS_PX: f32 = 40.0;
+const AREA_BTN_STEP: f64 = 0.005;
+const AREA_KEY_STEP: f64 = 0.002;
+const AREA_KEY_SHIFT_STEP: f64 = 0.015;
 
 /// A connected screen as the window system reports it.
 #[derive(Clone, Debug, PartialEq)]
@@ -114,8 +124,19 @@ impl BoxPicture {
     }
 }
 
-/// The projector step: the empty box as background, then two rounds of the crosshair grid, then the result.
+/// Sub-steps of the projector calibration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectorPhase {
+    FitArea,
+    Background,
+    Collect,
+    Result,
+}
+
+/// The projector step: fit the safe area inside the box, record the empty box, collect two rounds, then the result.
 pub struct ProjectorStep {
+    /// True until the user confirms the safe-area rectangle before background capture.
+    pub fitting_area: bool,
     finder: DiskFinder,
     disk_scratch: DiskScratch,
     background: Background,
@@ -133,7 +154,7 @@ pub struct ProjectorStep {
     last: Option<Vec3>,
     /// The disc of the second round is not higher than the first round's.
     pub too_low: bool,
-    /// The window size the points were recorded at.
+    /// The full projector window size the points were recorded at.
     window: (u32, u32),
     pub result: Option<Calibration>,
     pub note: Option<String>,
@@ -141,6 +162,18 @@ pub struct ProjectorStep {
 }
 
 impl ProjectorStep {
+    pub fn phase(&self) -> ProjectorPhase {
+        if self.fitting_area {
+            ProjectorPhase::FitArea
+        } else if self.background_frames < NUM_BACKGROUND_FRAMES {
+            ProjectorPhase::Background
+        } else if self.target().is_some() {
+            ProjectorPhase::Collect
+        } else {
+            ProjectorPhase::Result
+        }
+    }
+
     /// The slot of the next point to record; None once every slot is filled.
     pub fn target(&self) -> Option<usize> {
         self.points.iter().position(Option::is_none)
@@ -187,7 +220,10 @@ impl ProjectorStep {
         if self.hold.is_empty() { 0.0 } else { self.hold_times.1 - self.hold_times.0 }
     }
 
-    fn frame(&mut self, frame: RawFrame, window: (u32, u32)) {
+    fn frame(&mut self, frame: RawFrame, window: (u32, u32), area: SafeArea) {
+        if self.fitting_area {
+            return;
+        }
         let mut data = frame.data;
         if !self.background.process(&mut data) {
             self.background_frames += 1;
@@ -224,12 +260,12 @@ impl ProjectorStep {
         self.hold_times.1 = t;
         self.hold.push(c);
         if t - self.hold_times.0 >= HOLD_SECONDS {
-            self.record(window);
+            self.record(window, area);
         }
     }
 
     /// Records the disc centre averaged over the frames of the hold, for the current crosshair.
-    fn record(&mut self, window: (u32, u32)) {
+    fn record(&mut self, window: (u32, u32), area: SafeArea) {
         self.check_window(window);
         let Some(i) = self.target() else { return };
         if self.hold.is_empty() {
@@ -238,7 +274,7 @@ impl ProjectorStep {
         }
         let n = self.hold.len() as f64;
         let c: Vec3 = std::array::from_fn(|k| self.hold.iter().map(|p| p[k]).sum::<f64>() / n);
-        let tp = TiePoint { projector: projector::crosshair(i, GRID, window), camera: c };
+        let tp = TiePoint { projector: projector::crosshair_in(i, GRID, window, area), camera: c };
         log::info(&format!("projector set-up: point {} {:?} from {n} frames", i + 1, tp));
         self.points[i] = Some(tp);
         self.history.push(i);
@@ -265,8 +301,10 @@ pub struct Setup {
     pub screens: Vec<Screen>,
     /// The projector's screen, by name.
     pub chosen: Option<String>,
+    /// Normalized safe bounds inside the projector window (`projector-area.txt`).
+    pub area: SafeArea,
     pub step: Step,
-    /// The window's size in pixels and the screen it is on, as the window last reported them.
+    /// The full projector window's size in pixels and the screen it is on, as the window last reported them.
     pub window: (u32, u32),
     pub monitor: String,
     /// Why the last action did not work.
@@ -276,6 +314,7 @@ pub struct Setup {
     /// Where the sandbox reads the box and the projector matrix (`boxLayoutFile`, `projectorMatrixFile`).
     layout_file: PathBuf,
     matrix_file: PathBuf,
+    area_file: PathBuf,
     /// `projectorScreen` in sandbox.toml: the sandbox opens on it, whatever the set-up chooses.
     fixed_screen: Option<String>,
 }
@@ -285,10 +324,21 @@ impl Setup {
     pub fn new(settings_dir: PathBuf, settings: &Settings, source: &dyn DepthSource) -> Setup {
         let fixed_screen = settings.projector_screen.clone().filter(|s| !s.is_empty());
         let saved = std::fs::read_to_string(settings_dir.join(SCREEN_FILE)).ok();
+        let area_file = settings_dir.join(AREA_FILE);
+        let area = match projector::read_area(&area_file) {
+            Ok(a) => a,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SafeArea::default(),
+            Err(e) => {
+                log::warn(&format!("set-up: using default safe area ({e})"));
+                SafeArea::default()
+            }
+        };
         Setup {
             chosen: fixed_screen.clone().or(saved.map(|s| s.trim().to_string())).filter(|s| !s.is_empty()),
+            area,
             layout_file: crate::app::in_dir(&settings_dir, &settings.box_layout_file),
             matrix_file: crate::app::in_dir(&settings_dir, &settings.projector_matrix_file),
+            area_file,
             fixed_screen,
             settings_dir,
             size: source.size(),
@@ -302,6 +352,50 @@ impl Setup {
             note: None,
             layout: None,
             shots: 0,
+        }
+    }
+
+    pub fn set_area(&mut self, area: SafeArea) {
+        self.area = area.clamped();
+    }
+
+    pub fn save_area(&mut self) {
+        if let Err(e) = projector::write_area(&self.area_file, self.area) {
+            let msg = format!("The safe area could not be saved: {e}");
+            log::warn(&format!("set-up: {msg}"));
+            if let Step::Projector(p) = &mut self.step {
+                p.note = Some(msg);
+            } else {
+                self.note = Some(msg);
+            }
+        }
+    }
+
+    pub fn reset_area(&mut self) {
+        self.area = SafeArea::default();
+        self.save_area();
+    }
+
+    pub fn confirm_area(&mut self) {
+        self.save_area();
+        if let Step::Projector(p) = &mut self.step {
+            p.fitting_area = false;
+            p.check_window(self.window);
+            log::info(&format!(
+                "set-up: safe area confirmed {:?} (px {:?} of {}x{}); recording the empty box",
+                self.area,
+                self.area.to_pixels(self.window),
+                self.window.0,
+                self.window.1
+            ));
+        }
+    }
+
+    pub fn open_fit_area(&mut self) {
+        if let Step::Projector(p) = &mut self.step {
+            p.fitting_area = true;
+            p.hold.clear();
+            p.too_low = false;
         }
     }
 
@@ -357,6 +451,7 @@ impl Setup {
             Ok((finder, plane)) => {
                 self.note = None;
                 self.step = Step::Projector(Box::new(ProjectorStep {
+                    fitting_area: true,
                     finder,
                     disk_scratch: DiskScratch::default(),
                     background: Background::new(w, h),
@@ -374,7 +469,7 @@ impl Setup {
                     note: None,
                     saved: false,
                 }));
-                log::info("set-up: projector step; recording the empty box");
+                log::info("set-up: projector step; fitting safe area");
             }
             Err(e) => self.note = Some(e),
         }
@@ -397,7 +492,7 @@ impl Setup {
                     self.picture_taken(&frames);
                 }
             }
-            Step::Projector(p) => p.frame(frame, self.window),
+            Step::Projector(p) => p.frame(frame, self.window, self.area),
             _ => {}
         }
     }
@@ -434,18 +529,18 @@ impl Setup {
         }
     }
 
-    /// The point to record next and its crosshair, in window pixels with y up from the bottom.
+    /// The point to record next and its crosshair, in full-window pixels with y up from the bottom.
     pub fn target(&self) -> Option<(usize, [f64; 2])> {
         let Step::Projector(p) = &self.step else { return None };
-        let i = p.target().filter(|_| p.background_frames >= NUM_BACKGROUND_FRAMES && p.result.is_none())?;
-        Some((i, projector::crosshair(i, GRID, self.window)))
+        let i = p.target().filter(|_| !p.fitting_area && p.background_frames >= NUM_BACKGROUND_FRAMES && p.result.is_none())?;
+        Some((i, projector::crosshair_in(i, GRID, self.window, self.area)))
     }
 
     /// Space: records the point now, from the frames the disc has been held so far.
     pub fn record(&mut self) {
         if let Step::Projector(p) = &mut self.step {
-            if p.background_frames >= NUM_BACKGROUND_FRAMES {
-                p.record(self.window);
+            if !p.fitting_area && p.background_frames >= NUM_BACKGROUND_FRAMES {
+                p.record(self.window, self.area);
             }
         }
     }
@@ -562,6 +657,10 @@ pub struct View {
     texture: Option<(u64, egui::TextureHandle)>,
     /// "Show here": the screen's index and when its number went up.
     pub show_here: Option<(usize, Instant)>,
+    /// True when a separate fullscreen window drives the projector while this window shows controls.
+    pub dual_projector: bool,
+    /// Selected safe-area edge for arrow keys: `0=Left, 1=Top, 2=Right, 3=Bottom`.
+    pub selected_edge: usize,
     pub quit: bool,
 }
 
@@ -849,101 +948,459 @@ fn picture_area(ui: &mut Ui, p: &mut BoxPicture, tex: &egui::TextureHandle) {
     }
 }
 
-fn projector_page(ui: &mut Ui, s: &mut Setup, v: &mut View) {
-    let (window, ppp) = (s.window, ui.ctx().pixels_per_point());
-    let full = ui.ctx().viewport_rect();
-    let [space, backspace, escape] = ui.input(|i| [Key::Space, Key::Backspace, Key::Escape].map(|k| i.key_pressed(k)));
-    let target = s.target();
-    let mut go: Option<fn(&mut Setup)> = None;
-    let mut redo = None;
-    let Step::Projector(p) = &mut s.step else { return };
-    let frame = egui::Frame::NONE.fill(Color32::BLACK).inner_margin(24.0);
-    egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-        let mut painter = ui.painter().clone();
-        painter.set_clip_rect(full);
-        ui.style_mut().visuals = egui::Visuals::dark();
-        ui.visuals_mut().override_text_color = Some(Color32::WHITE);
-        let big = |t: String| RichText::new(t).size(BIG + 6.0);
-        let keys = "Space: record the point now. Backspace: redo the last point. Esc: back to the box.";
-        if p.background_frames < NUM_BACKGROUND_FRAMES {
-            ui.label(big("Recording the empty box. Keep your hands and the disc out of it.".into()));
-            ui.label(format!("{} of {NUM_BACKGROUND_FRAMES} frames.", p.background_frames));
-            ui.label("Esc: back to the box.");
+fn safe_rect_points(area: SafeArea, window: (u32, u32), ppp: f32, viewport: Rect) -> Rect {
+    if window.0 == 0 || window.1 == 0 || !(ppp > 0.0) {
+        return viewport;
+    }
+    let (x0, y0, x1, y1) = area.to_pixels(window);
+    let r = Rect::from_min_max(Pos2::new(x0 as f32, y0 as f32) / ppp, Pos2::new(x1 as f32, y1 as f32) / ppp);
+    let clipped = r.intersect(viewport);
+    if clipped.is_positive() { clipped } else { viewport }
+}
+
+fn draw_bounded_arm(painter: &egui::Painter, inner: Rect, a: Pos2, b: Pos2, stroke: Stroke) {
+    if (a.x - b.x).abs() < 1e-3 {
+        let x = a.x;
+        if x < inner.min.x || x > inner.max.x {
             return;
         }
-        if let Some((i, cross)) = target {
-            let c = to_points(cross, window, ppp);
-            let line = Stroke::new(3.0 / ppp, Color32::WHITE);
-            painter.line_segment([Pos2::new(full.min.x, c.y), Pos2::new(full.max.x, c.y)], line);
-            painter.line_segment([Pos2::new(c.x, full.min.y), Pos2::new(c.x, full.max.y)], line);
-            if c.y < full.center().y {
-                ui.add_space(full.height() * 0.5); // the cross is in the top half: the words go below it
+        let (y0, y1) = (a.y.min(b.y).max(inner.min.y), a.y.max(b.y).min(inner.max.y));
+        if y1 > y0 {
+            painter.line_segment([Pos2::new(x, y0), Pos2::new(x, y1)], stroke);
+        }
+    } else {
+        let y = a.y;
+        if y < inner.min.y || y > inner.max.y {
+            return;
+        }
+        let (x0, x1) = (a.x.min(b.x).max(inner.min.x), a.x.max(b.x).min(inner.max.x));
+        if x1 > x0 {
+            painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], stroke);
+        }
+    }
+}
+
+fn draw_bounded_crosshair(painter: &egui::Painter, safe_rect: Rect, center: Pos2, ppp: f32) {
+    let clipped = painter.with_clip_rect(safe_rect);
+    let stroke = Stroke::new((3.0 / ppp).max(1.0), Color32::WHITE);
+    let inner = safe_rect.shrink(stroke.width * 0.5);
+    if !inner.is_positive() {
+        return;
+    }
+    let (arm, gap, ring) = (CROSS_ARM_PX / ppp, CROSS_GAP_PX / ppp, CROSS_RING_PX / ppp);
+    draw_bounded_arm(&clipped, inner, Pos2::new(center.x - arm, center.y), Pos2::new(center.x - gap, center.y), stroke);
+    draw_bounded_arm(&clipped, inner, Pos2::new(center.x + gap, center.y), Pos2::new(center.x + arm, center.y), stroke);
+    draw_bounded_arm(&clipped, inner, Pos2::new(center.x, center.y - arm), Pos2::new(center.x, center.y - gap), stroke);
+    draw_bounded_arm(&clipped, inner, Pos2::new(center.x, center.y + gap), Pos2::new(center.x, center.y + arm), stroke);
+    clipped.circle_stroke(center, ring, Stroke::new((2.0 / ppp).max(1.0), Color32::WHITE));
+}
+
+fn draw_disc_checks(painter: &egui::Painter, safe_rect: Rect, cal: &Calibration, discs: &[Disk], window: (u32, u32), ppp: f32) {
+    let clipped = painter.with_clip_rect(safe_rect);
+    let stroke = Stroke::new((3.0 / ppp).max(1.0), Color32::WHITE);
+    let inner = safe_rect.shrink(stroke.width * 0.5);
+    if !inner.is_positive() {
+        return;
+    }
+    let arm = DISC_CROSS_PX / ppp;
+    let font = egui::FontId::proportional((20.0 / ppp).clamp(12.0, 22.0));
+    for d in discs {
+        let q = to_points(projector::project(&cal.matrix, window, d.center), window, ppp);
+        if !safe_rect.expand(arm).contains(q) {
+            continue;
+        }
+        draw_bounded_arm(&clipped, inner, Pos2::new(q.x - arm, q.y), Pos2::new(q.x + arm, q.y), stroke);
+        draw_bounded_arm(&clipped, inner, Pos2::new(q.x, q.y - arm), Pos2::new(q.x, q.y + arm), stroke);
+        let galley = clipped.layout_no_wrap("disc".into(), font.clone(), Color32::WHITE);
+        let sz = galley.size();
+        if sz.x <= inner.width() && sz.y <= inner.height() {
+            let pad = 8.0 / ppp;
+            let mut x = q.x + pad;
+            if x + sz.x > inner.max.x {
+                x = q.x - pad - sz.x;
             }
-            // On black, so the cross's lines do not run through the words.
-            egui::Frame::NONE.fill(Color32::BLACK).show(ui, |ui| {
+            let mut y = q.y + pad;
+            if y + sz.y > inner.max.y {
+                y = q.y - pad - sz.y;
+            }
+            let pos = Pos2::new(x.clamp(inner.min.x, inner.max.x - sz.x), y.clamp(inner.min.y, inner.max.y - sz.y));
+            clipped.galley(pos, galley, Color32::WHITE);
+        }
+    }
+}
+
+fn draw_safe_border(
+    painter: &egui::Painter,
+    safe_rect: Rect,
+    ppp: f32,
+    selected_edge: Option<usize>,
+    area_px: (f64, f64, f64, f64),
+    show_labels: bool,
+) {
+    let clipped = painter.with_clip_rect(safe_rect);
+    let border_w = (3.0 / ppp).max(1.5);
+    clipped.rect_stroke(safe_rect, 0.0, Stroke::new(border_w, Color32::WHITE), StrokeKind::Inside);
+    if let Some(edge) = selected_edge {
+        let hi = Stroke::new((5.0 / ppp).max(2.5), RING);
+        let half = hi.width * 0.5;
+        let inner = safe_rect.shrink(half);
+        if inner.is_positive() {
+            let seg = match edge {
+                0 => [Pos2::new(inner.min.x, safe_rect.min.y), Pos2::new(inner.min.x, safe_rect.max.y)],
+                1 => [Pos2::new(safe_rect.min.x, inner.min.y), Pos2::new(safe_rect.max.x, inner.min.y)],
+                2 => [Pos2::new(inner.max.x, safe_rect.min.y), Pos2::new(inner.max.x, safe_rect.max.y)],
+                _ => [Pos2::new(safe_rect.min.x, inner.max.y), Pos2::new(safe_rect.max.x, inner.max.y)],
+            };
+            clipped.line_segment(seg, hi);
+        }
+    }
+    let tick = (28.0 / ppp).min(safe_rect.width() * 0.2).min(safe_rect.height() * 0.2);
+    let tick_stroke = Stroke::new((4.0 / ppp).max(2.0), Color32::WHITE);
+    let inner = safe_rect.shrink(tick_stroke.width * 0.5);
+    if inner.is_positive() && tick > 2.0 {
+        for (c, dx, dy) in [
+            (inner.left_top(), tick, tick),
+            (inner.right_top(), -tick, tick),
+            (inner.left_bottom(), tick, -tick),
+            (inner.right_bottom(), -tick, -tick),
+        ] {
+            clipped.line_segment([c, Pos2::new(c.x + dx, c.y)], tick_stroke);
+            clipped.line_segment([c, Pos2::new(c.x, c.y + dy)], tick_stroke);
+        }
+    }
+    if show_labels && safe_rect.width() > 140.0 / ppp && safe_rect.height() > 90.0 / ppp {
+        let font = egui::FontId::proportional((16.0 / ppp).clamp(11.0, 18.0));
+        let dim = Color32::from_gray(200);
+        let pad = 10.0 / ppp;
+        clipped.text(Pos2::new(safe_rect.min.x + pad, safe_rect.center().y), egui::Align2::LEFT_CENTER, "L", font.clone(), dim);
+        clipped.text(Pos2::new(safe_rect.max.x - pad, safe_rect.center().y), egui::Align2::RIGHT_CENTER, "R", font.clone(), dim);
+        clipped.text(Pos2::new(safe_rect.center().x, safe_rect.min.y + pad), egui::Align2::CENTER_TOP, "T", font.clone(), dim);
+        clipped.text(Pos2::new(safe_rect.center().x, safe_rect.max.y - pad), egui::Align2::CENTER_BOTTOM, "B", font.clone(), dim);
+        let (x0, y0, x1, y1) = area_px;
+        let label = format!("Safe area: {:.0} x {:.0} px", (x1 - x0).max(0.0), (y1 - y0).max(0.0));
+        clipped.text(safe_rect.center(), egui::Align2::CENTER_CENTER, label, font, Color32::from_gray(180));
+    }
+}
+
+/// Draws the projector-only output: pure black everywhere outside `SafeArea`, bounded graphics strictly inside.
+pub fn draw_projector_output(ui: &mut Ui, s: &Setup, selected_edge: Option<usize>) {
+    let (window, ppp) = (s.window, ui.ctx().pixels_per_point());
+    let full = ui.ctx().viewport_rect();
+    let target = s.target();
+    let Step::Projector(p) = &s.step else { return };
+    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| {
+        let painter = ui.painter();
+        painter.rect_filled(full, 0.0, Color32::BLACK);
+        let safe_rect = safe_rect_points(s.area, window, ppp, full);
+        if p.fitting_area {
+            draw_safe_border(painter, safe_rect, ppp, selected_edge, s.area.to_pixels(window), true);
+        } else if p.background_frames < NUM_BACKGROUND_FRAMES {
+            painter
+                .with_clip_rect(safe_rect)
+                .rect_stroke(safe_rect, 0.0, Stroke::new((1.5 / ppp).max(1.0), Color32::from_gray(70)), StrokeKind::Inside);
+        } else if let Some((_, cross)) = target {
+            let c = to_points(cross, window, ppp);
+            draw_bounded_crosshair(painter, safe_rect, c, ppp);
+        } else if let Some(cal) = &p.result {
+            draw_disc_checks(painter, safe_rect, cal, &p.discs, window, ppp);
+        }
+    });
+}
+
+fn adjust_edge(area: &mut SafeArea, edge: usize, delta: f64) {
+    match edge {
+        0 => area.set_left(area.left + delta),
+        1 => area.set_top(area.top + delta),
+        2 => area.set_right(area.right + delta),
+        _ => area.set_bottom(area.bottom + delta),
+    }
+}
+
+fn handle_fit_area_keys(ui: &Ui, s: &mut Setup, v: &mut View, skip_arrows: bool) {
+    let (tab, left, right, up, down, shift) = ui.input(|i| {
+        (
+            i.key_pressed(Key::Tab),
+            i.key_pressed(Key::ArrowLeft),
+            i.key_pressed(Key::ArrowRight),
+            i.key_pressed(Key::ArrowUp),
+            i.key_pressed(Key::ArrowDown),
+            i.modifiers.shift,
+        )
+    });
+    if tab {
+        v.selected_edge = (v.selected_edge + 1) % 4;
+    }
+    if skip_arrows {
+        return;
+    }
+    let step = if shift { AREA_KEY_SHIFT_STEP } else { AREA_KEY_STEP };
+    let delta = match v.selected_edge {
+        0 | 2 if left => -step,
+        0 | 2 if right => step,
+        1 | 3 if up => -step,
+        1 | 3 if down => step,
+        _ => 0.0,
+    };
+    if delta != 0.0 {
+        let mut area = s.area;
+        adjust_edge(&mut area, v.selected_edge, delta);
+        if area != s.area {
+            s.set_area(area);
+            s.save_area();
+        }
+    }
+}
+
+fn draw_area_controls(ui: &mut Ui, s: &mut Setup, v: &mut View, compact: bool, body_size: f32) -> (bool, bool, bool) {
+    let mut confirm = false;
+    let mut reset = false;
+    let mut slider_changed = false;
+    let mut save_now = false;
+    let window = s.window;
+    let (x0, y0, x1, y1) = s.area.to_pixels(window);
+    let bounds = if window.0 > 0 && window.1 > 0 {
+        format!("x: {x0:.0}..{x1:.0} ({:.0} px)   y: {y0:.0}..{y1:.0} ({:.0} px)   of {} x {} px", x1 - x0, y1 - y0, window.0, window.1)
+    } else {
+        format!(
+            "Left {:.1}%  Top {:.1}%  Right {:.1}%  Bottom {:.1}%",
+            s.area.left * 100.0,
+            s.area.top * 100.0,
+            s.area.right * 100.0,
+            s.area.bottom * 100.0
+        )
+    };
+    ui.label(RichText::new(bounds).size(body_size));
+
+    let slider_w = if compact { (ui.available_width() * 0.42).clamp(90.0, 220.0) } else { 320.0 };
+    ui.spacing_mut().slider_width = slider_w;
+    let mut area = s.area;
+    let rows: [(usize, &str, f64, f64, f64, f64); 4] = [
+        (0, "Left", area.left, 0.0, (area.right - projector::MIN_SAFE_SPAN).max(0.0), x0),
+        (1, "Top", area.top, 0.0, (area.bottom - projector::MIN_SAFE_SPAN).max(0.0), y0),
+        (2, "Right", area.right, (area.left + projector::MIN_SAFE_SPAN).min(1.0), 1.0, x1),
+        (3, "Bottom", area.bottom, (area.top + projector::MIN_SAFE_SPAN).min(1.0), 1.0, y1),
+    ];
+    egui::Grid::new("safe_area_edges").spacing(Vec2::new(if compact { 6.0 } else { 10.0 }, if compact { 4.0 } else { 8.0 })).show(
+        ui,
+        |ui| {
+            for (idx, name, val, min, max, px) in rows {
+                let selected = v.selected_edge == idx;
+                if ui.selectable_label(selected, RichText::new(name).size(body_size).strong()).clicked() {
+                    v.selected_edge = idx;
+                }
+                let mut cur = val;
+                let resp = ui.add(egui::Slider::new(&mut cur, min..=max).step_by(0.001).show_value(false));
+                if resp.gained_focus() || resp.drag_started() || resp.clicked() {
+                    v.selected_edge = idx;
+                }
+                if resp.changed() && (cur - val).abs() > 1e-6 {
+                    match idx {
+                        0 => area.set_left(cur),
+                        1 => area.set_top(cur),
+                        2 => area.set_right(cur),
+                        _ => area.set_bottom(cur),
+                    }
+                    slider_changed = true;
+                    if !resp.dragged() {
+                        save_now = true;
+                    }
+                }
+                if resp.drag_stopped() {
+                    save_now = true;
+                }
+                if ui.small_button(RichText::new("−").size(body_size)).clicked() {
+                    v.selected_edge = idx;
+                    adjust_edge(&mut area, idx, -AREA_BTN_STEP);
+                    save_now = true;
+                }
+                if ui.small_button(RichText::new("+").size(body_size)).clicked() {
+                    v.selected_edge = idx;
+                    adjust_edge(&mut area, idx, AREA_BTN_STEP);
+                    save_now = true;
+                }
+                let readout = if window.0 > 0 && window.1 > 0 {
+                    format!("{px:.0} px ({:.1}%)", cur * 100.0)
+                } else {
+                    format!("{:.1}%", cur * 100.0)
+                };
+                ui.label(RichText::new(readout).size(body_size));
+                ui.end_row();
+            }
+        },
+    );
+    if area != s.area {
+        s.set_area(area);
+    }
+    if save_now {
+        s.save_area();
+    }
+    ui.horizontal_wrapped(|ui| {
+        let confirm_btn = if compact {
+            egui::Button::new(RichText::new("Looks good, start calibration").size(body_size + 2.0).strong())
+        } else {
+            big_button("Looks good, start calibration")
+        };
+        if ui.add(confirm_btn).clicked() {
+            confirm = true;
+        }
+        if ui.button(RichText::new("Reset").size(body_size)).clicked() {
+            reset = true;
+        }
+    });
+    ui.label(RichText::new("Tab: select edge. Arrow keys: move edge (Shift for larger steps). Esc: back to the box.").size((body_size - 2.0).max(11.0)));
+    (confirm, reset, slider_changed)
+}
+
+fn disc_status(p: &ProjectorStep) -> String {
+    let across = 2.0 * DISK_RADIUS;
+    match p.discs.len() {
+        _ if p.too_low => "The disc is at the first height. Hold it about 15-20 cm higher.".into(),
+        0 => format!("No disc is found. Use a flat round disc {across:.0} cm across, and hold it level."),
+        1 if p.last.is_some() => "The point is recorded. Move the disc to the new cross.".into(),
+        1 if p.held() > 0.0 => format!("The disc is found. Hold it still: {:.1} of {HOLD_SECONDS:.0} seconds.", p.held()),
+        1 => "The disc is found. Hold it still.".into(),
+        n => format!("{n} discs are found. Keep only one disc over the sand."),
+    }
+}
+
+fn draw_area_preview(ui: &mut Ui, area: SafeArea, window: (u32, u32)) {
+    let aspect = if window.0 > 0 && window.1 > 0 { (window.0 as f32 / window.1 as f32).clamp(1.0, 2.2) } else { 1.6 };
+    let size = Vec2::new(220.0, 220.0 / aspect);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, Color32::BLACK);
+    painter.rect_stroke(rect, 2.0, Stroke::new(1.5, Color32::from_gray(130)), StrokeKind::Inside);
+    let a = area.clamped();
+    let inner = Rect::from_min_max(
+        Pos2::new(rect.min.x + rect.width() * a.left as f32, rect.min.y + rect.height() * a.top as f32),
+        Pos2::new(rect.min.x + rect.width() * a.right as f32, rect.min.y + rect.height() * a.bottom as f32),
+    );
+    painter.rect_filled(inner, 0.0, Color32::from_gray(45));
+    painter.rect_stroke(inner, 0.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
+}
+
+fn projector_page(ui: &mut Ui, s: &mut Setup, v: &mut View) {
+    if v.dual_projector {
+        draw_projector_controls(ui, s, v);
+    } else {
+        draw_projector_single(ui, s, v);
+    }
+}
+
+/// Dual-screen mode: all controls, status, progress, and RMS errors live on the control screen.
+fn draw_projector_controls(ui: &mut Ui, s: &mut Setup, v: &mut View) {
+    let [space, backspace, escape] = ui.input(|i| [Key::Space, Key::Backspace, Key::Escape].map(|k| i.key_pressed(k)));
+    let target = s.target();
+    let mut action: Option<fn(&mut Setup)> = None;
+    let mut redo = None;
+    let (fitting, bg_frames, saved, note_text, result_rms) = match &s.step {
+        Step::Projector(p) => (p.fitting_area, p.background_frames, p.saved, p.note.clone(), p.result.as_ref().map(|c| c.rms)),
+        _ => return,
+    };
+    let screen_desc = match (s.monitor.is_empty(), s.window) {
+        (false, (w, h)) if w > 0 && h > 0 => format!("showing on {} ({w} x {h} px)", s.monitor),
+        (false, _) => format!("showing on {}", s.monitor),
+        (true, _) => "projector window".into(),
+    };
+    egui::Panel::top("projector_header").show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(format!("3. The projector — {screen_desc}"));
+            if ui.button("Back to the box").clicked() {
+                action = Some(Setup::open_box);
+            }
+            if !fitting && ui.button("Adjust safe area").clicked() {
+                action = Some(Setup::open_fit_area);
+            }
+        });
+    });
+    let mut slider_changed = false;
+    egui::CentralPanel::default().show(ui, |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if fitting {
+                ui.heading("Fit the border inside the sand box");
+                ui.label("Move all four edges until the white border on the sand sits strictly inside the wooden walls. Everything outside stays pure black.");
+                let (confirm, reset, sc) = draw_area_controls(ui, s, v, false, 22.0);
+                slider_changed = sc;
+                if confirm {
+                    action = Some(Setup::confirm_area);
+                } else if reset {
+                    action = Some(Setup::reset_area);
+                }
+                ui.add_space(8.0);
+                draw_area_preview(ui, s.area, s.window);
+                note(ui, &note_text);
+                return;
+            }
+            let Step::Projector(p) = &s.step else { return };
+            if bg_frames < NUM_BACKGROUND_FRAMES {
+                ui.heading("Recording the empty box. Keep your hands and the disc out of it.");
+                ui.add(egui::ProgressBar::new(bg_frames as f32 / NUM_BACKGROUND_FRAMES as f32).text(format!("{bg_frames} of {NUM_BACKGROUND_FRAMES} frames")));
+                ui.label("Esc: back to the box.");
+                note(ui, &p.note);
+            } else if let Some((i, _)) = target {
                 if i == ROUND && !p.history.iter().any(|j| *j >= ROUND) {
-                    ui.label(big("The first height is done. The set-up needs a second height to be right on all of the sand.".into()));
+                    ui.label(RichText::new("The first height is done. Now hold the disc higher for the second round.").strong().color(Color32::from_rgb(0x80, 0x50, 0)));
                 }
                 let k = i % ROUND + 1;
-                ui.label(big(if i < ROUND {
+                ui.heading(if i < ROUND {
                     format!("First height, point {k} of {ROUND}: hold the disc level with the sand, centred on the cross.")
                 } else {
                     format!("Second height, point {k} of {ROUND}: hold the disc about 15-20 cm above the sand, centred on the cross.")
-                }));
-                let across = 2.0 * DISK_RADIUS;
-                ui.label(big(match p.discs.len() {
-                    _ if p.too_low => "The disc is at the first height. Hold it about 15-20 cm higher.".into(),
-                    0 => format!("No disc is found. Use a flat round disc {across:.0} cm across, and hold it level."),
-                    1 if p.last.is_some() => "The point is recorded. Move the disc to the new cross.".into(),
-                    1 if p.held() > 0.0 => format!("The disc is found. Hold it still: {:.1} of {HOLD_SECONDS:.0} seconds.", p.held()),
-                    1 => "The disc is found. Hold it still.".into(),
-                    n => format!("{n} discs are found. Keep only one disc over the sand."),
-                }));
-                ui.label(keys);
-                note(ui, &p.note);
-            });
-            if space {
-                go = Some(Setup::record);
-            }
-        } else if let Some(cal) = &p.result {
-            // Where the calibration puts each disc seen now: a check against the real disc.
-            for d in &p.discs {
-                let q = to_points(projector::project(&cal.matrix, window, d.center), window, ppp);
-                let line = Stroke::new(3.0 / ppp, Color32::WHITE);
-                painter.line_segment([q - Vec2::new(40.0, 0.0), q + Vec2::new(40.0, 0.0)], line);
-                painter.line_segment([q - Vec2::new(0.0, 40.0), q + Vec2::new(0.0, 40.0)], line);
-                painter.text(q + Vec2::new(10.0, 10.0), egui::Align2::LEFT_TOP, "disc", egui::FontId::proportional(BIG), Color32::WHITE);
-            }
-            ui.label(big(match verdict(cal.rms) {
-                "good" => "The calibration is good.".into(),
-                "usable" => "The calibration is usable. Redoing the points with the largest error can make it better.".into(),
-                _ => "The calibration is not good enough. Redo the points with the largest error.".into(),
-            }));
-            ui.label(format!("Average error: {:.1} pixels. Good is up to {GOOD_PX:.0}, usable up to {USABLE_PX:.0}.", cal.rms));
-            ui.label("Hold the disc over the sand: a cross marked \"disc\" should sit on its centre.");
-            note(ui, &p.note);
-            if p.saved {
-                ui.label(big("Saved. The sandbox will place its picture with this calibration from now on.".into()));
-                if ui.add(big_button("Close the set-up")).clicked() {
-                    v.quit = true;
+                });
+                let status = disc_status(p);
+                let col = if p.too_low || p.discs.len() > 1 { RED } else { Color32::BLACK };
+                ui.label(RichText::new(status).size(26.0).color(col));
+                if p.discs.len() == 1 && p.last.is_none() && !p.too_low {
+                    ui.add(egui::ProgressBar::new((p.held() / HOLD_SECONDS).clamp(0.0, 1.0) as f32).text(format!("Hold: {:.1} / {HOLD_SECONDS:.0} s", p.held())));
                 }
-            } else {
-                ui.horizontal(|ui| {
-                    if ui.add(big_button("Save")).clicked() {
-                        go = Some(Setup::save_projector);
+                ui.label(format!("Discs seen: {}. Progress: {} of {} points recorded.", p.discs.len(), p.points.iter().flatten().count(), 2 * ROUND));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(big_button("Record now")).clicked() {
+                        action = Some(Setup::record);
+                    }
+                    if ui.button("Redo last point").clicked() {
+                        action = Some(Setup::redo_last);
                     }
                     if ui.button("Start the points again").clicked() {
-                        go = Some(Setup::redo_all);
+                        action = Some(Setup::redo_all);
                     }
                 });
-            }
-            egui::ScrollArea::both().show(ui, |ui| {
-                egui::Grid::new("errors").show(ui, |ui| {
+                ui.label("Space: record the point now. Backspace: redo the last point. Esc: back to the box.");
+                note(ui, &p.note);
+                if space {
+                    action = Some(Setup::record);
+                }
+            } else if let Some(cal) = &p.result {
+                ui.heading(match verdict(cal.rms) {
+                    "good" => "The calibration is good.",
+                    "usable" => "The calibration is usable. Redoing the points with the largest error can make it better.",
+                    _ => "The calibration is not good enough. Redo the points with the largest error.",
+                });
+                ui.label(format!("Average error: {:.1} pixels. Good is up to {GOOD_PX:.0}, usable up to {USABLE_PX:.0}.", result_rms.unwrap_or(cal.rms)));
+                ui.label(format!("Hold the disc over the sand: a cross marked \"disc\" should sit on its centre. Discs seen: {}.", p.discs.len()));
+                note(ui, &p.note);
+                if saved {
+                    ui.heading("Saved. The sandbox will place its picture with this calibration from now on.");
+                    if ui.add(big_button("Close the set-up")).clicked() {
+                        v.quit = true;
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui.add(big_button("Save")).clicked() {
+                            action = Some(Setup::save_projector);
+                        }
+                        if ui.button("Start the points again").clicked() {
+                            action = Some(Setup::redo_all);
+                        }
+                    });
+                }
+                ui.separator();
+                egui::Grid::new("errors_dual").show(ui, |ui| {
                     for k in 0..ROUND {
                         ui.label(format!("Point {}:", k + 1));
                         for (i, height) in [(k, "first height"), (k + ROUND, "second height")] {
                             let e = cal.errors.get(i).copied().unwrap_or(f64::NAN);
-                            ui.label(format!("{height} {e:.1} pixels, {}.", verdict(e)));
+                            ui.label(format!("{height} {e:.1} px, {}.", verdict(e)));
                             if ui.button("Redo").clicked() {
                                 redo = Some(i);
                             }
@@ -951,21 +1408,187 @@ fn projector_page(ui: &mut Ui, s: &mut Setup, v: &mut View) {
                         ui.end_row();
                     }
                 });
-            });
-        } else {
-            note(ui, &p.note);
-            if ui.add(big_button("Start the points again")).clicked() {
-                go = Some(Setup::redo_all);
+            } else {
+                note(ui, &p.note);
+                if ui.add(big_button("Start the points again")).clicked() {
+                    action = Some(Setup::redo_all);
+                }
             }
-        }
+        });
     });
-    if backspace {
-        go = Some(Setup::redo_last);
+    if fitting {
+        handle_fit_area_keys(ui, s, v, slider_changed);
+    } else if backspace {
+        action = Some(Setup::redo_last);
     }
     if escape {
-        go = Some(Setup::open_box);
+        action = Some(Setup::open_box);
     }
-    if let Some(f) = go {
+    if let Some(f) = action {
+        f(s);
+    }
+    if let Some(i) = redo {
+        s.redo_point(i);
+    }
+}
+
+/// Single-screen / `--window` mode: pure black outside `SafeArea`, bounded graphics + compact controls inside.
+fn draw_projector_single(ui: &mut Ui, s: &mut Setup, v: &mut View) {
+    let (window, ppp) = (s.window, ui.ctx().pixels_per_point());
+    let full = ui.ctx().viewport_rect();
+    let safe_rect = safe_rect_points(s.area, window, ppp, full);
+    let [space, backspace, escape] = ui.input(|i| [Key::Space, Key::Backspace, Key::Escape].map(|k| i.key_pressed(k)));
+    let target = s.target();
+    let mut action: Option<fn(&mut Setup)> = None;
+    let mut redo = None;
+    let mut slider_changed = false;
+    let fitting = matches!(&s.step, Step::Projector(p) if p.fitting_area);
+
+    draw_projector_output(ui, s, if fitting { Some(v.selected_edge) } else { None });
+
+    let pad = (14.0 / ppp).clamp(8.0, 18.0);
+    let inner = safe_rect.shrink(pad);
+    let inner = if inner.is_positive() { inner } else { safe_rect };
+    let body_size = (inner.width() / 54.0).clamp(12.0, 19.0);
+    let head_size = (body_size * 1.2).clamp(14.0, 23.0);
+
+    let mut content_rect = inner;
+    if !fitting {
+        if let Some((_, cross)) = target {
+            let c = to_points(cross, window, ppp);
+            let half_h = (inner.height() * 0.44).max(90.0).min(inner.height());
+            content_rect = if c.y < safe_rect.center().y {
+                Rect::from_min_max(Pos2::new(inner.min.x, inner.max.y - half_h), inner.max)
+            } else {
+                Rect::from_min_max(inner.min, Pos2::new(inner.max.x, inner.min.y + half_h))
+            };
+        }
+    } else {
+        content_rect = inner.shrink((12.0 / ppp).clamp(6.0, 16.0));
+        if !content_rect.is_positive() {
+            content_rect = inner;
+        }
+    }
+
+    ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
+        ui.set_clip_rect(safe_rect);
+        ui.style_mut().visuals = egui::Visuals::dark();
+        ui.visuals_mut().override_text_color = Some(Color32::WHITE);
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+        ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+        let head = |t: String| RichText::new(t).size(head_size).strong();
+        let body = |t: String| RichText::new(t).size(body_size);
+
+        egui::Frame::NONE.fill(Color32::from_rgba_unmultiplied(0, 0, 0, 210)).inner_margin(6.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(content_rect.height().max(40.0)).show(ui, |ui| {
+                if fitting {
+                    ui.label(head("Fit the border inside the sand box".into()));
+                    let (confirm, reset, sc) = draw_area_controls(ui, s, v, true, body_size);
+                    slider_changed = sc;
+                    if confirm {
+                        action = Some(Setup::confirm_area);
+                    } else if reset {
+                        action = Some(Setup::reset_area);
+                    }
+                    if let Step::Projector(p) = &s.step {
+                        note(ui, &p.note);
+                    }
+                    return;
+                }
+                let Step::Projector(p) = &s.step else { return };
+                if p.background_frames < NUM_BACKGROUND_FRAMES {
+                    ui.label(head("Recording the empty box. Keep hands and disc out.".into()));
+                    ui.label(body(format!("{} of {NUM_BACKGROUND_FRAMES} frames.", p.background_frames)));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(body("Adjust safe area".into())).clicked() {
+                            action = Some(Setup::open_fit_area);
+                        }
+                        if ui.button(body("Back to the box".into())).clicked() {
+                            action = Some(Setup::open_box);
+                        }
+                    });
+                } else if let Some((i, _)) = target {
+                    if i == ROUND && !p.history.iter().any(|j| *j >= ROUND) {
+                        ui.label(head("First height done. Now hold the disc higher for round 2.".into()));
+                    }
+                    let k = i % ROUND + 1;
+                    ui.label(head(if i < ROUND {
+                        format!("First height, point {k} of {ROUND}: disc level with sand on the cross.")
+                    } else {
+                        format!("Second height, point {k} of {ROUND}: disc 15-20 cm above sand on the cross.")
+                    }));
+                    ui.label(body(disc_status(p)));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(body("Space: record · Backspace: redo last · Esc: box".into()));
+                        if ui.small_button(body("Adjust safe area".into())).clicked() {
+                            action = Some(Setup::open_fit_area);
+                        }
+                    });
+                    note(ui, &p.note);
+                    if space {
+                        action = Some(Setup::record);
+                    }
+                } else if let Some(cal) = &p.result {
+                    ui.label(head(match verdict(cal.rms) {
+                        "good" => "The calibration is good.".into(),
+                        "usable" => "Usable. Redoing the worst points can improve it.".into(),
+                        _ => "Not good enough. Redo the points with the largest error.".into(),
+                    }));
+                    ui.label(body(format!(
+                        "Average error: {:.1} px (good ≤ {GOOD_PX:.0}, usable ≤ {USABLE_PX:.0}). Hold disc to check \"disc\" cross.",
+                        cal.rms
+                    )));
+                    note(ui, &p.note);
+                    if p.saved {
+                        ui.label(head("Saved.".into()));
+                        if ui.button(head("Close the set-up".into())).clicked() {
+                            v.quit = true;
+                        }
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button(head("Save".into())).clicked() {
+                                action = Some(Setup::save_projector);
+                            }
+                            if ui.button(body("Start again".into())).clicked() {
+                                action = Some(Setup::redo_all);
+                            }
+                            if ui.button(body("Adjust safe area".into())).clicked() {
+                                action = Some(Setup::open_fit_area);
+                            }
+                        });
+                    }
+                    egui::Grid::new("errors_single").spacing(Vec2::new(8.0, 4.0)).show(ui, |ui| {
+                        for k in 0..ROUND {
+                            ui.label(body(format!("Pt {}:", k + 1)));
+                            for (i, height) in [(k, "1st"), (k + ROUND, "2nd")] {
+                                let e = cal.errors.get(i).copied().unwrap_or(f64::NAN);
+                                ui.label(body(format!("{height} {e:.1} px ({})", verdict(e))));
+                                if ui.small_button(body("Redo".into())).clicked() {
+                                    redo = Some(i);
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+                } else {
+                    note(ui, &p.note);
+                    if ui.button(head("Start the points again".into())).clicked() {
+                        action = Some(Setup::redo_all);
+                    }
+                }
+            });
+        });
+    });
+
+    if fitting {
+        handle_fit_area_keys(ui, s, v, slider_changed);
+    } else if backspace {
+        action = Some(Setup::redo_last);
+    }
+    if escape {
+        action = Some(Setup::open_box);
+    }
+    if let Some(f) = action {
         f(s);
     }
     if let Some(i) = redo {
@@ -997,6 +1620,25 @@ struct Win {
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
     window: Window,
+    label: &'static str,
+    last_metrics: Option<((u32, u32), u64, u32)>,
+}
+
+impl Win {
+    fn log_metrics(&mut self) {
+        let sz = self.window.inner_size();
+        let sf = self.window.scale_factor();
+        let ppp = self.egui.egui_ctx.pixels_per_point();
+        let key = ((sz.width, sz.height), sf.to_bits(), ppp.to_bits());
+        if self.last_metrics != Some(key) {
+            let mon = self.window.current_monitor().and_then(|m| m.name()).unwrap_or_default();
+            log::info(&format!(
+                "set-up: {} window monitor={mon:?} inner_size={}x{} scale_factor={sf} pixels_per_point={ppp}",
+                self.label, sz.width, sz.height
+            ));
+            self.last_metrics = Some(key);
+        }
+    }
 }
 
 struct App {
@@ -1004,8 +1646,13 @@ struct App {
     setup: Setup,
     view: View,
     frames: mpsc::Receiver<RawFrame>,
+    gl_config: Option<Config>,
     win: Option<Win>,
-    /// The screen the window fills now, by name.
+    projector_win: Option<Win>,
+    projector_screen: Option<String>,
+    projector_failed: bool,
+    current_gl: Option<WindowId>,
+    /// The screen the main window fills now, by name.
     applied: Option<String>,
     driver: Option<Driver>,
     error: Option<String>,
@@ -1056,43 +1703,228 @@ impl App {
         let gl = Arc::new(unsafe { glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s)) });
         let egui = egui_glow::EguiGlow::new(el, gl.clone(), None, Some(window.scale_factor() as f32), false);
         style(&egui.egui_ctx);
-        Ok(Win { egui, gl, surface, context, window })
+        let id = window.id();
+        self.gl_config = Some(config);
+        self.current_gl = Some(id);
+        let mut win = Win { egui, gl, surface, context, window, label: "control", last_metrics: None };
+        win.log_metrics();
+        Ok(win)
     }
 
-    fn redraw(&mut self, el: &ActiveEventLoop) {
-        let Some(win) = self.win.as_mut() else { return };
+    fn make_current(&mut self, id: WindowId) {
+        if self.current_gl == Some(id) {
+            return;
+        }
+        let target = self
+            .win
+            .as_ref()
+            .filter(|w| w.window.id() == id)
+            .or_else(|| self.projector_win.as_ref().filter(|w| w.window.id() == id));
+        if let Some(w) = target {
+            if let Err(e) = w.context.make_current(&w.surface) {
+                log::warn(&format!("set-up: cannot make {} GL context current: {e}", w.label));
+            } else {
+                self.current_gl = Some(id);
+            }
+        }
+    }
+
+    fn create_projector_win(&mut self, el: &ActiveEventLoop, target: &str) -> Result<Win, String> {
+        let config = self.gl_config.clone().ok_or("No GL config available.")?;
+        let monitor = el
+            .available_monitors()
+            .enumerate()
+            .find(|(i, m)| screen_name(m, *i) == target)
+            .map(|(_, m)| m)
+            .ok_or_else(|| format!("Monitor {target} is no longer connected."))?;
+        let attrs = Window::default_attributes()
+            .with_title("Sandbox: projector")
+            .with_decorations(false)
+            .with_fullscreen(Some(Fullscreen::Borderless(Some(monitor))));
+        let window = glutin_winit::finalize_window(el, attrs, &config).map_err(|e| format!("Cannot open projector window: {e}"))?;
+        let raw = window.window_handle().map_err(|e| e.to_string())?.as_raw();
+        let ctx_attrs = ContextAttributesBuilder::new()
+            .with_profile(GlProfile::Core)
+            .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
+            .build(Some(raw));
+        let display = config.display();
+        let not_current = unsafe { display.create_context(&config, &ctx_attrs) }
+            .map_err(|e| format!("Cannot create projector OpenGL context: {e}"))?;
+        let surface_attrs = window.build_surface_attributes(Default::default()).map_err(|e| e.to_string())?;
+        let surface = unsafe { display.create_window_surface(&config, &surface_attrs) }.map_err(|e| e.to_string())?;
+        let context = not_current.make_current(&surface).map_err(|e| e.to_string())?;
+        if let Err(e) = surface.set_swap_interval(&context, SwapInterval::Wait(NonZeroU32::MIN)) {
+            log::warn(&format!("Cannot set projector swap interval: {e}"));
+        }
+        let gl = Arc::new(unsafe { glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s)) });
+        let egui = egui_glow::EguiGlow::new(el, gl.clone(), None, Some(window.scale_factor() as f32), false);
+        egui.egui_ctx.set_theme(egui::Theme::Dark);
+        let id = window.id();
+        self.current_gl = Some(id);
+        let mut win = Win { egui, gl, surface, context, window, label: "projector", last_metrics: None };
+        win.log_metrics();
+        Ok(win)
+    }
+
+    fn close_projector_win(&mut self) {
+        if let Some(mut proj) = self.projector_win.take() {
+            let _ = proj.context.make_current(&proj.surface);
+            proj.egui.destroy();
+            let _ = proj.context.make_not_current_in_place();
+            if self.current_gl == Some(proj.window.id()) {
+                self.current_gl = None;
+            }
+            log::info("set-up: closed projector window");
+        }
+        self.projector_screen = None;
+        self.view.dual_projector = false;
+    }
+
+    fn dual_projector_target(&self) -> Option<String> {
+        if self.opts.window.is_some() || self.view.show_here.is_some() || !matches!(self.setup.step, Step::Projector(_)) {
+            return None;
+        }
+        if self.setup.screens.len() < 2 {
+            return None;
+        }
+        let chosen = self.setup.chosen.as_deref()?;
+        if !self.setup.screens.iter().any(|s| s.name == chosen) {
+            return None;
+        }
+        let control_mon = self.win.as_ref().and_then(|w| w.window.current_monitor()).and_then(|m| m.name());
+        if control_mon.as_deref() == Some(chosen) {
+            return None;
+        }
+        Some(chosen.to_string())
+    }
+
+    fn sync_projector_win(&mut self, el: &ActiveEventLoop) {
+        let want = self.dual_projector_target();
+        if !matches!(self.setup.step, Step::Projector(_)) {
+            self.projector_failed = false;
+        }
+        match want {
+            Some(target) => {
+                if self.projector_screen.as_deref() != Some(target.as_str()) {
+                    self.close_projector_win();
+                    if !self.projector_failed {
+                        match self.create_projector_win(el, &target) {
+                            Ok(w) => {
+                                log::info(&format!("set-up: opened projector window fullscreen on {target}"));
+                                self.projector_win = Some(w);
+                                self.projector_screen = Some(target);
+                            }
+                            Err(e) => {
+                                log::warn(&format!("set-up: falling back to single window ({e})"));
+                                self.projector_failed = true;
+                            }
+                        }
+                    }
+                }
+                self.view.dual_projector = self.projector_win.is_some();
+            }
+            None => self.close_projector_win(),
+        }
+    }
+
+    fn refresh_projector_metrics(&mut self) {
+        if let Some(proj) = self.projector_win.as_ref() {
+            let size = proj.window.inner_size();
+            if size.width > 0 && size.height > 0 {
+                self.setup.window = (size.width, size.height);
+            }
+            self.setup.monitor = proj
+                .window
+                .current_monitor()
+                .and_then(|m| m.name())
+                .or_else(|| self.projector_screen.clone())
+                .unwrap_or_default();
+        } else if let Some(main) = self.win.as_ref() {
+            let size = main.window.inner_size();
+            self.setup.window = (size.width, size.height);
+            self.setup.monitor = main.window.current_monitor().and_then(|m| m.name()).unwrap_or_default();
+        }
+    }
+
+    fn redraw_main(&mut self, el: &ActiveEventLoop) {
+        if self.win.is_none() {
+            return;
+        }
         while let Ok(f) = self.frames.try_recv() {
             self.setup.frame(f);
         }
-        let size = win.window.inner_size();
-        self.setup.window = (size.width, size.height);
-        self.setup.monitor = win.window.current_monitor().and_then(|m| m.name()).unwrap_or_default();
+        self.sync_projector_win(el);
+        self.refresh_projector_metrics();
         if let Some(d) = self.driver.as_mut() {
             if !d(&mut self.setup) {
                 el.exit();
                 return;
             }
+            self.sync_projector_win(el);
+            self.refresh_projector_metrics();
         }
-        let (setup, view) = (&mut self.setup, &mut self.view);
-        win.egui.run(&win.window, |ui| draw(ui, setup, view));
+        let main_id = {
+            let win = self.win.as_mut().unwrap();
+            let (setup, view) = (&mut self.setup, &mut self.view);
+            win.egui.run(&win.window, |ui| draw(ui, setup, view));
+            win.log_metrics();
+            win.window.id()
+        };
         if self.view.quit {
             el.exit();
         }
-        let want = self.view.fullscreen(&self.setup, self.opts.window.is_some());
-        if want != self.applied {
-            let found = want.as_ref().and_then(|n| el.available_monitors().enumerate().find(|(i, m)| screen_name(m, *i) == *n));
-            log::info(&format!("set-up: full screen on {want:?}"));
-            win.window.set_fullscreen(want.as_ref().map(|_| Fullscreen::Borderless(found.map(|(_, m)| m))));
-            self.applied = want;
+        self.sync_projector_win(el);
+        self.refresh_projector_metrics();
+        let want_full = if self.projector_win.is_some() { None } else { self.view.fullscreen(&self.setup, self.opts.window.is_some()) };
+        if want_full != self.applied {
+            let found = want_full
+                .as_ref()
+                .and_then(|n| el.available_monitors().enumerate().find(|(i, m)| screen_name(m, *i) == *n));
+            log::info(&format!("set-up: control window full screen on {want_full:?}"));
+            if let Some(win) = self.win.as_mut() {
+                win.window.set_fullscreen(want_full.as_ref().map(|_| Fullscreen::Borderless(found.map(|(_, m)| m))));
+                win.log_metrics();
+            }
+            self.applied = want_full;
         }
-        unsafe {
-            win.gl.disable(glow::SCISSOR_TEST);
-            win.gl.clear_color(0.0, 0.0, 0.0, 1.0);
-            win.gl.clear(glow::COLOR_BUFFER_BIT);
+        self.make_current(main_id);
+        if let Some(win) = self.win.as_mut() {
+            unsafe {
+                win.gl.disable(glow::SCISSOR_TEST);
+                win.gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                win.gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            win.egui.paint(&win.window);
+            if let Err(e) = win.surface.swap_buffers(&win.context) {
+                log::warn(&format!("Cannot show the frame: {e}"));
+            }
         }
-        win.egui.paint(&win.window);
-        if let Err(e) = win.surface.swap_buffers(&win.context) {
-            log::warn(&format!("Cannot show the frame: {e}"));
+        if let Some(proj) = self.projector_win.as_ref() {
+            proj.window.request_redraw();
+        }
+    }
+
+    fn redraw_projector(&mut self) {
+        let Some(proj_id) = self.projector_win.as_ref().map(|w| w.window.id()) else { return };
+        self.refresh_projector_metrics();
+        let fitting = matches!(&self.setup.step, Step::Projector(p) if p.fitting_area);
+        let selected_edge = if fitting { Some(self.view.selected_edge) } else { None };
+        let setup = &self.setup;
+        if let Some(proj) = self.projector_win.as_mut() {
+            proj.egui.run(&proj.window, |ui| draw_projector_output(ui, setup, selected_edge));
+            proj.log_metrics();
+        }
+        self.make_current(proj_id);
+        if let Some(proj) = self.projector_win.as_mut() {
+            unsafe {
+                proj.gl.disable(glow::SCISSOR_TEST);
+                proj.gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                proj.gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            proj.egui.paint(&proj.window);
+            if let Err(e) = proj.surface.swap_buffers(&proj.context) {
+                log::warn(&format!("Cannot show the projector frame: {e}"));
+            }
         }
     }
 }
@@ -1110,19 +1942,79 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let Some(win) = self.win.as_mut() else { return };
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.projector_win.as_ref().is_some_and(|w| w.window.id() == id) {
+            let repaint = if let Some(proj) = self.projector_win.as_mut() {
+                !matches!(event, WindowEvent::RedrawRequested) && proj.egui.on_window_event(&proj.window, &event).repaint
+            } else {
+                false
+            };
+            if matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::ModifiersChanged(_)) {
+                if let Some(main) = self.win.as_mut() {
+                    let _ = main.egui.on_window_event(&main.window, &event);
+                    main.window.request_redraw();
+                }
+            }
+            match event {
+                WindowEvent::CloseRequested => self.setup.open_box(),
+                WindowEvent::Resized(size) => {
+                    if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
+                        self.make_current(id);
+                        if let Some(proj) = self.projector_win.as_mut() {
+                            proj.surface.resize(&proj.context, w, h);
+                            proj.log_metrics();
+                        }
+                    }
+                    self.refresh_projector_metrics();
+                    if let Some(proj) = self.projector_win.as_ref() {
+                        proj.window.request_redraw();
+                    }
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    if let Some(proj) = self.projector_win.as_mut() {
+                        proj.log_metrics();
+                        proj.window.request_redraw();
+                    }
+                }
+                WindowEvent::Focused(_) => {
+                    if let Some(proj) = self.projector_win.as_ref() {
+                        proj.window.request_redraw();
+                    }
+                }
+                WindowEvent::RedrawRequested => self.redraw_projector(),
+                _ if repaint => {
+                    if let Some(proj) = self.projector_win.as_ref() {
+                        proj.window.request_redraw();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let Some(win) = self.win.as_mut().filter(|w| w.window.id() == id) else { return };
         let repaint = !matches!(event, WindowEvent::RedrawRequested) && win.egui.on_window_event(&win.window, &event).repaint;
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(size) => {
                 if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
-                    win.surface.resize(&win.context, w, h);
+                    self.make_current(id);
+                    if let Some(win) = self.win.as_mut() {
+                        win.surface.resize(&win.context, w, h);
+                        win.log_metrics();
+                    }
                 }
-                win.window.request_redraw();
+                if let Some(win) = self.win.as_ref() {
+                    win.window.request_redraw();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(win) = self.win.as_mut() {
+                    win.log_metrics();
+                    win.window.request_redraw();
+                }
             }
             WindowEvent::Focused(_) => win.window.request_redraw(),
-            WindowEvent::RedrawRequested => self.redraw(el),
+            WindowEvent::RedrawRequested => self.redraw_main(el),
             _ if repaint => win.window.request_redraw(),
             _ => {}
         }
@@ -1136,12 +2028,19 @@ impl ApplicationHandler for App {
             if let Some(w) = &self.win {
                 w.window.request_redraw();
             }
+            if let Some(p) = &self.projector_win {
+                p.window.request_redraw();
+            }
         }
     }
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
+        self.close_projector_win();
         if let Some(mut w) = self.win.take() {
+            let _ = w.context.make_current(&w.surface);
             w.egui.destroy();
+            let _ = w.context.make_not_current_in_place();
+            self.current_gl = None;
         }
     }
 }
@@ -1176,7 +2075,21 @@ pub fn run_with(opts: Options, driver: Option<Driver>) -> Result<(), String> {
     #[cfg(windows)]
     winit::platform::windows::EventLoopBuilderExtWindows::with_any_thread(&mut builder, true);
     let ran = builder.build().map_err(|e| format!("Cannot open a window on this display: {e}")).and_then(|el| {
-        let mut app = App { opts, setup, view: View::default(), frames: rx, win: None, applied: None, driver, error: None };
+        let mut app = App {
+            opts,
+            setup,
+            view: View::default(),
+            frames: rx,
+            gl_config: None,
+            win: None,
+            projector_win: None,
+            projector_screen: None,
+            projector_failed: false,
+            current_gl: None,
+            applied: None,
+            driver,
+            error: None,
+        };
         el.run_app(&mut app).map_err(|e| e.to_string())?;
         app.error.map_or(Ok(()), Err)
     });
@@ -1219,5 +2132,93 @@ mod tests {
         assert_eq!(img.pixels()[0], Color32::from_gray(110));
         assert_eq!(img.pixels()[2], Color32::from_rgb(232, 208, 150));
         assert!(shade(&cap, None).pixels().iter().all(|p| *p == Color32::from_gray(110)));
+    }
+
+    #[test]
+    fn projector_step_transitions_and_persists_area() {
+        use crate::depth::synth::{scene_from_name, SceneGenerator, SyntheticSource};
+        let dir = std::env::temp_dir().join(format!("tc-ui-transitions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = SyntheticSource::new("flat").unwrap();
+        let mut s = Setup::new(dir.clone(), &Settings::default(), &src);
+        let mut gen = SceneGenerator::new(scene_from_name("flat").unwrap());
+        let mut next_frame = |t: f64| RawFrame { width: 512, height: 424, time: t, data: gen.next_frame() };
+
+        // Save a box first so Step 3 can open.
+        s.open_box();
+        s.take_picture();
+        for k in 0..BOX_FRAMES {
+            s.frame(next_frame(k as f64 / 30.0));
+        }
+        s.save_box();
+
+        // Enter Step 3: starts in FitArea and ignores background frames until confirmed.
+        s.window = (1280, 800);
+        s.monitor = "HDMI-1".into();
+        s.open_projector();
+        let phase = |s: &Setup| match &s.step {
+            Step::Projector(p) => p.phase(),
+            _ => panic!("expected projector step"),
+        };
+        assert_eq!(phase(&s), ProjectorPhase::FitArea);
+        for k in 0..10 {
+            s.frame(next_frame(k as f64 / 30.0));
+        }
+        let Step::Projector(p) = &s.step else { panic!() };
+        assert_eq!(p.background_frames, 0);
+        assert!(s.target().is_none());
+
+        // Adjust & confirm SafeArea -> persists projector-area.txt and moves to Background.
+        let custom = SafeArea { left: 209.0 / 1280.0, top: 94.0 / 800.0, right: 1165.0 / 1280.0, bottom: 747.0 / 800.0 };
+        s.set_area(custom);
+        s.confirm_area();
+        assert_eq!(phase(&s), ProjectorPhase::Background);
+        let loaded = projector::read_area(&dir.join(AREA_FILE)).unwrap();
+        assert_eq!(loaded.to_pixels((1280, 800)), (209.0, 94.0, 1165.0, 747.0));
+
+        // Reset restores default inset and saves atomically.
+        s.reset_area();
+        assert_eq!(s.area, SafeArea::default());
+        assert_eq!(projector::read_area(&dir.join(AREA_FILE)).unwrap(), SafeArea::default());
+
+        // After NUM_BACKGROUND_FRAMES, phase moves to Collect with target inside SafeArea.
+        for k in 0..NUM_BACKGROUND_FRAMES {
+            s.frame(next_frame(k as f64 / 30.0));
+        }
+        assert_eq!(phase(&s), ProjectorPhase::Collect);
+        let (i, cross) = s.target().unwrap();
+        assert_eq!(i, 0);
+        assert_eq!(cross, projector::crosshair_in(0, GRID, (1280, 800), s.area));
+        let (x0, y0, x1, y1) = s.area.to_pixels((1280, 800));
+        let y_top = 800.0 - cross[1];
+        assert!(cross[0] > x0 && cross[0] < x1 && y_top > y0 && y_top < y1);
+
+        // Dual-screen and single-screen projector pages draw cleanly at both phases without panicking.
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut view = View { dual_projector: true, ..Default::default() };
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        ctx.run_ui(input.clone(), |ui| draw(ui, &mut s, &mut view)).drop_without_applying_deltas();
+        ctx.run_ui(input.clone(), |ui| draw_projector_output(ui, &s, None)).drop_without_applying_deltas();
+        view.dual_projector = false;
+        ctx.run_ui(input.clone(), |ui| draw(ui, &mut s, &mut view)).drop_without_applying_deltas();
+
+        // Reloading Setup picks up projector-area.txt automatically.
+        s.set_area(custom);
+        s.save_area();
+        let reloaded = Setup::new(dir.clone(), &Settings::default(), &src);
+        assert_eq!(reloaded.area.to_pixels((1280, 800)), (209.0, 94.0, 1165.0, 747.0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn safe_rect_clamps_to_viewport() {
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0));
+        let r = safe_rect_points(SafeArea::default(), (1024, 768), 1.0, vp);
+        assert_eq!(r, Rect::from_min_max(Pos2::new(102.0, 77.0), Pos2::new(922.0, 691.0)));
+        assert!(vp.contains_rect(r));
+        let r_hidpi = safe_rect_points(SafeArea::default(), (1280, 800), 1.25, vp);
+        assert!(vp.contains_rect(r_hidpi));
     }
 }

@@ -169,6 +169,15 @@ fn all_three_steps_without_a_camera() {
     s.open_projector();
     assert_eq!(v.fullscreen(&s, false).as_deref(), Some("HDMI-1"));
     assert_eq!(v.fullscreen(&s, true), None);
+    assert_eq!(projector_step(&s).phase(), ui::ProjectorPhase::FitArea);
+    look(&ctx, &mut s, &mut v, &[]);
+    // Background frames are ignored until the safe area is confirmed.
+    s.frame(cam.next(None));
+    assert_eq!(projector_step(&s).background_frames, 0);
+    s.confirm_area();
+    assert_eq!(projector_step(&s).phase(), ui::ProjectorPhase::Background);
+    let area = s.area;
+    assert_eq!(projector::read_area(&dir.join(ui::AREA_FILE)).unwrap(), area);
     for n in 0..NUM_BACKGROUND_FRAMES {
         assert_eq!((s.target(), projector_step(&s).background_frames), (None, n));
         s.frame(cam.next(None));
@@ -178,7 +187,7 @@ fn all_three_steps_without_a_camera() {
     let mut placed = [[0.0; 3]; 2 * ROUND];
     let (mut checked_low, mut checked_backspace, mut checked_resize) = (false, false, false);
     while let Some((i, cross)) = s.target() {
-        assert_eq!(cross, projector::crosshair(i, GRID, WINDOW));
+        assert_eq!(cross, projector::crosshair_in(i, GRID, WINDOW, area));
         let d = under(&h, cross, if i < ROUND { LOW } else { HIGH });
         placed[i] = d;
         if i == ROUND && !checked_low {
@@ -230,7 +239,7 @@ fn all_three_steps_without_a_camera() {
             let q = projector::project(&cal.matrix, WINDOW, p);
             (q[0] - want[0]).hypot(q[1] - want[1])
         };
-        let mut m: Vec<f64> = placed.iter().enumerate().map(|(i, p)| miss(*p, projector::crosshair(i, GRID, WINDOW))).collect();
+        let mut m: Vec<f64> = placed.iter().enumerate().map(|(i, p)| miss(*p, projector::crosshair_in(i, GRID, WINDOW, area))).collect();
         // Two heights make it right between them too.
         let between = under(&h, [700.0, 300.0], -90.0);
         m.push(miss(between, [700.0, 300.0]));
@@ -250,7 +259,10 @@ fn all_three_steps_without_a_camera() {
     assert!(projector_step(&s).saved, "{:?}", projector_step(&s).note);
     look(&ctx, &mut s, &mut v, &[]);
     assert_eq!(projector::read_matrix(&dir.join(ui::MATRIX_FILE)).unwrap(), matrix);
+    // projector-window.txt must still store the FULL projector window size, not the inset safe-area rect.
     assert_eq!(std::fs::read_to_string(dir.join(ui::WINDOW_FILE)).unwrap(), "window 1024 768\nscreen HDMI-1\n");
+    // Full-window projector::crosshair(...) compatibility stays intact.
+    assert_eq!(projector::crosshair_in(0, GRID, WINDOW, projector::SafeArea::full()), projector::crosshair(0, GRID, WINDOW));
 
     // Esc goes back to the box.
     look(&ctx, &mut s, &mut v, &[egui::Key::Escape]);
@@ -325,6 +337,7 @@ fn the_window_draws_each_step() {
             Step::Box(BoxStep::Capturing(_)) => "capturing",
             Step::Box(BoxStep::Picture(_)) => "picture",
             Step::Box(BoxStep::Saved(_)) => "saved",
+            Step::Projector(p) if p.fitting_area => "fit_area",
             Step::Projector(p) if p.background_frames < NUM_BACKGROUND_FRAMES => "background",
             Step::Projector(_) => "points",
         };
@@ -343,6 +356,7 @@ fn the_window_draws_each_step() {
             "flatten" => s.take_picture(),
             "picture" => s.save_box(),
             "saved" => s.open_projector(),
+            "fit_area" => s.confirm_area(),
             "points" => return false,
             _ => {}
         }
@@ -350,7 +364,7 @@ fn the_window_draws_each_step() {
     };
     ui::run_with(opts, Some(Box::new(driver))).unwrap();
     let seen = seen.borrow();
-    assert_eq!(*seen, ["screen", "flatten", "capturing", "picture", "saved", "background", "points"]);
-    assert!(dir.join(ui::LAYOUT_FILE).exists() && dir.join(ui::SCREEN_FILE).exists());
+    assert_eq!(*seen, ["screen", "flatten", "capturing", "picture", "saved", "fit_area", "background", "points"]);
+    assert!(dir.join(ui::LAYOUT_FILE).exists() && dir.join(ui::SCREEN_FILE).exists() && dir.join(ui::AREA_FILE).exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
