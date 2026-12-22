@@ -60,9 +60,6 @@ const USABLE_PX: f64 = 6.0;
 const SHOW_HERE: Duration = Duration::from_secs(3);
 const DOT_R: f32 = 16.0; // the box tool's HANDLE_R
 const HIT_R: f32 = 34.0;
-const RING: Color32 = Color32::from_rgb(255, 215, 0);
-const RED: Color32 = Color32::from_rgb(0xb0, 0, 0);
-const BIG: f32 = 30.0;
 const CROSS_ARM_PX: f32 = 48.0;
 const CROSS_GAP_PX: f32 = 8.0;
 const CROSS_RING_PX: f32 = 12.0;
@@ -190,6 +187,18 @@ impl ProjectorStep {
             .flatten()
             .fold((0.0, 0usize), |(s, n), tp| (s + self.height(tp.camera), n + 1));
         (count > 0).then(|| sum / count as f64)
+    }
+
+    /// Current live disc height above the Round 1 mean (in cm), when a single disc is visible during Round 2.
+    pub fn live_rise(&self) -> Option<f64> {
+        let first = self.first_height()?;
+        let [disc] = self.discs[..] else { return None };
+        Some((self.height(disc.center) - first).abs())
+    }
+
+    /// Number of calibration points recorded across both rounds.
+    pub fn completed_count(&self) -> usize {
+        self.points.iter().flatten().count()
     }
 
     /// Points made for a window of another size are wrong for this one.
@@ -678,116 +687,688 @@ impl View {
     }
 }
 
-/// Large text for a person reading at arm's length or at the projector.
-pub fn style(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Light);
-    ctx.all_styles_mut(|st| {
-        for (kind, font) in st.text_styles.iter_mut() {
-            font.size = match kind {
-                TextStyle::Heading => 30.0,
-                TextStyle::Small => 17.0,
-                _ => 22.0,
-            };
-        }
-        st.spacing.button_padding = Vec2::new(14.0, 8.0);
-        st.spacing.item_spacing = Vec2::new(12.0, 12.0);
-        (st.spacing.icon_width, st.spacing.icon_width_inner, st.spacing.slider_width) = (26.0, 14.0, 300.0);
+// Optical Bench design tokens (deep obsidian chrome + laser cyan / amber / emerald / rose semantics).
+const BG_VOID: Color32 = Color32::from_rgb(7, 11, 18);
+const BG_CHROME: Color32 = Color32::from_rgb(10, 16, 27);
+const BG_CARD: Color32 = Color32::from_rgb(15, 23, 38);
+const BG_WELL: Color32 = Color32::from_rgb(9, 14, 24);
+const BG_HOVER: Color32 = Color32::from_rgb(22, 34, 54);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(30, 44, 68);
+const BORDER_STRONG: Color32 = Color32::from_rgb(48, 70, 102);
+const CYAN: Color32 = Color32::from_rgb(34, 211, 238);
+const CYAN_DEEP: Color32 = Color32::from_rgb(8, 145, 178);
+const CYAN_SOFT: Color32 = Color32::from_rgb(103, 232, 249);
+const EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
+const EMERALD_SOFT: Color32 = Color32::from_rgb(110, 231, 183);
+const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+const ROSE: Color32 = Color32::from_rgb(244, 63, 94);
+const TARGET_GREEN: Color32 = Color32::from_rgb(32, 235, 122);
+const TARGET_RED: Color32 = Color32::from_rgb(255, 56, 68);
+const TEXT_HI: Color32 = Color32::from_rgb(241, 245, 249);
+const TEXT_MID: Color32 = Color32::from_rgb(148, 163, 184);
+const TEXT_DIM: Color32 = Color32::from_rgb(100, 116, 139);
+
+fn c_alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+fn aspect_tag(w: u32, h: u32) -> &'static str {
+    if w == 0 || h == 0 {
+        return "";
+    }
+    let r = w as f64 / h as f64;
+    if (r - 16.0 / 10.0).abs() < 0.03 {
+        "16:10"
+    } else if (r - 16.0 / 9.0).abs() < 0.03 {
+        "16:9"
+    } else if (r - 4.0 / 3.0).abs() < 0.03 {
+        "4:3"
+    } else if (r - 5.0 / 4.0).abs() < 0.03 {
+        "5:4"
+    } else {
+        ""
+    }
+}
+
+fn verdict_color(px: f64) -> Color32 {
+    if px <= GOOD_PX {
+        EMERALD
+    } else if px <= USABLE_PX {
+        AMBER
+    } else {
+        ROSE
+    }
+}
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(egui::CornerRadius::same(14))
+        .inner_margin(egui::Margin::same(18))
+}
+
+fn well_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(BG_WELL)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+}
+
+fn primary_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).size(20.0).strong().color(Color32::from_rgb(4, 15, 22)))
+        .fill(CYAN)
+        .stroke(Stroke::new(1.0, CYAN_SOFT))
+        .corner_radius(egui::CornerRadius::same(10))
+        .min_size(Vec2::new(0.0, 44.0))
+}
+
+fn primary_button_small(text: &str, size: f32) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).size(size).strong().color(Color32::from_rgb(4, 15, 22)))
+        .fill(CYAN)
+        .stroke(Stroke::new(1.0, CYAN_SOFT))
+        .corner_radius(egui::CornerRadius::same(8))
+}
+
+fn ghost_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).size(16.0).color(TEXT_HI))
+        .fill(BG_WELL)
+        .stroke(Stroke::new(1.0, BORDER_STRONG))
+        .corner_radius(egui::CornerRadius::same(9))
+        .min_size(Vec2::new(0.0, 38.0))
+}
+
+fn pill(ui: &mut Ui, text: &str, color: Color32) {
+    egui::Frame::NONE
+        .fill(c_alpha(color, 34))
+        .stroke(Stroke::new(1.0, c_alpha(color, 130)))
+        .corner_radius(egui::CornerRadius::same(255))
+        .inner_margin(egui::Margin::symmetric(10, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(12.5).strong().color(color));
+        });
+}
+
+fn keycap(ui: &mut Ui, key: &str, desc: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        egui::Frame::NONE
+            .fill(BG_HOVER)
+            .stroke(Stroke::new(1.0, BORDER_STRONG))
+            .corner_radius(egui::CornerRadius::same(5))
+            .inner_margin(egui::Margin::symmetric(7, 2))
+            .show(ui, |ui| {
+                ui.label(RichText::new(key).size(12.0).monospace().strong().color(TEXT_HI));
+            });
+        ui.label(RichText::new(desc).size(13.0).color(TEXT_DIM));
     });
 }
 
-fn big_button(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).size(BIG))
+fn keycap_hints(ui: &mut Ui, hints: &[(&str, &str)]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for (k, d) in hints {
+            keycap(ui, k, d);
+        }
+    });
+}
+
+fn draw_arc(painter: &egui::Painter, center: Pos2, radius: f32, start_angle: f32, end_angle: f32, stroke: Stroke) {
+    let span = end_angle - start_angle;
+    if span.abs() < 1e-4 {
+        return;
+    }
+    let steps = ((span.abs() * radius / 3.0).ceil() as usize).clamp(8, 72);
+    let pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let a = start_angle + span * t;
+            Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+        })
+        .collect();
+    painter.add(Shape::line(pts, stroke));
+}
+
+fn draw_radial_gauge(ui: &mut Ui, size: f32, frac: f32, color: Color32, center_top: &str, center_sub: &str, pulse: Option<f64>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let painter = ui.painter();
+    let c = rect.center();
+    let r = size * 0.42;
+    let track_w = (size * 0.068).clamp(4.0, 10.0);
+
+    // Subtle outer glow ring
+    painter.circle_filled(c, r + track_w * 0.9, c_alpha(color, 10));
+    painter.circle_stroke(c, r, Stroke::new(track_w, BORDER_SUBTLE));
+    // Soft tick marks around perimeter (optical dial aesthetic)
+    for i in 0..24 {
+        let a = i as f32 * std::f32::consts::TAU / 24.0;
+        let len = if i % 6 == 0 { track_w * 0.7 } else { track_w * 0.35 };
+        let r0 = r - track_w * 0.9;
+        painter.line_segment(
+            [Pos2::new(c.x + r0 * a.cos(), c.y + r0 * a.sin()), Pos2::new(c.x + (r0 - len) * a.cos(), c.y + (r0 - len) * a.sin())],
+            Stroke::new(1.0, BORDER_STRONG),
+        );
+    }
+
+    let start = -std::f32::consts::FRAC_PI_2;
+    let f = frac.clamp(0.0, 1.0);
+    if f > 0.001 {
+        let end = start + std::f32::consts::TAU * f;
+        draw_arc(painter, c, r, start, end, Stroke::new(track_w + 6.0, c_alpha(color, 45)));
+        draw_arc(painter, c, r, start, end, Stroke::new(track_w, color));
+        let tip = Pos2::new(c.x + r * end.cos(), c.y + r * end.sin());
+        painter.circle_filled(tip, track_w * 0.52, Color32::WHITE);
+    } else if let Some(t) = pulse {
+        let a = start + (t * 2.4) as f32;
+        draw_arc(painter, c, r, a, a + 1.1, Stroke::new(track_w, c_alpha(color, 150)));
+    }
+
+    painter.text(
+        c + Vec2::new(0.0, if center_sub.is_empty() { 0.0 } else { -size * 0.055 }),
+        egui::Align2::CENTER_CENTER,
+        center_top,
+        egui::FontId::proportional((size * 0.19).clamp(16.0, 34.0)),
+        TEXT_HI,
+    );
+    if !center_sub.is_empty() {
+        painter.text(
+            c + Vec2::new(0.0, size * 0.145),
+            egui::Align2::CENTER_CENTER,
+            center_sub,
+            egui::FontId::proportional((size * 0.088).clamp(10.0, 15.0)),
+            TEXT_DIM,
+        );
+    }
+}
+
+fn draw_corner_brackets(painter: &egui::Painter, rect: Rect, len: f32, stroke: Stroke) {
+    let l = len.min(rect.width() * 0.25).min(rect.height() * 0.25);
+    if l <= 1.0 {
+        return;
+    }
+    for (p, dx, dy) in [
+        (rect.left_top(), l, l),
+        (rect.right_top(), -l, l),
+        (rect.left_bottom(), l, -l),
+        (rect.right_bottom(), -l, -l),
+    ] {
+        painter.line_segment([p, Pos2::new(p.x + dx, p.y)], stroke);
+        painter.line_segment([p, Pos2::new(p.x, p.y + dy)], stroke);
+    }
+}
+
+fn note_banner(ui: &mut Ui, note: &Option<String>, color: Color32) {
+    if let Some(n) = note {
+        egui::Frame::NONE
+            .fill(c_alpha(color, 26))
+            .stroke(Stroke::new(1.0, c_alpha(color, 120)))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("●").size(12.0).color(color));
+                    ui.label(RichText::new(n).size(15.0).color(TEXT_HI));
+                });
+            });
+    }
+}
+
+fn draw_check_icon(painter: &egui::Painter, center: Pos2, size: f32, stroke: Stroke) {
+    let p0 = center + Vec2::new(-size * 0.36, size * 0.02);
+    let p1 = center + Vec2::new(-size * 0.08, size * 0.30);
+    let p2 = center + Vec2::new(size * 0.38, -size * 0.28);
+    painter.add(Shape::line(vec![p0, p1, p2], stroke));
+}
+
+/// Precision dark optical-instrument theme for all calibration windows.
+pub fn style(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    let mut visuals = egui::Visuals::dark();
+    let track_bg = Color32::from_rgb(27, 40, 62);
+    visuals.panel_fill = BG_VOID;
+    visuals.window_fill = BG_CARD;
+    visuals.extreme_bg_color = track_bg;
+    visuals.faint_bg_color = BG_CHROME;
+    visuals.override_text_color = Some(TEXT_HI);
+    visuals.selection.bg_fill = CYAN_DEEP;
+    visuals.selection.stroke = Stroke::new(1.5, CYAN);
+    visuals.hyperlink_color = CYAN;
+    visuals.widgets.noninteractive.bg_fill = BG_CARD;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_MID);
+    visuals.widgets.inactive.bg_fill = track_bg;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.2, TEXT_HI);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 54, 82);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2, CYAN);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.active.bg_fill = c_alpha(CYAN_DEEP, 200);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5, CYAN_SOFT);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.6, Color32::WHITE);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
+    visuals.slider_trailing_fill = true;
+    ctx.set_visuals(visuals);
+
+    ctx.all_styles_mut(|st| {
+        for (kind, font) in st.text_styles.iter_mut() {
+            font.size = match kind {
+                TextStyle::Heading => 26.0,
+                TextStyle::Small => 14.0,
+                TextStyle::Monospace => 15.0,
+                _ => 17.0,
+            };
+        }
+        st.spacing.button_padding = Vec2::new(14.0, 8.0);
+        st.spacing.item_spacing = Vec2::new(12.0, 10.0);
+        (st.spacing.icon_width, st.spacing.icon_width_inner, st.spacing.slider_width) = (22.0, 12.0, 220.0);
+    });
 }
 
 fn say(ui: &mut Ui, line: &Line) {
-    // A warning says so in words as well as in red.
-    ui.label(if line.warning { RichText::new(format!("Warning: {}", line.text)).color(RED) } else { RichText::new(&line.text) });
+    let (col, txt_col) = if line.warning { (AMBER, TEXT_HI) } else { (EMERALD, TEXT_MID) };
+    ui.horizontal_wrapped(|ui| {
+        let (badge, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+        let p = ui.painter();
+        p.circle_filled(badge.center(), 9.0, c_alpha(col, 38));
+        p.circle_stroke(badge.center(), 9.0, Stroke::new(1.0, c_alpha(col, 160)));
+        if line.warning {
+            p.text(badge.center(), egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(13.0), col);
+        } else {
+            draw_check_icon(p, badge.center(), 11.0, Stroke::new(1.9, col));
+        }
+        ui.label(RichText::new(&line.text).size(15.0).color(txt_col));
+    });
+}
+
+fn draw_top_stepper(ui: &mut Ui, s: &mut Setup) {
+    let active = match s.step {
+        Step::Screen => 0,
+        Step::Box(_) => 1,
+        Step::Projector(_) => 2,
+    };
+    let screen_done = s.chosen.as_deref().is_some_and(|n| s.screens.iter().any(|m| m.name == n));
+    let box_done = s.layout.is_some() || s.layout_file.exists();
+    let proj_done = matches!(&s.step, Step::Projector(p) if p.saved) || s.matrix_file.exists();
+
+    let bar_frame = egui::Frame::NONE
+        .fill(BG_CHROME)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .inner_margin(egui::Margin::symmetric(24, 12));
+    egui::Panel::top("steps").frame(bar_frame).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            // Optical brand mark
+            let (mark, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+            let mp = ui.painter();
+            mp.circle_stroke(mark.center(), 12.0, Stroke::new(1.5, c_alpha(CYAN, 180)));
+            mp.circle_stroke(mark.center(), 6.0, Stroke::new(1.0, c_alpha(CYAN, 90)));
+            mp.circle_filled(mark.center(), 2.5, CYAN);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(RichText::new("AR SANDBOX TC").size(13.0).strong().color(TEXT_HI));
+                ui.label(RichText::new("OPTICAL CALIBRATION").size(10.0).color(CYAN));
+            });
+
+            ui.add_space(28.0);
+
+            let steps = [
+                (0, "Display", screen_done),
+                (1, "Sand Box", box_done),
+                (2, "Projector", proj_done),
+            ];
+            let mut nav: Option<usize> = None;
+            for (idx, label, done) in steps {
+                let is_active = active == idx;
+                let accent = if is_active {
+                    CYAN
+                } else if done {
+                    EMERALD
+                } else {
+                    TEXT_DIM
+                };
+                let (resp, _) = {
+                    let pill_bg = if is_active { c_alpha(CYAN, 26) } else { Color32::TRANSPARENT };
+                    let pill_bd = if is_active { c_alpha(CYAN, 130) } else { Color32::TRANSPARENT };
+                    let inner = egui::Frame::NONE
+                        .fill(pill_bg)
+                        .stroke(Stroke::new(1.0, pill_bd))
+                        .corner_radius(egui::CornerRadius::same(255))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                                let dp = ui.painter();
+                                dp.circle_filled(dot_r.center(), 10.5, if is_active { CYAN } else if done { c_alpha(EMERALD, 45) } else { BG_WELL });
+                                dp.circle_stroke(dot_r.center(), 10.5, Stroke::new(1.2, accent));
+                                if done && !is_active {
+                                    draw_check_icon(dp, dot_r.center(), 12.0, Stroke::new(2.0, accent));
+                                } else {
+                                    dp.text(
+                                        dot_r.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        (idx + 1).to_string(),
+                                        egui::FontId::proportional(12.0),
+                                        if is_active { Color32::from_rgb(5, 16, 24) } else { accent },
+                                    );
+                                }
+                                ui.label(RichText::new(label).size(15.0).strong().color(if is_active { TEXT_HI } else if done { TEXT_MID } else { TEXT_DIM }));
+                            });
+                        });
+                    (inner.response.interact(Sense::click()), ())
+                };
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() && !is_active {
+                    nav = Some(idx);
+                }
+                if idx < 2 {
+                    let (line_r, _) = ui.allocate_exact_size(Vec2::new(34.0, 20.0), Sense::hover());
+                    let line_col = if done { c_alpha(EMERALD, 150) } else { BORDER_STRONG };
+                    ui.painter().line_segment(
+                        [Pos2::new(line_r.min.x, line_r.center().y), Pos2::new(line_r.max.x, line_r.center().y)],
+                        Stroke::new(1.5, line_col),
+                    );
+                }
+            }
+            if let Some(target) = nav {
+                match target {
+                    0 => s.open_screens(),
+                    1 => s.open_box(),
+                    _ => s.open_projector(),
+                }
+            }
+
+            // Right-aligned live hardware telemetry pill
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let sensor = format!("{}×{} depth", s.size.0, s.size.1);
+                pill(ui, &sensor, EMERALD);
+                if let Some(name) = s.chosen.as_deref() {
+                    pill(ui, name, CYAN);
+                }
+            });
+        });
+    });
 }
 
 /// The whole set-up page for this frame.
 pub fn draw(ui: &mut Ui, s: &mut Setup, v: &mut View) {
     if let Some((i, since)) = v.show_here {
         if since.elapsed() < SHOW_HERE && !ui.input(|inp| inp.key_pressed(Key::Escape)) {
-            let size = ui.ctx().viewport_rect().size().min_elem() * 0.6;
-            egui::CentralPanel::default().show(ui, |ui| {
-                ui.centered_and_justified(|ui| ui.label(RichText::new((i + 1).to_string()).size(size).strong()));
+            let elapsed = since.elapsed().as_secs_f32();
+            let remain = (1.0_f32 - elapsed / SHOW_HERE.as_secs_f32()).clamp(0.0, 1.0);
+            let full = ui.ctx().viewport_rect();
+            let screen = s.screens.get(i);
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| {
+                let p = ui.painter();
+                let inset = full.shrink(28.0);
+                p.rect_stroke(inset, 0.0, Stroke::new(1.5, c_alpha(CYAN, 110)), StrokeKind::Inside);
+                draw_corner_brackets(p, inset, 56.0, Stroke::new(4.0, CYAN));
+                let radius = full.size().min_elem() * 0.28;
+                p.circle_stroke(full.center(), radius, Stroke::new(2.0, c_alpha(CYAN, 80)));
+                draw_arc(
+                    p,
+                    full.center(),
+                    radius,
+                    -std::f32::consts::FRAC_PI_2,
+                    -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * remain,
+                    Stroke::new(4.0, CYAN),
+                );
+                let num_size = full.size().min_elem() * 0.36;
+                p.text(full.center() - Vec2::new(0.0, 12.0), egui::Align2::CENTER_CENTER, (i + 1).to_string(), egui::FontId::proportional(num_size), Color32::WHITE);
+                if let Some(m) = screen {
+                    let meta = format!("{}  ·  {} × {} px", m.name, m.size.0, m.size.1);
+                    p.text(
+                        Pos2::new(full.center().x, full.center().y + radius + 34.0),
+                        egui::Align2::CENTER_CENTER,
+                        meta,
+                        egui::FontId::proportional(24.0),
+                        CYAN_SOFT,
+                    );
+                }
             });
             return;
         }
         v.show_here = None;
     }
     if matches!(s.step, Step::Projector(_)) {
+        if v.dual_projector {
+            draw_top_stepper(ui, s);
+        }
         return projector_page(ui, s, v);
     }
-    egui::Panel::top("steps").show(ui, |ui| {
-        ui.horizontal(|ui| {
-            let at = match s.step {
-                Step::Screen => 0,
-                Step::Box(_) => 1,
-                Step::Projector(_) => 2,
-            };
-            if ui.selectable_label(at == 0, "1. The projector's screen").clicked() {
-                s.open_screens();
-            }
-            if ui.selectable_label(at == 1, "2. The box").clicked() && at != 1 {
-                s.open_box();
-            }
-            if ui.selectable_label(at == 2, "3. The projector").clicked() {
-                s.open_projector();
-            }
-        });
-    });
+    draw_top_stepper(ui, s);
     match s.step {
         Step::Screen => screen_page(ui, s, v),
         _ => box_page(ui, s, v),
     }
 }
 
-fn note(ui: &mut Ui, note: &Option<String>) {
-    if let Some(n) = note {
-        ui.label(RichText::new(n).color(RED));
+fn draw_monitor_topology(ui: &mut Ui, s: &mut Setup) {
+    if s.screens.is_empty() {
+        return;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for m in &s.screens {
+        min_x = min_x.min(m.position.0 as f32);
+        min_y = min_y.min(m.position.1 as f32);
+        max_x = max_x.max((m.position.0 + m.size.0 as i32) as f32);
+        max_y = max_y.max((m.position.1 + m.size.1 as i32) as f32);
+    }
+    let span_w = (max_x - min_x).max(1.0);
+    let span_h = (max_y - min_y).max(1.0);
+    let box_w = ui.available_width().min(760.0).max(260.0);
+    let box_h = 180.0;
+    let (canvas, _) = ui.allocate_exact_size(Vec2::new(box_w, box_h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(canvas, 12.0, BG_WELL);
+    p.rect_stroke(canvas, 12.0, Stroke::new(1.0, BORDER_SUBTLE), StrokeKind::Inside);
+
+    let pad = 22.0;
+    let scale = ((canvas.width() - 2.0 * pad) / span_w).min((canvas.height() - 2.0 * pad) / span_h);
+    let used = Vec2::new(span_w * scale, span_h * scale);
+    let origin = canvas.center() - used * 0.5;
+
+    let mut pick: Option<usize> = None;
+    for (i, m) in s.screens.iter().enumerate() {
+        let r = Rect::from_min_size(
+            Pos2::new(origin.x + (m.position.0 as f32 - min_x) * scale, origin.y + (m.position.1 as f32 - min_y) * scale),
+            Vec2::new(m.size.0 as f32 * scale, m.size.1 as f32 * scale),
+        )
+        .shrink(4.0);
+        let resp = ui.interact(r, canvas_id(ui, i), Sense::click());
+        let chosen = s.chosen.as_deref() == Some(m.name.as_str());
+        let fill = if chosen {
+            c_alpha(CYAN_DEEP, 70)
+        } else if resp.hovered() {
+            BG_HOVER
+        } else {
+            BG_CARD
+        };
+        let bd = if chosen {
+            CYAN
+        } else if resp.hovered() {
+            CYAN_SOFT
+        } else {
+            BORDER_STRONG
+        };
+        if chosen {
+            p.rect_stroke(r.expand(2.5), 9.0, Stroke::new(3.0, c_alpha(CYAN, 50)), StrokeKind::Outside);
+        }
+        p.rect_filled(r, 7.0, fill);
+        p.rect_stroke(r, 7.0, Stroke::new(if chosen { 2.0 } else { 1.2 }, bd), StrokeKind::Inside);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            pick = Some(i);
+        }
+        p.text(r.center() - Vec2::new(0.0, 14.0), egui::Align2::CENTER_CENTER, (i + 1).to_string(), egui::FontId::proportional(20.0), if chosen { CYAN_SOFT } else { TEXT_HI });
+        p.text(r.center() + Vec2::new(0.0, 6.0), egui::Align2::CENTER_CENTER, &m.name, egui::FontId::proportional(13.0), if chosen { TEXT_HI } else { TEXT_MID });
+        p.text(
+            r.center() + Vec2::new(0.0, 22.0),
+            egui::Align2::CENTER_CENTER,
+            format!("{}×{}", m.size.0, m.size.1),
+            egui::FontId::monospace(11.0),
+            if chosen { CYAN } else { TEXT_DIM },
+        );
+    }
+    if let Some(i) = pick {
+        s.choose_screen(i);
     }
 }
 
+fn canvas_id(ui: &Ui, i: usize) -> egui::Id {
+    ui.scope_id().with("monitor_topo").with(i)
+}
+
 fn screen_page(ui: &mut Ui, s: &mut Setup, v: &mut View) {
-    egui::CentralPanel::default().show(ui, |ui| {
+    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG_VOID).inner_margin(egui::Margin::symmetric(32, 24))).show(ui, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Which screen is the projector?");
-            ui.label("Click \"Show here\" to put a big number on a screen for 3 seconds. Then choose the screen whose number shows on the sand.");
-            if s.screens.is_empty() {
-                ui.label("No screens were found.");
-            }
-            for i in 0..s.screens.len() {
-                let m = &s.screens[i];
-                let text = format!("{}. {}: {} x {} pixels, at {}, {}.", i + 1, m.name, m.size.0, m.size.1, m.position.0, m.position.1);
-                let chosen = s.chosen.as_deref() == Some(m.name.as_str());
-                ui.horizontal(|ui| {
-                    if ui.radio(chosen, text).clicked() {
-                        s.choose_screen(i);
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(760.0);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.label(RichText::new("STEP 1 OF 3").size(12.0).strong().color(CYAN));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Select the projector display").size(30.0).strong().color(TEXT_HI));
+                    ui.label(RichText::new("Choose the HDMI output feeding your sandbox projector. Use \"Show here\" to flash a numbered reticle on that screen for 3 seconds.").size(16.0).color(TEXT_MID));
+                    ui.add_space(16.0);
+
+                    if s.screens.is_empty() {
+                        card_frame().show(ui, |ui| {
+                            ui.label(RichText::new("No connected displays were detected.").size(17.0).color(AMBER));
+                        });
+                    } else {
+                        draw_monitor_topology(ui, s);
+                        ui.add_space(16.0);
+                        for i in 0..s.screens.len() {
+                            let m = s.screens[i].clone();
+                            let chosen = s.chosen.as_deref() == Some(m.name.as_str());
+                            let card = egui::Frame::NONE
+                                .fill(if chosen { c_alpha(CYAN_DEEP, 36) } else { BG_CARD })
+                                .stroke(Stroke::new(if chosen { 1.5 } else { 1.0 }, if chosen { CYAN } else { BORDER_SUBTLE }))
+                                .corner_radius(egui::CornerRadius::same(12))
+                                .inner_margin(egui::Margin::symmetric(16, 12));
+                            let resp = card.show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (badge, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                                    let bp = ui.painter();
+                                    bp.circle_filled(badge.center(), 15.0, if chosen { CYAN } else { BG_WELL });
+                                    bp.circle_stroke(badge.center(), 15.0, Stroke::new(1.2, if chosen { CYAN_SOFT } else { BORDER_STRONG }));
+                                    bp.text(
+                                        badge.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        (i + 1).to_string(),
+                                        egui::FontId::proportional(15.0),
+                                        if chosen { Color32::from_rgb(5, 16, 24) } else { TEXT_HI },
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(&m.name).size(18.0).strong().color(TEXT_HI));
+                                            if chosen {
+                                                pill(ui, "PROJECTOR", CYAN);
+                                            }
+                                            let tag = aspect_tag(m.size.0, m.size.1);
+                                            if !tag.is_empty() {
+                                                pill(ui, tag, TEXT_DIM);
+                                            }
+                                        });
+                                        ui.label(RichText::new(format!("{} × {} px  ·  origin ({}, {})", m.size.0, m.size.1, m.position.0, m.position.1)).size(13.5).monospace().color(TEXT_DIM));
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.add(ghost_button("Show here")).clicked() {
+                                            v.show_here = Some((i, Instant::now()));
+                                        }
+                                        if !chosen && ui.button(RichText::new("Select").size(15.0).color(CYAN_SOFT)).clicked() {
+                                            s.choose_screen(i);
+                                        }
+                                    });
+                                });
+                            });
+                            let _ = resp;
+                            ui.add_space(8.0);
+                        }
                     }
-                    if ui.button("Show here").clicked() {
-                        v.show_here = Some((i, Instant::now()));
+
+                    if let Some(n) = &s.chosen {
+                        if !s.screens.iter().any(|m| &m.name == n) {
+                            note_banner(ui, &Some(format!("Previously selected display \"{n}\" is not connected. Choose an active screen above.")), AMBER);
+                            ui.add_space(8.0);
+                        }
                     }
+                    note_banner(ui, &s.note, ROSE);
+                    ui.add_space(16.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(primary_button("Next: Sand Box  >")).clicked() {
+                            s.open_box();
+                        }
+                    });
                 });
-            }
-            ui.label(match &s.chosen {
-                Some(n) if s.screens.iter().any(|m| &m.name == n) => format!("The projector is {n}."),
-                Some(n) => format!("The projector was {n}, which is not connected now. Choose a screen."),
-                None => "No screen is chosen yet.".into(),
             });
-            note(ui, &s.note);
-            if ui.add(big_button("Next: the box")).clicked() {
-                s.open_box();
-            }
         });
     });
 }
 
-fn centred(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    egui::CentralPanel::default().show(ui, |ui| {
-        ui.add_space(ui.available_height() * 0.2);
-        ui.vertical_centered(add);
+fn centred_card(ui: &mut Ui, max_w: f32, add: impl FnOnce(&mut Ui)) {
+    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG_VOID).inner_margin(egui::Margin::same(24))).show(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            let h = ui.available_height();
+            ui.add_space((h * 0.14).max(16.0));
+            ui.set_max_width(max_w);
+            card_frame().show(ui, |ui| {
+                ui.vertical_centered(add);
+            });
+        });
     });
+}
+
+fn draw_box_schematic(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(220.0, 140.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 10.0, BG_WELL);
+    p.rect_stroke(rect, 10.0, Stroke::new(1.0, BORDER_SUBTLE), StrokeKind::Inside);
+    let box_r = rect.shrink2(Vec2::new(28.0, 22.0));
+    p.rect_stroke(box_r, 3.0, Stroke::new(2.0, BORDER_STRONG), StrokeKind::Inside);
+    draw_corner_brackets(p, box_r, 16.0, Stroke::new(2.5, CYAN));
+    // Subtle flat-sand contour lines
+    for i in 1..4 {
+        let y = box_r.min.y + box_r.height() * (i as f32 / 4.0);
+        p.line_segment([Pos2::new(box_r.min.x + 8.0, y), Pos2::new(box_r.max.x - 8.0, y)], Stroke::new(1.0, c_alpha(CYAN, 40)));
+    }
+    for i in 1..5 {
+        let x = box_r.min.x + box_r.width() * (i as f32 / 5.0);
+        p.line_segment([Pos2::new(x, box_r.min.y + 8.0), Pos2::new(x, box_r.max.y - 8.0)], Stroke::new(1.0, c_alpha(CYAN, 40)));
+    }
+    for c in [box_r.left_top(), box_r.right_top(), box_r.left_bottom(), box_r.right_bottom()] {
+        p.circle_filled(c, 4.0, AMBER);
+    }
+}
+
+fn draw_sea_diagram(ui: &mut Ui, sea_cm: i32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 8.0, BG_WELL);
+    p.rect_stroke(rect, 8.0, Stroke::new(1.0, BORDER_SUBTLE), StrokeKind::Inside);
+    let sand_y = rect.min.y + rect.height() * 0.45;
+    let frac = (sea_cm as f32 - SEA_MIN_CM as f32) / (SEA_MAX_CM as f32 - SEA_MIN_CM as f32);
+    let water_y = rect.min.y + 10.0 + frac.clamp(0.0, 1.0) * (rect.height() - 20.0);
+    // Water fill below water_y
+    let w_rect = Rect::from_min_max(Pos2::new(rect.min.x + 2.0, water_y), Pos2::new(rect.max.x - 2.0, rect.max.y - 2.0));
+    p.rect_filled(w_rect, 6.0, c_alpha(CYAN_DEEP, 70));
+    p.line_segment([Pos2::new(rect.min.x + 4.0, water_y), Pos2::new(rect.max.x - 4.0, water_y)], Stroke::new(1.8, CYAN));
+    // Sand surface datum line
+    p.line_segment([Pos2::new(rect.min.x + 6.0, sand_y), Pos2::new(rect.max.x - 6.0, sand_y)], Stroke::new(2.0, AMBER));
+    p.text(Pos2::new(rect.min.x + 10.0, sand_y - 3.0), egui::Align2::LEFT_BOTTOM, "FLAT SAND", egui::FontId::monospace(9.5), AMBER);
+    p.text(Pos2::new(rect.max.x - 10.0, water_y - 3.0), egui::Align2::RIGHT_BOTTOM, "SEA LEVEL", egui::FontId::monospace(9.5), CYAN_SOFT);
 }
 
 fn box_page(ui: &mut Ui, s: &mut Setup, v: &mut View) {
@@ -796,17 +1377,31 @@ fn box_page(ui: &mut Ui, s: &mut Setup, v: &mut View) {
     let projector_saved = s.matrix_file.exists();
     let default_dir = crate::platform::settings_dir() == s.settings_dir;
     match &mut s.step {
-        Step::Box(BoxStep::Flatten) => centred(ui, |ui| {
-            ui.heading("Flatten the sand. Take your hands and tools out of the box.\nThen click:");
-            if ui.add(big_button("The sand is flat")).clicked() {
+        Step::Box(BoxStep::Flatten) => centred_card(ui, 560.0, |ui| {
+            ui.label(RichText::new("STEP 2 OF 3  ·  BOX BOUNDS").size(12.0).strong().color(CYAN));
+            ui.add_space(6.0);
+            draw_box_schematic(ui);
+            ui.add_space(12.0);
+            ui.label(RichText::new("Flatten the sand surface").size(28.0).strong().color(TEXT_HI));
+            ui.label(RichText::new("Smooth the sand evenly across the box and keep hands, rakes, and calibration discs out of the camera's view.").size(16.0).color(TEXT_MID));
+            ui.add_space(18.0);
+            if ui.add(primary_button("The sand is flat — Capture")).clicked() {
                 go = Some(Setup::take_picture);
             }
-            note(ui, &here);
+            if here.is_some() {
+                ui.add_space(10.0);
+                note_banner(ui, &here, ROSE);
+            }
         }),
-        Step::Box(BoxStep::Capturing(frames)) => centred(ui, |ui| {
-            ui.heading("Taking a picture of the sand. This takes a few seconds.");
-            ui.spinner();
-            ui.label(format!("{} of {BOX_FRAMES} frames.", frames.len()));
+        Step::Box(BoxStep::Capturing(frames)) => centred_card(ui, 460.0, |ui| {
+            let n = frames.len();
+            let frac = n as f32 / BOX_FRAMES as f32;
+            ui.label(RichText::new("SCANNING BOX").size(12.0).strong().color(CYAN));
+            ui.add_space(12.0);
+            draw_radial_gauge(ui, 168.0, frac, CYAN, &format!("{:.0}%", frac * 100.0), &format!("{n} / {BOX_FRAMES} frames"), Some(ui.input(|i| i.time)));
+            ui.add_space(12.0);
+            ui.label(RichText::new("Averaging depth frames…").size(22.0).strong().color(TEXT_HI));
+            ui.label(RichText::new("Hold still and keep the box completely clear.").size(15.0).color(TEXT_MID));
         }),
         Step::Box(BoxStep::Picture(p)) => {
             let ctx = ui.ctx().clone();
@@ -820,17 +1415,35 @@ fn box_page(ui: &mut Ui, s: &mut Setup, v: &mut View) {
             };
             picture_page(ui, p, &tex, projector_saved, &here, &mut go);
         }
-        Step::Box(BoxStep::Saved(path)) => centred(ui, |ui| {
-            ui.heading(if default_dir {
-                "Saved. The sandbox will use this box from now on.".to_string()
-            } else {
-                format!("Saved in {}.", path.display())
+        Step::Box(BoxStep::Saved(path)) => centred_card(ui, 540.0, |ui| {
+            let (badge, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+            let bp = ui.painter();
+            bp.circle_filled(badge.center(), 28.0, c_alpha(EMERALD, 36));
+            bp.circle_stroke(badge.center(), 28.0, Stroke::new(2.0, EMERALD));
+            draw_check_icon(bp, badge.center(), 28.0, Stroke::new(3.5, EMERALD));
+            ui.add_space(10.0);
+            ui.label(RichText::new("Box bounds saved").size(28.0).strong().color(TEXT_HI));
+            ui.label(
+                RichText::new(if default_dir {
+                    "Your sandbox geometry is stored in BoxLayout.txt.".to_string()
+                } else {
+                    format!("Saved to {}", path.display())
+                })
+                .size(15.0)
+                .color(TEXT_MID),
+            );
+            ui.add_space(10.0);
+            well_frame().show(ui, |ui| {
+                ui.label(RichText::new("Next, fit the projector's safe border inside your sand walls and run optical calibration. Keep hands and discs clear.").size(14.5).color(TEXT_MID));
             });
-            ui.label("Next, the projector. Keep your hands and the disc out of the box when you click.");
-            if ui.add(big_button("Next: the projector")).clicked() {
+            ui.add_space(16.0);
+            if ui.add(primary_button("Next: Projector Calibration  >")).clicked() {
                 go = Some(Setup::open_projector);
             }
-            note(ui, &here);
+            if here.is_some() {
+                ui.add_space(8.0);
+                note_banner(ui, &here, ROSE);
+            }
         }),
         _ => {}
     }
@@ -847,48 +1460,80 @@ fn picture_page(
     here: &Option<String>,
     go: &mut Option<fn(&mut Setup)>,
 ) {
-    egui::Panel::top("box title").show(ui, |ui| {
-        ui.heading("Drag each dot onto a corner of the sand, where the sand meets the wall of the box.");
+    let bottom_bar = egui::Frame::NONE
+        .fill(BG_CHROME)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .inner_margin(egui::Margin::symmetric(20, 8));
+    egui::Panel::bottom("box hints").frame(bottom_bar).show(ui, |ui| {
+        keycap_hints(ui, &[("Drag", "place corner"), ("Space", "next corner"), ("Arrows", "nudge"), ("Shift+Arrows", "coarse nudge")]);
     });
-    // Room for four lines, so the picture does not change size under a dragged dot.
-    let room = 4.0 * ui.text_style_height(&TextStyle::Body) + 4.0 * ui.spacing().item_spacing.y;
-    egui::Panel::bottom("box status").min_size(room).show(ui, |ui| {
-        for line in &p.lines {
-            say(ui, line);
-        }
-        note(ui, here);
-    });
-    egui::Panel::right("box side").exact_size(360.0).show(ui, |ui| {
-        ui.checkbox(&mut p.turn, "Turn the picture around");
-        ui.small(if projector_saved {
-            "Use this if the world's name comes out upside down on the sand."
-        } else {
-            "Use this if the colours come out upside down on the sand."
-        });
-        ui.separator();
-        ui.label(boxfit::sea_text(p.sea));
-        // Left is "Less sea": more cm below the sand.
-        let mut below = -p.sea;
-        ui.add(egui::Slider::new(&mut below, -SEA_MAX_CM..=-SEA_MIN_CM).show_value(false));
-        p.sea = -below;
-        ui.horizontal(|ui| {
-            if ui.button("Less sea").clicked() {
-                p.sea = (p.sea + 1).min(SEA_MAX_CM);
-            }
-            if ui.button("More sea").clicked() {
-                p.sea = (p.sea - 1).max(SEA_MIN_CM);
-            }
-        });
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if ui.add_enabled(p.ok, big_button("Save")).clicked() {
+
+    let side_frame = egui::Frame::NONE
+        .fill(BG_CHROME)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .inner_margin(egui::Margin::same(16));
+    egui::Panel::right("box side").frame(side_frame).exact_size(360.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(RichText::new("BOX CORNERS").size(11.5).strong().color(CYAN));
+            ui.label(RichText::new("Align the 4 corner reticles where sand meets the inside walls.").size(15.0).color(TEXT_MID));
+            ui.add_space(8.0);
+
+            well_frame().show(ui, |ui| {
+                for line in &p.lines {
+                    say(ui, line);
+                }
+                if let Some(n) = here {
+                    ui.label(RichText::new(n).size(14.0).color(ROSE));
+                }
+            });
+            ui.add_space(10.0);
+
+            well_frame().show(ui, |ui| {
+                ui.checkbox(&mut p.turn, RichText::new("Turn the picture around (180°)").size(15.5).color(TEXT_HI));
+                ui.label(
+                    RichText::new(if projector_saved {
+                        "Toggle if world labels appear upside down on the sand."
+                    } else {
+                        "Toggle if elevation colors appear upside down on the sand."
+                    })
+                    .size(12.5)
+                    .color(TEXT_DIM),
+                );
+            });
+            ui.add_space(10.0);
+
+            well_frame().show(ui, |ui| {
+                ui.label(RichText::new("SEA LEVEL").size(11.0).strong().color(CYAN));
+                ui.label(RichText::new(boxfit::sea_text(p.sea)).size(15.0).color(TEXT_HI));
+                draw_sea_diagram(ui, p.sea);
+                let mut below = -p.sea;
+                ui.spacing_mut().slider_width = (ui.available_width() - 28.0).max(120.0);
+                ui.add(egui::Slider::new(&mut below, -SEA_MAX_CM..=-SEA_MIN_CM).trailing_fill(true).show_value(false));
+                p.sea = -below;
+                ui.horizontal(|ui| {
+                    if ui.add(ghost_button("−  Less sea")).clicked() {
+                        p.sea = (p.sea + 1).min(SEA_MAX_CM);
+                    }
+                    if ui.add(ghost_button("+  More sea")).clicked() {
+                        p.sea = (p.sea - 1).max(SEA_MIN_CM);
+                    }
+                });
+            });
+
+            ui.add_space(14.0);
+            if ui.add_enabled(p.ok, primary_button("Save Box Bounds")).clicked() {
                 *go = Some(Setup::save_box);
             }
-            if ui.button("Take the picture again").clicked() {
+            ui.add_space(6.0);
+            if ui.add(ghost_button("Take the picture again")).clicked() {
                 *go = Some(Setup::open_box);
             }
         });
     });
-    egui::CentralPanel::default().show(ui, |ui| picture_area(ui, p, tex));
+
+    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG_VOID).inner_margin(egui::Margin::same(14))).show(ui, |ui| {
+        picture_area(ui, p, tex);
+    });
 }
 
 fn picture_area(ui: &mut Ui, p: &mut BoxPicture, tex: &egui::TextureHandle) {
@@ -898,7 +1543,7 @@ fn picture_area(ui: &mut Ui, p: &mut BoxPicture, tex: &egui::TextureHandle) {
         back.request_focus();
     }
     let (w, h) = (p.cap.width as f32, p.cap.height as f32);
-    let s = (area.width() / w).min(area.height() / h);
+    let s = ((area.width() - 16.0) / w).min((area.height() - 16.0) / h).max(0.01);
     let rect = Rect::from_center_size(area.center(), Vec2::new(w * s, h * s));
     let screen = |u: Dot| Pos2::new(rect.min.x + s * u[0] as f32, rect.max.y - s * u[1] as f32);
     let image = |q: Pos2| [f64::from((q.x - rect.min.x) / s), f64::from((rect.max.y - q.y) / s)];
@@ -932,19 +1577,49 @@ fn picture_area(ui: &mut Ui, p: &mut BoxPicture, tex: &egui::TextureHandle) {
         }
     }
     let painter = ui.painter_at(area);
-    painter.rect_filled(area, 0.0, Color32::from_gray(51));
+    painter.rect_filled(area, 12.0, BG_WELL);
+    painter.rect_stroke(area, 12.0, Stroke::new(1.0, BORDER_SUBTLE), StrokeKind::Inside);
     painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    painter.rect_stroke(rect, 0.0, Stroke::new(1.0, c_alpha(CYAN, 80)), StrokeKind::Outside);
+
     let outline: Vec<Pos2> = boxfit::ring(p.dots, |d| *d).into_iter().map(screen).collect();
-    painter.add(Shape::closed_line(outline.clone(), Stroke::new(5.0, Color32::BLACK)));
-    painter.add(Shape::closed_line(outline, Stroke::new(2.0, Color32::WHITE)));
+    // Subtle glowing polygon outline
+    painter.add(Shape::closed_line(outline.clone(), Stroke::new(6.0, c_alpha(if p.ok { CYAN } else { AMBER }, 55))));
+    painter.add(Shape::closed_line(outline.clone(), Stroke::new(2.0, if p.ok { CYAN } else { AMBER })));
+
+    // Subtle internal alignment grid (bilinear interpolation of corners)
+    let bilerp = |u: f32, v: f32| {
+        let a = outline[0].to_vec2() * (1.0 - u) + outline[1].to_vec2() * u;
+        let b = outline[3].to_vec2() * (1.0 - u) + outline[2].to_vec2() * u;
+        (a * (1.0 - v) + b * v).to_pos2()
+    };
+    if outline.len() == 4 {
+        let grid_stroke = Stroke::new(1.0, c_alpha(Color32::WHITE, 45));
+        for k in 1..4 {
+            let t = k as f32 / 4.0;
+            painter.line_segment([bilerp(t, 0.0), bilerp(t, 1.0)], grid_stroke);
+            painter.line_segment([bilerp(0.0, t), bilerp(1.0, t)], grid_stroke);
+        }
+    }
+
+    // Precision optical corner reticle handles
     for (i, u) in p.dots.iter().enumerate() {
         let c = screen(*u);
-        painter.circle_stroke(c, DOT_R, Stroke::new(8.0, Color32::BLACK));
-        painter.circle_stroke(c, DOT_R, Stroke::new(4.0, RING));
-        painter.circle_filled(c, 2.5, Color32::BLACK);
-        if i == p.selected && back.has_focus() {
-            painter.circle_stroke(c, DOT_R + 9.0, Stroke::new(3.0, Color32::WHITE));
-        }
+        let active = i == p.selected && back.has_focus();
+        let accent = if active { AMBER } else { CYAN };
+        painter.circle_filled(c, DOT_R + 4.0, c_alpha(Color32::BLACK, 140));
+        painter.circle_stroke(c, DOT_R + 4.0, Stroke::new(3.0, c_alpha(accent, if active { 140 } else { 70 })));
+        painter.circle_stroke(c, DOT_R, Stroke::new(2.2, accent));
+        let gap = 5.0;
+        let arm = DOT_R + 5.0;
+        painter.line_segment([Pos2::new(c.x - arm, c.y), Pos2::new(c.x - gap, c.y)], Stroke::new(1.6, Color32::WHITE));
+        painter.line_segment([Pos2::new(c.x + gap, c.y), Pos2::new(c.x + arm, c.y)], Stroke::new(1.6, Color32::WHITE));
+        painter.line_segment([Pos2::new(c.x, c.y - arm), Pos2::new(c.x, c.y - gap)], Stroke::new(1.6, Color32::WHITE));
+        painter.line_segment([Pos2::new(c.x, c.y + gap), Pos2::new(c.x, c.y + arm)], Stroke::new(1.6, Color32::WHITE));
+        painter.circle_filled(c, 2.5, Color32::WHITE);
+        let tag_pos = c + Vec2::new(DOT_R + 8.0, -(DOT_R + 6.0));
+        painter.text(tag_pos + Vec2::splat(1.0), egui::Align2::LEFT_TOP, (i + 1).to_string(), egui::FontId::monospace(12.0), Color32::BLACK);
+        painter.text(tag_pos, egui::Align2::LEFT_TOP, (i + 1).to_string(), egui::FontId::monospace(12.0), accent);
     }
 }
 
@@ -980,41 +1655,101 @@ fn draw_bounded_arm(painter: &egui::Painter, inner: Rect, a: Pos2, b: Pos2, stro
     }
 }
 
-fn draw_bounded_crosshair(painter: &egui::Painter, safe_rect: Rect, center: Pos2, ppp: f32) {
+fn target_locked(p: &ProjectorStep) -> bool {
+    p.discs.len() == 1 && p.last.is_none() && !p.too_low
+}
+
+fn draw_bounded_crosshair_rich(
+    painter: &egui::Painter,
+    safe_rect: Rect,
+    center: Pos2,
+    ppp: f32,
+    hold_frac: f32,
+    locked: bool,
+    tag: &str,
+    pulse_t: f64,
+) {
     let clipped = painter.with_clip_rect(safe_rect);
-    let stroke = Stroke::new((3.0 / ppp).max(1.0), Color32::WHITE);
-    let inner = safe_rect.shrink(stroke.width * 0.5);
+    let accent = if locked { TARGET_GREEN } else { TARGET_RED };
+    let glow_stroke = Stroke::new((8.0 / ppp).max(3.5), c_alpha(accent, if locked { 110 } else { 105 }));
+    let core_stroke = Stroke::new((2.6 / ppp).max(1.3), if locked { Color32::WHITE } else { accent });
+    let inner = safe_rect.shrink(glow_stroke.width * 0.5);
     if !inner.is_positive() {
         return;
     }
-    let (arm, gap, ring) = (CROSS_ARM_PX / ppp, CROSS_GAP_PX / ppp, CROSS_RING_PX / ppp);
-    draw_bounded_arm(&clipped, inner, Pos2::new(center.x - arm, center.y), Pos2::new(center.x - gap, center.y), stroke);
-    draw_bounded_arm(&clipped, inner, Pos2::new(center.x + gap, center.y), Pos2::new(center.x + arm, center.y), stroke);
-    draw_bounded_arm(&clipped, inner, Pos2::new(center.x, center.y - arm), Pos2::new(center.x, center.y - gap), stroke);
-    draw_bounded_arm(&clipped, inner, Pos2::new(center.x, center.y + gap), Pos2::new(center.x, center.y + arm), stroke);
-    clipped.circle_stroke(center, ring, Stroke::new((2.0 / ppp).max(1.0), Color32::WHITE));
+    let arm = (CROSS_ARM_PX + 4.0) / ppp;
+    let gap = CROSS_GAP_PX / ppp;
+    let ring = (CROSS_RING_PX + 8.0) / ppp;
+    let outer_ring = ring + 8.0 / ppp;
+
+    // Gentle breathing outer halo when waiting; tight steady ring when locked
+    let breathe = if locked { 0.0 } else { 0.5 + 0.5 * (pulse_t * 3.0).sin() as f32 };
+    let halo_r = outer_ring + (breathe * 5.0) / ppp;
+    clipped.circle_stroke(center, halo_r, Stroke::new((2.0 / ppp).max(1.2), c_alpha(accent, if locked { 210 } else { (95.0 + 75.0 * breathe) as u8 })));
+    clipped.circle_stroke(center, ring, Stroke::new((2.0 / ppp).max(1.2), c_alpha(accent, 230)));
+
+    // Radial hold-to-lock arc right around the target reticle
+    if locked && hold_frac > 0.01 {
+        let start = -std::f32::consts::FRAC_PI_2;
+        let end = start + std::f32::consts::TAU * hold_frac.clamp(0.0, 1.0);
+        draw_arc(&clipped, center, outer_ring, start, end, Stroke::new((7.0 / ppp).max(3.0), c_alpha(TARGET_GREEN, 95)));
+        draw_arc(&clipped, center, outer_ring, start, end, Stroke::new((3.4 / ppp).max(1.8), TARGET_GREEN));
+    }
+
+    // Crisp broken crosshair arms (luminous halo + high-contrast core)
+    for stroke in [glow_stroke, core_stroke] {
+        draw_bounded_arm(&clipped, inner, Pos2::new(center.x - arm, center.y), Pos2::new(center.x - gap, center.y), stroke);
+        draw_bounded_arm(&clipped, inner, Pos2::new(center.x + gap, center.y), Pos2::new(center.x + arm, center.y), stroke);
+        draw_bounded_arm(&clipped, inner, Pos2::new(center.x, center.y - arm), Pos2::new(center.x, center.y - gap), stroke);
+        draw_bounded_arm(&clipped, inner, Pos2::new(center.x, center.y + gap), Pos2::new(center.x, center.y + arm), stroke);
+    }
+    clipped.circle_filled(center, (2.6 / ppp).max(1.4), if locked { TARGET_GREEN } else { Color32::WHITE });
+
+    // Compact optical tag neatly tucked beside the reticle inside safe_rect
+    if !tag.is_empty() {
+        let font = egui::FontId::monospace((14.0 / ppp).clamp(10.0, 15.0));
+        let galley = clipped.layout_no_wrap(tag.to_string(), font, accent);
+        let sz = galley.size();
+        if sz.x <= inner.width() && sz.y <= inner.height() {
+            let pad = (outer_ring + 8.0 / ppp).max(18.0 / ppp);
+            let mut x = center.x + pad * 0.65;
+            if x + sz.x > inner.max.x {
+                x = center.x - pad * 0.65 - sz.x;
+            }
+            let mut y = center.y - pad * 0.65 - sz.y;
+            if y < inner.min.y {
+                y = center.y + pad * 0.65;
+            }
+            let pos = Pos2::new(x.clamp(inner.min.x, inner.max.x - sz.x), y.clamp(inner.min.y, inner.max.y - sz.y));
+            clipped.galley(pos, galley, accent);
+        }
+    }
 }
 
 fn draw_disc_checks(painter: &egui::Painter, safe_rect: Rect, cal: &Calibration, discs: &[Disk], window: (u32, u32), ppp: f32) {
     let clipped = painter.with_clip_rect(safe_rect);
-    let stroke = Stroke::new((3.0 / ppp).max(1.0), Color32::WHITE);
-    let inner = safe_rect.shrink(stroke.width * 0.5);
+    let glow = Stroke::new((6.0 / ppp).max(2.5), c_alpha(EMERALD, 80));
+    let core = Stroke::new((2.5 / ppp).max(1.2), Color32::WHITE);
+    let inner = safe_rect.shrink(glow.width * 0.5);
     if !inner.is_positive() {
         return;
     }
     let arm = DISC_CROSS_PX / ppp;
-    let font = egui::FontId::proportional((20.0 / ppp).clamp(12.0, 22.0));
+    let font = egui::FontId::monospace((16.0 / ppp).clamp(11.0, 18.0));
     for d in discs {
         let q = to_points(projector::project(&cal.matrix, window, d.center), window, ppp);
         if !safe_rect.expand(arm).contains(q) {
             continue;
         }
-        draw_bounded_arm(&clipped, inner, Pos2::new(q.x - arm, q.y), Pos2::new(q.x + arm, q.y), stroke);
-        draw_bounded_arm(&clipped, inner, Pos2::new(q.x, q.y - arm), Pos2::new(q.x, q.y + arm), stroke);
-        let galley = clipped.layout_no_wrap("disc".into(), font.clone(), Color32::WHITE);
+        clipped.circle_stroke(q, 16.0 / ppp, Stroke::new((1.8 / ppp).max(1.0), EMERALD));
+        for stroke in [glow, core] {
+            draw_bounded_arm(&clipped, inner, Pos2::new(q.x - arm, q.y), Pos2::new(q.x + arm, q.y), stroke);
+            draw_bounded_arm(&clipped, inner, Pos2::new(q.x, q.y - arm), Pos2::new(q.x, q.y + arm), stroke);
+        }
+        let galley = clipped.layout_no_wrap("DISC LOCKED".into(), font.clone(), EMERALD_SOFT);
         let sz = galley.size();
         if sz.x <= inner.width() && sz.y <= inner.height() {
-            let pad = 8.0 / ppp;
+            let pad = 12.0 / ppp;
             let mut x = q.x + pad;
             if x + sz.x > inner.max.x {
                 x = q.x - pad - sz.x;
@@ -1024,7 +1759,7 @@ fn draw_disc_checks(painter: &egui::Painter, safe_rect: Rect, cal: &Calibration,
                 y = q.y - pad - sz.y;
             }
             let pos = Pos2::new(x.clamp(inner.min.x, inner.max.x - sz.x), y.clamp(inner.min.y, inner.max.y - sz.y));
-            clipped.galley(pos, galley, Color32::WHITE);
+            clipped.galley(pos, galley, EMERALD_SOFT);
         }
     }
 }
@@ -1038,55 +1773,84 @@ fn draw_safe_border(
     show_labels: bool,
 ) {
     let clipped = painter.with_clip_rect(safe_rect);
-    let border_w = (3.0 / ppp).max(1.5);
+    let glow_w = (6.0 / ppp).max(3.0);
+    let border_w = (2.0 / ppp).max(1.2);
+    clipped.rect_stroke(safe_rect, 0.0, Stroke::new(glow_w, c_alpha(CYAN, 55)), StrokeKind::Inside);
     clipped.rect_stroke(safe_rect, 0.0, Stroke::new(border_w, Color32::WHITE), StrokeKind::Inside);
+
+    // Subtle interior precision grid ticks (pure aesthetic optical bench feel)
+    let thirds_col = c_alpha(CYAN, 38);
+    for k in 1..3 {
+        let t = k as f32 / 3.0;
+        let x = safe_rect.min.x + safe_rect.width() * t;
+        let y = safe_rect.min.y + safe_rect.height() * t;
+        let tick = 10.0 / ppp;
+        clipped.line_segment([Pos2::new(x, safe_rect.min.y), Pos2::new(x, safe_rect.min.y + tick)], Stroke::new(1.0, thirds_col));
+        clipped.line_segment([Pos2::new(x, safe_rect.max.y), Pos2::new(x, safe_rect.max.y - tick)], Stroke::new(1.0, thirds_col));
+        clipped.line_segment([Pos2::new(safe_rect.min.x, y), Pos2::new(safe_rect.min.x + tick, y)], Stroke::new(1.0, thirds_col));
+        clipped.line_segment([Pos2::new(safe_rect.max.x, y), Pos2::new(safe_rect.max.x - tick, y)], Stroke::new(1.0, thirds_col));
+    }
+
+    // Highlight active edge in precision amber with inward glow
     if let Some(edge) = selected_edge {
-        let hi = Stroke::new((5.0 / ppp).max(2.5), RING);
-        let half = hi.width * 0.5;
+        let hi_w = (4.0 / ppp).max(2.0);
+        let half = hi_w * 0.5;
         let inner = safe_rect.shrink(half);
         if inner.is_positive() {
-            let seg = match edge {
-                0 => [Pos2::new(inner.min.x, safe_rect.min.y), Pos2::new(inner.min.x, safe_rect.max.y)],
-                1 => [Pos2::new(safe_rect.min.x, inner.min.y), Pos2::new(safe_rect.max.x, inner.min.y)],
-                2 => [Pos2::new(inner.max.x, safe_rect.min.y), Pos2::new(inner.max.x, safe_rect.max.y)],
-                _ => [Pos2::new(safe_rect.min.x, inner.max.y), Pos2::new(safe_rect.max.x, inner.max.y)],
+            let (seg, band) = match edge {
+                0 => (
+                    [Pos2::new(inner.min.x, safe_rect.min.y), Pos2::new(inner.min.x, safe_rect.max.y)],
+                    Rect::from_min_max(safe_rect.min, Pos2::new((safe_rect.min.x + 18.0 / ppp).min(safe_rect.max.x), safe_rect.max.y)),
+                ),
+                1 => (
+                    [Pos2::new(safe_rect.min.x, inner.min.y), Pos2::new(safe_rect.max.x, inner.min.y)],
+                    Rect::from_min_max(safe_rect.min, Pos2::new(safe_rect.max.x, (safe_rect.min.y + 18.0 / ppp).min(safe_rect.max.y))),
+                ),
+                2 => (
+                    [Pos2::new(inner.max.x, safe_rect.min.y), Pos2::new(inner.max.x, safe_rect.max.y)],
+                    Rect::from_min_max(Pos2::new((safe_rect.max.x - 18.0 / ppp).max(safe_rect.min.x), safe_rect.min.y), safe_rect.max),
+                ),
+                _ => (
+                    [Pos2::new(safe_rect.min.x, inner.max.y), Pos2::new(safe_rect.max.x, inner.max.y)],
+                    Rect::from_min_max(Pos2::new(safe_rect.min.x, (safe_rect.max.y - 18.0 / ppp).max(safe_rect.min.y)), safe_rect.max),
+                ),
             };
-            clipped.line_segment(seg, hi);
+            clipped.rect_filled(band, 0.0, c_alpha(AMBER, 28));
+            clipped.line_segment(seg, Stroke::new(hi_w, AMBER));
         }
     }
-    let tick = (28.0 / ppp).min(safe_rect.width() * 0.2).min(safe_rect.height() * 0.2);
-    let tick_stroke = Stroke::new((4.0 / ppp).max(2.0), Color32::WHITE);
-    let inner = safe_rect.shrink(tick_stroke.width * 0.5);
-    if inner.is_positive() && tick > 2.0 {
-        for (c, dx, dy) in [
-            (inner.left_top(), tick, tick),
-            (inner.right_top(), -tick, tick),
-            (inner.left_bottom(), tick, -tick),
-            (inner.right_bottom(), -tick, -tick),
-        ] {
-            clipped.line_segment([c, Pos2::new(c.x + dx, c.y)], tick_stroke);
-            clipped.line_segment([c, Pos2::new(c.x, c.y + dy)], tick_stroke);
-        }
+
+    let inner = safe_rect.shrink(border_w * 0.5);
+    if inner.is_positive() {
+        let tick = (34.0 / ppp).min(safe_rect.width() * 0.18).min(safe_rect.height() * 0.18);
+        draw_corner_brackets(&clipped, inner, tick, Stroke::new((3.5 / ppp).max(2.0), CYAN));
     }
-    if show_labels && safe_rect.width() > 140.0 / ppp && safe_rect.height() > 90.0 / ppp {
-        let font = egui::FontId::proportional((16.0 / ppp).clamp(11.0, 18.0));
-        let dim = Color32::from_gray(200);
-        let pad = 10.0 / ppp;
-        clipped.text(Pos2::new(safe_rect.min.x + pad, safe_rect.center().y), egui::Align2::LEFT_CENTER, "L", font.clone(), dim);
-        clipped.text(Pos2::new(safe_rect.max.x - pad, safe_rect.center().y), egui::Align2::RIGHT_CENTER, "R", font.clone(), dim);
-        clipped.text(Pos2::new(safe_rect.center().x, safe_rect.min.y + pad), egui::Align2::CENTER_TOP, "T", font.clone(), dim);
-        clipped.text(Pos2::new(safe_rect.center().x, safe_rect.max.y - pad), egui::Align2::CENTER_BOTTOM, "B", font.clone(), dim);
+
+    if show_labels && safe_rect.width() > 160.0 / ppp && safe_rect.height() > 100.0 / ppp {
+        let font = egui::FontId::monospace((14.0 / ppp).clamp(11.0, 16.0));
+        let pad = 12.0 / ppp;
+        let edge_col = |idx: usize| if selected_edge == Some(idx) { AMBER } else { c_alpha(CYAN_SOFT, 190) };
+        clipped.text(Pos2::new(safe_rect.min.x + pad, safe_rect.center().y), egui::Align2::LEFT_CENTER, "L", font.clone(), edge_col(0));
+        clipped.text(Pos2::new(safe_rect.max.x - pad, safe_rect.center().y), egui::Align2::RIGHT_CENTER, "R", font.clone(), edge_col(2));
+        clipped.text(Pos2::new(safe_rect.center().x, safe_rect.min.y + pad), egui::Align2::CENTER_TOP, "T", font.clone(), edge_col(1));
+        clipped.text(Pos2::new(safe_rect.center().x, safe_rect.max.y - pad), egui::Align2::CENTER_BOTTOM, "B", font.clone(), edge_col(3));
+        // Subtle center reticle + resolution tag
+        let c = safe_rect.center();
+        let ch = 12.0 / ppp;
+        clipped.line_segment([Pos2::new(c.x - ch, c.y), Pos2::new(c.x + ch, c.y)], Stroke::new(1.0, c_alpha(CYAN, 110)));
+        clipped.line_segment([Pos2::new(c.x, c.y - ch), Pos2::new(c.x, c.y + ch)], Stroke::new(1.0, c_alpha(CYAN, 110)));
         let (x0, y0, x1, y1) = area_px;
-        let label = format!("Safe area: {:.0} x {:.0} px", (x1 - x0).max(0.0), (y1 - y0).max(0.0));
-        clipped.text(safe_rect.center(), egui::Align2::CENTER_CENTER, label, font, Color32::from_gray(180));
+        let label = format!("ACTIVE BOUNDS  {:.0} × {:.0} px", (x1 - x0).max(0.0), (y1 - y0).max(0.0));
+        clipped.text(c + Vec2::new(0.0, 20.0 / ppp), egui::Align2::CENTER_TOP, label, font, c_alpha(TEXT_MID, 200));
     }
 }
 
-/// Draws the projector-only output: pure black everywhere outside `SafeArea`, bounded graphics strictly inside.
+/// Draws the projector-only output: pure black everywhere outside `SafeArea`, bounded precision optics strictly inside.
 pub fn draw_projector_output(ui: &mut Ui, s: &Setup, selected_edge: Option<usize>) {
     let (window, ppp) = (s.window, ui.ctx().pixels_per_point());
     let full = ui.ctx().viewport_rect();
     let target = s.target();
+    let pulse_t = ui.input(|i| i.time);
     let Step::Projector(p) = &s.step else { return };
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| {
         let painter = ui.painter();
@@ -1095,13 +1859,28 @@ pub fn draw_projector_output(ui: &mut Ui, s: &Setup, selected_edge: Option<usize
         if p.fitting_area {
             draw_safe_border(painter, safe_rect, ppp, selected_edge, s.area.to_pixels(window), true);
         } else if p.background_frames < NUM_BACKGROUND_FRAMES {
-            painter
-                .with_clip_rect(safe_rect)
-                .rect_stroke(safe_rect, 0.0, Stroke::new((1.5 / ppp).max(1.0), Color32::from_gray(70)), StrokeKind::Inside);
-        } else if let Some((_, cross)) = target {
+            let clipped = painter.with_clip_rect(safe_rect);
+            draw_corner_brackets(&clipped, safe_rect.shrink(1.0), (26.0 / ppp).min(safe_rect.width() * 0.15), Stroke::new((2.0 / ppp).max(1.0), c_alpha(CYAN, 90)));
+            // Subtle bottom progress hairline strictly inside safe_rect
+            let frac = (p.background_frames as f32 / NUM_BACKGROUND_FRAMES as f32).clamp(0.0, 1.0);
+            let bar_y = safe_rect.max.y - 3.0 / ppp;
+            clipped.line_segment([Pos2::new(safe_rect.min.x, bar_y), Pos2::new(safe_rect.max.x, bar_y)], Stroke::new((2.0 / ppp).max(1.0), c_alpha(CYAN, 35)));
+            clipped.line_segment(
+                [Pos2::new(safe_rect.min.x, bar_y), Pos2::new(safe_rect.min.x + safe_rect.width() * frac, bar_y)],
+                Stroke::new((2.5 / ppp).max(1.5), CYAN),
+            );
+        } else if let Some((i, cross)) = target {
+            let clipped = painter.with_clip_rect(safe_rect);
+            draw_corner_brackets(&clipped, safe_rect.shrink(1.0), (18.0 / ppp).min(safe_rect.width() * 0.12), Stroke::new((1.5 / ppp).max(1.0), c_alpha(CYAN, 65)));
             let c = to_points(cross, window, ppp);
-            draw_bounded_crosshair(painter, safe_rect, c, ppp);
+            let round = if i < ROUND { 1 } else { 2 };
+            let locked = target_locked(p);
+            let tag = format!("R{round} · {}/{} {}", i % ROUND + 1, ROUND, if locked { "LOCKED" } else { "ALIGN" });
+            let hold_frac = if locked { (p.held() / HOLD_SECONDS) as f32 } else { 0.0 };
+            draw_bounded_crosshair_rich(painter, safe_rect, c, ppp, hold_frac, locked, &tag, pulse_t);
         } else if let Some(cal) = &p.result {
+            let clipped = painter.with_clip_rect(safe_rect);
+            draw_corner_brackets(&clipped, safe_rect.shrink(1.0), (20.0 / ppp).min(safe_rect.width() * 0.12), Stroke::new((1.5 / ppp).max(1.0), c_alpha(EMERALD, 90)));
             draw_disc_checks(painter, safe_rect, cal, &p.discs, window, ppp);
         }
     });
@@ -1159,19 +1938,17 @@ fn draw_area_controls(ui: &mut Ui, s: &mut Setup, v: &mut View, compact: bool, b
     let window = s.window;
     let (x0, y0, x1, y1) = s.area.to_pixels(window);
     let bounds = if window.0 > 0 && window.1 > 0 {
-        format!("x: {x0:.0}..{x1:.0} ({:.0} px)   y: {y0:.0}..{y1:.0} ({:.0} px)   of {} x {} px", x1 - x0, y1 - y0, window.0, window.1)
+        format!("x {x0:.0}..{x1:.0} ({:.0} px)  ·  y {y0:.0}..{y1:.0} ({:.0} px)", x1 - x0, y1 - y0)
     } else {
-        format!(
-            "Left {:.1}%  Top {:.1}%  Right {:.1}%  Bottom {:.1}%",
-            s.area.left * 100.0,
-            s.area.top * 100.0,
-            s.area.right * 100.0,
-            s.area.bottom * 100.0
-        )
+        format!("L {:.1}%  ·  T {:.1}%  ·  R {:.1}%  ·  B {:.1}%", s.area.left * 100.0, s.area.top * 100.0, s.area.right * 100.0, s.area.bottom * 100.0)
     };
-    ui.label(RichText::new(bounds).size(body_size));
+    ui.label(RichText::new(bounds).size((body_size - 2.0).max(11.5)).monospace().color(CYAN_SOFT));
 
-    let slider_w = if compact { (ui.available_width() * 0.42).clamp(90.0, 220.0) } else { 320.0 };
+    let slider_w = if compact {
+        (ui.available_width() - 255.0).clamp(85.0, 190.0)
+    } else {
+        (ui.available_width() - 295.0).clamp(110.0, 225.0)
+    };
     ui.spacing_mut().slider_width = slider_w;
     let mut area = s.area;
     let rows: [(usize, &str, f64, f64, f64, f64); 4] = [
@@ -1180,16 +1957,21 @@ fn draw_area_controls(ui: &mut Ui, s: &mut Setup, v: &mut View, compact: bool, b
         (2, "Right", area.right, (area.left + projector::MIN_SAFE_SPAN).min(1.0), 1.0, x1),
         (3, "Bottom", area.bottom, (area.top + projector::MIN_SAFE_SPAN).min(1.0), 1.0, y1),
     ];
-    egui::Grid::new("safe_area_edges").spacing(Vec2::new(if compact { 6.0 } else { 10.0 }, if compact { 4.0 } else { 8.0 })).show(
+    egui::Grid::new("safe_area_edges").spacing(Vec2::new(if compact { 6.0 } else { 8.0 }, if compact { 5.0 } else { 8.0 })).show(
         ui,
         |ui| {
             for (idx, name, val, min, max, px) in rows {
                 let selected = v.selected_edge == idx;
-                if ui.selectable_label(selected, RichText::new(name).size(body_size).strong()).clicked() {
+                let edge_btn = egui::Button::new(RichText::new(name).size(body_size - 0.5).strong().color(if selected { AMBER } else { TEXT_HI }))
+                    .fill(if selected { c_alpha(AMBER, 34) } else { BG_WELL })
+                    .stroke(Stroke::new(1.0, if selected { AMBER } else { BORDER_SUBTLE }))
+                    .corner_radius(egui::CornerRadius::same(7))
+                    .min_size(Vec2::new(if compact { 62.0 } else { 70.0 }, 0.0));
+                if ui.add(edge_btn).clicked() {
                     v.selected_edge = idx;
                 }
                 let mut cur = val;
-                let resp = ui.add(egui::Slider::new(&mut cur, min..=max).step_by(0.001).show_value(false));
+                let resp = ui.add(egui::Slider::new(&mut cur, min..=max).trailing_fill(true).show_value(false));
                 if resp.gained_focus() || resp.drag_started() || resp.clicked() {
                     v.selected_edge = idx;
                 }
@@ -1219,11 +2001,11 @@ fn draw_area_controls(ui: &mut Ui, s: &mut Setup, v: &mut View, compact: bool, b
                     save_now = true;
                 }
                 let readout = if window.0 > 0 && window.1 > 0 {
-                    format!("{px:.0} px ({:.1}%)", cur * 100.0)
+                    format!("{px:>4.0}px ({:.1}%)", cur * 100.0)
                 } else {
                     format!("{:.1}%", cur * 100.0)
                 };
-                ui.label(RichText::new(readout).size(body_size));
+                ui.label(RichText::new(readout).size((body_size - 2.0).max(11.0)).monospace().color(if selected { AMBER } else { TEXT_MID }));
                 ui.end_row();
             }
         },
@@ -1234,49 +2016,284 @@ fn draw_area_controls(ui: &mut Ui, s: &mut Setup, v: &mut View, compact: bool, b
     if save_now {
         s.save_area();
     }
+    ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         let confirm_btn = if compact {
-            egui::Button::new(RichText::new("Looks good, start calibration").size(body_size + 2.0).strong())
+            primary_button_small("Looks good, start calibration", body_size + 1.0)
         } else {
-            big_button("Looks good, start calibration")
+            primary_button("Looks good, start calibration  >")
         };
         if ui.add(confirm_btn).clicked() {
             confirm = true;
         }
-        if ui.button(RichText::new("Reset").size(body_size)).clicked() {
+        if ui.add(if compact { egui::Button::new(RichText::new("Reset").size(body_size)) } else { ghost_button("Reset") }).clicked() {
             reset = true;
         }
     });
-    ui.label(RichText::new("Tab: select edge. Arrow keys: move edge (Shift for larger steps). Esc: back to the box.").size((body_size - 2.0).max(11.0)));
+    if !compact {
+        ui.add_space(4.0);
+        keycap_hints(ui, &[("Tab", "next edge"), ("Arrows", "nudge"), ("Shift+Arrows", "coarse"), ("Esc", "back to box")]);
+    }
     (confirm, reset, slider_changed)
 }
 
 fn disc_status(p: &ProjectorStep) -> String {
     let across = 2.0 * DISK_RADIUS;
     match p.discs.len() {
-        _ if p.too_low => "The disc is at the first height. Hold it about 15-20 cm higher.".into(),
-        0 => format!("No disc is found. Use a flat round disc {across:.0} cm across, and hold it level."),
-        1 if p.last.is_some() => "The point is recorded. Move the disc to the new cross.".into(),
-        1 if p.held() > 0.0 => format!("The disc is found. Hold it still: {:.1} of {HOLD_SECONDS:.0} seconds.", p.held()),
-        1 => "The disc is found. Hold it still.".into(),
-        n => format!("{n} discs are found. Keep only one disc over the sand."),
+        _ if p.too_low => format!("Raise the disc higher — need at least {RISE_CM:.0} cm above Round 1."),
+        0 => format!("No disc detected — hold a flat {across:.0} cm disc level over the red target."),
+        1 if p.last.is_some() => "Point saved! Move the disc onto the next red target.".into(),
+        1 if p.held() > 0.0 => format!("Target locked — hold steady ({:.1} / {HOLD_SECONDS:.0} s)", p.held()),
+        1 => "Disc locked — hold steady to capture.".into(),
+        n => format!("{n} discs visible — keep only one disc above the sand."),
     }
 }
 
-fn draw_area_preview(ui: &mut Ui, area: SafeArea, window: (u32, u32)) {
+/// Interactive drag-enabled projector safe-area preview (with 4x3 target preview dots).
+fn draw_area_preview_interactive(ui: &mut Ui, s: &mut Setup, v: &mut View) -> bool {
+    let window = s.window;
     let aspect = if window.0 > 0 && window.1 > 0 { (window.0 as f32 / window.1 as f32).clamp(1.0, 2.2) } else { 1.6 };
-    let size = Vec2::new(220.0, 220.0 / aspect);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 2.0, Color32::BLACK);
-    painter.rect_stroke(rect, 2.0, Stroke::new(1.5, Color32::from_gray(130)), StrokeKind::Inside);
-    let a = area.clamped();
+    let w = ui.available_width().min(520.0).max(200.0);
+    let size = Vec2::new(w, w / aspect);
+    let (rect, _) = ui.vertical_centered(|ui| ui.allocate_exact_size(size, Sense::hover())).inner;
+    let mut area = s.area.clamped();
+    let mut changed = false;
+    let mut save_now = false;
+
     let inner = Rect::from_min_max(
+        Pos2::new(rect.min.x + rect.width() * area.left as f32, rect.min.y + rect.height() * area.top as f32),
+        Pos2::new(rect.min.x + rect.width() * area.right as f32, rect.min.y + rect.height() * area.bottom as f32),
+    );
+    let hit_pad = 12.0;
+    let handles = [
+        (0, Rect::from_min_max(Pos2::new(inner.min.x - hit_pad, inner.min.y + 8.0), Pos2::new(inner.min.x + hit_pad, inner.max.y - 8.0)), egui::CursorIcon::ResizeHorizontal),
+        (1, Rect::from_min_max(Pos2::new(inner.min.x + 8.0, inner.min.y - hit_pad), Pos2::new(inner.max.x - 8.0, inner.min.y + hit_pad)), egui::CursorIcon::ResizeVertical),
+        (2, Rect::from_min_max(Pos2::new(inner.max.x - hit_pad, inner.min.y + 8.0), Pos2::new(inner.max.x + hit_pad, inner.max.y - 8.0)), egui::CursorIcon::ResizeHorizontal),
+        (3, Rect::from_min_max(Pos2::new(inner.min.x + 8.0, inner.max.y - hit_pad), Pos2::new(inner.max.x - 8.0, inner.max.y + hit_pad)), egui::CursorIcon::ResizeVertical),
+    ];
+    for (idx, hr, cursor) in handles {
+        let resp = ui.interact(hr, ui.scope_id().with("preview_edge").with(idx), Sense::drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(cursor);
+        }
+        if resp.drag_started() || resp.clicked() {
+            v.selected_edge = idx;
+        }
+        if resp.dragged() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                match idx {
+                    0 => area.set_left(((pos.x - rect.min.x) / rect.width()) as f64),
+                    1 => area.set_top(((pos.y - rect.min.y) / rect.height()) as f64),
+                    2 => area.set_right(((pos.x - rect.min.x) / rect.width()) as f64),
+                    _ => area.set_bottom(((pos.y - rect.min.y) / rect.height()) as f64),
+                }
+                changed = true;
+            }
+        }
+        if resp.drag_stopped() {
+            save_now = true;
+        }
+    }
+
+    let p = ui.painter();
+    p.rect_filled(rect, 8.0, Color32::BLACK);
+    p.rect_stroke(rect, 8.0, Stroke::new(1.2, BORDER_STRONG), StrokeKind::Inside);
+
+    let inner = Rect::from_min_max(
+        Pos2::new(rect.min.x + rect.width() * area.left as f32, rect.min.y + rect.height() * area.top as f32),
+        Pos2::new(rect.min.x + rect.width() * area.right as f32, rect.min.y + rect.height() * area.bottom as f32),
+    );
+    p.rect_filled(inner, 0.0, c_alpha(CYAN_DEEP, 28));
+    p.rect_stroke(inner, 0.0, Stroke::new(1.8, CYAN), StrokeKind::Inside);
+    draw_corner_brackets(p, inner, 14.0, Stroke::new(2.5, Color32::WHITE));
+
+    // Preview all 12 calibration target nodes inside the safe area
+    for yi in 0..GRID.1 {
+        for xi in 0..GRID.0 {
+            let tx = inner.min.x + inner.width() * ((xi + 1) as f32 / (GRID.0 + 1) as f32);
+            let ty = inner.min.y + inner.height() * ((yi + 1) as f32 / (GRID.1 + 1) as f32);
+            p.circle_filled(Pos2::new(tx, ty), 2.5, c_alpha(CYAN_SOFT, 160));
+        }
+    }
+
+    // Highlight selected edge on preview
+    let hi_seg = match v.selected_edge {
+        0 => [Pos2::new(inner.min.x, inner.min.y), Pos2::new(inner.min.x, inner.max.y)],
+        1 => [Pos2::new(inner.min.x, inner.min.y), Pos2::new(inner.max.x, inner.min.y)],
+        2 => [Pos2::new(inner.max.x, inner.min.y), Pos2::new(inner.max.x, inner.max.y)],
+        _ => [Pos2::new(inner.min.x, inner.max.y), Pos2::new(inner.max.x, inner.max.y)],
+    };
+    p.line_segment(hi_seg, Stroke::new(3.0, AMBER));
+
+    // Grab handles on midpoints of each edge
+    for (idx, mid) in [
+        (0, Pos2::new(inner.min.x, inner.center().y)),
+        (1, Pos2::new(inner.center().x, inner.min.y)),
+        (2, Pos2::new(inner.max.x, inner.center().y)),
+        (3, Pos2::new(inner.center().x, inner.max.y)),
+    ] {
+        let col = if v.selected_edge == idx { AMBER } else { CYAN_SOFT };
+        p.circle_filled(mid, 5.0, BG_VOID);
+        p.circle_stroke(mid, 5.0, Stroke::new(2.0, col));
+    }
+
+    if changed {
+        s.set_area(area);
+    }
+    if save_now {
+        s.save_area();
+    }
+    changed
+}
+
+/// Visual 4x3 calibration node map showing live progress for both Round 1 (inner dot) and Round 2 (outer ring).
+fn draw_point_matrix(ui: &mut Ui, p: &ProjectorStep, area: SafeArea, window: (u32, u32), active_idx: Option<usize>, pulse_t: f64) {
+    let aspect = if window.0 > 0 && window.1 > 0 { (window.0 as f32 / window.1 as f32).clamp(1.0, 2.2) } else { 1.6 };
+    let w = ui.available_width().min(500.0).max(200.0);
+    let (rect, _) = ui.vertical_centered(|ui| ui.allocate_exact_size(Vec2::new(w, w / aspect), Sense::hover())).inner;
+    let painter = ui.painter();
+    painter.rect_filled(rect, 10.0, Color32::BLACK);
+    painter.rect_stroke(rect, 10.0, Stroke::new(1.0, BORDER_STRONG), StrokeKind::Inside);
+
+    let a = area.clamped();
+    let safe = Rect::from_min_max(
         Pos2::new(rect.min.x + rect.width() * a.left as f32, rect.min.y + rect.height() * a.top as f32),
         Pos2::new(rect.min.x + rect.width() * a.right as f32, rect.min.y + rect.height() * a.bottom as f32),
     );
-    painter.rect_filled(inner, 0.0, Color32::from_gray(45));
-    painter.rect_stroke(inner, 0.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
+    painter.rect_filled(safe, 2.0, c_alpha(CYAN_DEEP, 18));
+    draw_corner_brackets(painter, safe, 12.0, Stroke::new(1.5, c_alpha(CYAN, 150)));
+
+    let breathe = 0.5 + 0.5 * (pulse_t * 4.0).sin() as f32;
+    for yi in 0..GRID.1 {
+        for xi in 0..GRID.0 {
+            let k = yi * GRID.0 + xi;
+            let cx = safe.min.x + safe.width() * ((xi + 1) as f32 / (GRID.0 + 1) as f32);
+            // Invert y visually so row 0 matches bottom-of-projector OpenGL convention
+            let cy = safe.max.y - safe.height() * ((yi + 1) as f32 / (GRID.1 + 1) as f32);
+            let pos = Pos2::new(cx, cy);
+            let r1_done = p.points.get(k).is_some_and(Option::is_some);
+            let r2_done = p.points.get(k + ROUND).is_some_and(Option::is_some);
+            let is_r1_now = active_idx == Some(k);
+            let is_r2_now = active_idx == Some(k + ROUND);
+
+            if is_r1_now || is_r2_now {
+                let col = if target_locked(p) { TARGET_GREEN } else { TARGET_RED };
+                painter.circle_filled(pos, 15.0 + 4.0 * breathe, c_alpha(col, 48));
+                painter.circle_stroke(pos, 13.0 + 3.0 * breathe, Stroke::new(1.8, col));
+            }
+            // Round 2 outer ring
+            painter.circle_stroke(
+                pos,
+                10.5,
+                Stroke::new(2.0, if r2_done { EMERALD } else if is_r2_now { if target_locked(p) { TARGET_GREEN } else { TARGET_RED } } else { BORDER_STRONG }),
+            );
+            // Round 1 inner dot
+            painter.circle_filled(
+                pos,
+                5.5,
+                if r1_done { EMERALD } else if is_r1_now { if target_locked(p) { TARGET_GREEN } else { TARGET_RED } } else { Color32::from_rgb(35, 48, 72) },
+            );
+            painter.text(pos + Vec2::new(0.0, 18.0), egui::Align2::CENTER_CENTER, (k + 1).to_string(), egui::FontId::monospace(9.5), TEXT_DIM);
+        }
+    }
+}
+
+/// Visual 4x3 accuracy heatmap for the post-calibration result screen.
+fn draw_error_heatmap(ui: &mut Ui, cal: &Calibration, area: SafeArea, window: (u32, u32)) {
+    let aspect = if window.0 > 0 && window.1 > 0 { (window.0 as f32 / window.1 as f32).clamp(1.0, 2.2) } else { 1.6 };
+    let w = ui.available_width().min(360.0).max(200.0);
+    let (rect, _) = ui.vertical_centered(|ui| ui.allocate_exact_size(Vec2::new(w, w / aspect), Sense::hover())).inner;
+    let painter = ui.painter();
+    painter.rect_filled(rect, 10.0, Color32::BLACK);
+    painter.rect_stroke(rect, 10.0, Stroke::new(1.0, BORDER_STRONG), StrokeKind::Inside);
+
+    let a = area.clamped();
+    let safe = Rect::from_min_max(
+        Pos2::new(rect.min.x + rect.width() * a.left as f32, rect.min.y + rect.height() * a.top as f32),
+        Pos2::new(rect.min.x + rect.width() * a.right as f32, rect.min.y + rect.height() * a.bottom as f32),
+    );
+    painter.rect_filled(safe, 2.0, c_alpha(CYAN_DEEP, 14));
+    draw_corner_brackets(painter, safe, 12.0, Stroke::new(1.5, c_alpha(EMERALD, 140)));
+
+    for yi in 0..GRID.1 {
+        for xi in 0..GRID.0 {
+            let k = yi * GRID.0 + xi;
+            let cx = safe.min.x + safe.width() * ((xi + 1) as f32 / (GRID.0 + 1) as f32);
+            let cy = safe.max.y - safe.height() * ((yi + 1) as f32 / (GRID.1 + 1) as f32);
+            let pos = Pos2::new(cx, cy);
+            let e1 = cal.errors.get(k).copied().unwrap_or(f64::NAN);
+            let e2 = cal.errors.get(k + ROUND).copied().unwrap_or(f64::NAN);
+            let worst = e1.max(e2);
+            let c1 = verdict_color(e1);
+            let c2 = verdict_color(e2);
+            painter.circle_filled(pos, 15.0, c_alpha(verdict_color(worst), 32));
+            painter.circle_stroke(pos, 12.0, Stroke::new(2.4, c2));
+            painter.circle_filled(pos, 6.5, c1);
+            painter.text(pos + Vec2::new(0.0, 20.0), egui::Align2::CENTER_CENTER, format!("{worst:.1}"), egui::FontId::monospace(10.0), verdict_color(worst));
+        }
+    }
+}
+
+fn draw_rise_meter(ui: &mut Ui, rise_cm: Option<f64>) {
+    well_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("HEIGHT ABOVE ROUND 1").size(11.0).strong().color(AMBER));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let txt = rise_cm.map_or_else(|| "—".into(), |h| format!("+{h:.1} cm  (min {RISE_CM:.0} cm)"));
+                let col = rise_cm.map_or(TEXT_DIM, |h| if h >= RISE_CM { EMERALD } else { AMBER });
+                ui.label(RichText::new(txt).size(13.0).monospace().strong().color(col));
+            });
+        });
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(bar, 6.0, BG_CARD);
+        let max_cm = 24.0f32;
+        let thresh_x = bar.min.x + bar.width() * (RISE_CM as f32 / max_cm);
+        if let Some(h) = rise_cm {
+            let frac = (h as f32 / max_cm).clamp(0.0, 1.0);
+            let col = if h >= RISE_CM { EMERALD } else { AMBER };
+            p.rect_filled(Rect::from_min_max(bar.min, Pos2::new(bar.min.x + bar.width() * frac, bar.max.y)), 6.0, col);
+        }
+        p.line_segment([Pos2::new(thresh_x, bar.min.y - 2.0), Pos2::new(thresh_x, bar.max.y + 2.0)], Stroke::new(2.0, Color32::WHITE));
+    });
+}
+
+fn draw_projector_phase_pills(ui: &mut Ui, phase: ProjectorPhase, done_count: usize) {
+    let items = [
+        (ProjectorPhase::FitArea, "Fit Bounds"),
+        (ProjectorPhase::Background, "Scan Empty Box"),
+        (ProjectorPhase::Collect, "24 Targets"),
+        (ProjectorPhase::Result, "Verify & Save"),
+    ];
+    let cur_i = items.iter().position(|(ph, _)| *ph == phase).unwrap_or(0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (i, (ph, label)) in items.iter().enumerate() {
+            let active = *ph == phase;
+            let done = i < cur_i;
+            let text = if *ph == ProjectorPhase::Collect && active {
+                format!("{label} ({done_count}/{})", 2 * ROUND)
+            } else {
+                label.to_string()
+            };
+            let color = if active { CYAN } else if done { EMERALD } else { TEXT_DIM };
+            egui::Frame::NONE
+                .fill(c_alpha(color, 34))
+                .stroke(Stroke::new(1.0, c_alpha(color, 130)))
+                .corner_radius(egui::CornerRadius::same(255))
+                .inner_margin(egui::Margin::symmetric(10, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if done {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                            draw_check_icon(ui.painter(), r.center(), 11.0, Stroke::new(1.8, color));
+                        }
+                        ui.label(RichText::new(text).size(12.5).strong().color(color));
+                    });
+                });
+        }
+    });
 }
 
 fn projector_page(ui: &mut Ui, s: &mut Setup, v: &mut View) {
@@ -1287,132 +2304,271 @@ fn projector_page(ui: &mut Ui, s: &mut Setup, v: &mut View) {
     }
 }
 
-/// Dual-screen mode: all controls, status, progress, and RMS errors live on the control screen.
+/// Dual-screen Mission Control deck: stays on the laptop screen while the projector shows pure black + precision optics.
 fn draw_projector_controls(ui: &mut Ui, s: &mut Setup, v: &mut View) {
     let [space, backspace, escape] = ui.input(|i| [Key::Space, Key::Backspace, Key::Escape].map(|k| i.key_pressed(k)));
+    let pulse_t = ui.input(|i| i.time);
     let target = s.target();
     let mut action: Option<fn(&mut Setup)> = None;
     let mut redo = None;
-    let (fitting, bg_frames, saved, note_text, result_rms) = match &s.step {
-        Step::Projector(p) => (p.fitting_area, p.background_frames, p.saved, p.note.clone(), p.result.as_ref().map(|c| c.rms)),
+    let (phase, fitting, bg_frames, saved, note_text, result_rms, done_count) = match &s.step {
+        Step::Projector(p) => (p.phase(), p.fitting_area, p.background_frames, p.saved, p.note.clone(), p.result.as_ref().map(|c| c.rms), p.completed_count()),
         _ => return,
     };
     let screen_desc = match (s.monitor.is_empty(), s.window) {
-        (false, (w, h)) if w > 0 && h > 0 => format!("showing on {} ({w} x {h} px)", s.monitor),
-        (false, _) => format!("showing on {}", s.monitor),
-        (true, _) => "projector window".into(),
+        (false, (w, h)) if w > 0 && h > 0 => format!("{}  ·  {w} × {h} px", s.monitor),
+        (false, _) => s.monitor.clone(),
+        (true, _) => "Projector output".into(),
     };
-    egui::Panel::top("projector_header").show(ui, |ui| {
+    let sub_bar = egui::Frame::NONE
+        .fill(BG_VOID)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .inner_margin(egui::Margin::symmetric(24, 10));
+    egui::Panel::top("projector_header").frame(sub_bar).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.heading(format!("3. The projector — {screen_desc}"));
-            if ui.button("Back to the box").clicked() {
-                action = Some(Setup::open_box);
-            }
-            if !fitting && ui.button("Adjust safe area").clicked() {
-                action = Some(Setup::open_fit_area);
-            }
+            draw_projector_phase_pills(ui, phase, done_count);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !fitting && ui.add(ghost_button("Adjust Bounds")).clicked() {
+                    action = Some(Setup::open_fit_area);
+                }
+                if ui.add(ghost_button("< Box")).clicked() {
+                    action = Some(Setup::open_box);
+                }
+                ui.label(RichText::new(screen_desc).size(13.0).monospace().color(TEXT_DIM));
+            });
         });
     });
+
     let mut slider_changed = false;
-    egui::CentralPanel::default().show(ui, |ui| {
+    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG_VOID).inner_margin(egui::Margin::symmetric(24, 18))).show(ui, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| {
             if fitting {
-                ui.heading("Fit the border inside the sand box");
-                ui.label("Move all four edges until the white border on the sand sits strictly inside the wooden walls. Everything outside stays pure black.");
-                let (confirm, reset, sc) = draw_area_controls(ui, s, v, false, 22.0);
-                slider_changed = sc;
-                if confirm {
-                    action = Some(Setup::confirm_area);
-                } else if reset {
-                    action = Some(Setup::reset_area);
+                ui.label(RichText::new("OPTICAL SAFE AREA").size(12.0).strong().color(CYAN));
+                ui.label(RichText::new("Fit the laser border inside your sand walls").size(26.0).strong().color(TEXT_HI));
+                ui.label(RichText::new("Drag edges directly on the preview below or use the sliders. Everything outside stays pure black on the projector.").size(15.0).color(TEXT_MID));
+                ui.add_space(12.0);
+                ui.columns(2, |cols| {
+                    card_frame().show(&mut cols[0], |ui| {
+                        ui.label(RichText::new("DRAG EDGES").size(11.0).strong().color(CYAN));
+                        ui.add_space(6.0);
+                        if draw_area_preview_interactive(ui, s, v) {
+                            slider_changed = true;
+                        }
+                    });
+                    card_frame().show(&mut cols[1], |ui| {
+                        ui.label(RichText::new("EDGE OFFSETS").size(11.0).strong().color(CYAN));
+                        ui.add_space(6.0);
+                        let (confirm, reset, sc) = draw_area_controls(ui, s, v, false, 16.0);
+                        slider_changed |= sc;
+                        if confirm {
+                            action = Some(Setup::confirm_area);
+                        } else if reset {
+                            action = Some(Setup::reset_area);
+                        }
+                    });
+                });
+                if note_text.is_some() {
+                    ui.add_space(10.0);
+                    note_banner(ui, &note_text, ROSE);
                 }
-                ui.add_space(8.0);
-                draw_area_preview(ui, s.area, s.window);
-                note(ui, &note_text);
                 return;
             }
             let Step::Projector(p) = &s.step else { return };
             if bg_frames < NUM_BACKGROUND_FRAMES {
-                ui.heading("Recording the empty box. Keep your hands and the disc out of it.");
-                ui.add(egui::ProgressBar::new(bg_frames as f32 / NUM_BACKGROUND_FRAMES as f32).text(format!("{bg_frames} of {NUM_BACKGROUND_FRAMES} frames")));
-                ui.label("Esc: back to the box.");
-                note(ui, &p.note);
+                let frac = bg_frames as f32 / NUM_BACKGROUND_FRAMES as f32;
+                ui.vertical_centered(|ui| {
+                    ui.add_space(28.0);
+                    ui.set_max_width(500.0);
+                    card_frame().show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new("BASELINE SCAN").size(12.0).strong().color(CYAN));
+                            ui.add_space(12.0);
+                            draw_radial_gauge(ui, 176.0, frac, CYAN, &format!("{:.0}%", frac * 100.0), &format!("{bg_frames} / {NUM_BACKGROUND_FRAMES} frames"), Some(pulse_t));
+                            ui.add_space(12.0);
+                            ui.label(RichText::new("Recording empty box").size(24.0).strong().color(TEXT_HI));
+                            ui.label(RichText::new("Keep hands, tools, and the calibration disc completely clear.").size(15.0).color(TEXT_MID));
+                            ui.add_space(12.0);
+                            keycap_hints(ui, &[("Esc", "back to box")]);
+                            if p.note.is_some() {
+                                ui.add_space(8.0);
+                                note_banner(ui, &p.note, ROSE);
+                            }
+                        });
+                    });
+                });
             } else if let Some((i, _)) = target {
-                if i == ROUND && !p.history.iter().any(|j| *j >= ROUND) {
-                    ui.label(RichText::new("The first height is done. Now hold the disc higher for the second round.").strong().color(Color32::from_rgb(0x80, 0x50, 0)));
-                }
+                let round = if i < ROUND { 1 } else { 2 };
                 let k = i % ROUND + 1;
-                ui.heading(if i < ROUND {
-                    format!("First height, point {k} of {ROUND}: hold the disc level with the sand, centred on the cross.")
-                } else {
-                    format!("Second height, point {k} of {ROUND}: hold the disc about 15-20 cm above the sand, centred on the cross.")
-                });
-                let status = disc_status(p);
-                let col = if p.too_low || p.discs.len() > 1 { RED } else { Color32::BLACK };
-                ui.label(RichText::new(status).size(26.0).color(col));
-                if p.discs.len() == 1 && p.last.is_none() && !p.too_low {
-                    ui.add(egui::ProgressBar::new((p.held() / HOLD_SECONDS).clamp(0.0, 1.0) as f32).text(format!("Hold: {:.1} / {HOLD_SECONDS:.0} s", p.held())));
+                let accent = if round == 1 { CYAN } else { AMBER };
+                if i == ROUND && !p.history.iter().any(|j| *j >= ROUND) {
+                    note_banner(ui, &Some("Round 1 complete — now raise the disc 15–20 cm above the sand for Round 2.".into()), AMBER);
+                    ui.add_space(10.0);
                 }
-                ui.label(format!("Discs seen: {}. Progress: {} of {} points recorded.", p.discs.len(), p.points.iter().flatten().count(), 2 * ROUND));
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add(big_button("Record now")).clicked() {
-                        action = Some(Setup::record);
-                    }
-                    if ui.button("Redo last point").clicked() {
-                        action = Some(Setup::redo_last);
-                    }
-                    if ui.button("Start the points again").clicked() {
-                        action = Some(Setup::redo_all);
-                    }
+                ui.columns(2, |cols| {
+                    card_frame().show(&mut cols[0], |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("CALIBRATION MATRIX").size(11.0).strong().color(CYAN));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(format!("{done_count} / {}", 2 * ROUND)).size(13.0).monospace().color(EMERALD));
+                            });
+                        });
+                        ui.add_space(6.0);
+                        draw_point_matrix(ui, p, s.area, s.window, Some(i), pulse_t);
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            pill(ui, "Locked", TARGET_GREEN);
+                            pill(ui, "Not on target", TARGET_RED);
+                            pill(ui, "Done", EMERALD);
+                        });
+                    });
+                    card_frame().show(&mut cols[1], |ui| {
+                        ui.horizontal(|ui| {
+                            pill(ui, if round == 1 { "ROUND 1  ·  LOW" } else { "ROUND 2  ·  +15–20 CM" }, accent);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(format!("Target {k} of {ROUND}")).size(15.0).strong().color(TEXT_HI));
+                            });
+                        });
+                        ui.add_space(10.0);
+                        let locked = target_locked(p);
+                        let hold_frac = if locked { (p.held() / HOLD_SECONDS) as f32 } else { 0.0 };
+                        let (g_col, g_top, g_sub) = if locked {
+                            (TARGET_GREEN, format!("{:.1}s", p.held()), format!("locked · {HOLD_SECONDS:.0}s"))
+                        } else if p.too_low {
+                            (TARGET_RED, "LOW".into(), "raise disc".into())
+                        } else if p.discs.len() > 1 {
+                            (TARGET_RED, format!("{}", p.discs.len()), "discs seen".into())
+                        } else if p.last.is_some() && p.discs.len() == 1 {
+                            (TARGET_RED, "MOVE".into(), "next target".into())
+                        } else {
+                            (TARGET_RED, "—".into(), "align disc".into())
+                        };
+                        ui.vertical_centered(|ui| {
+                            draw_radial_gauge(ui, 152.0, hold_frac, g_col, &g_top, &g_sub, (!locked).then_some(pulse_t));
+                        });
+                        ui.add_space(6.0);
+                        let status_col = if locked { TARGET_GREEN } else { TARGET_RED };
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(disc_status(p)).size(15.5).color(status_col));
+                        });
+                        if round == 2 {
+                            ui.add_space(8.0);
+                            draw_rise_meter(ui, p.live_rise());
+                        }
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add(primary_button_small("Record now", 16.0)).clicked() {
+                                action = Some(Setup::record);
+                            }
+                            if ui.add(ghost_button("Undo last")).clicked() {
+                                action = Some(Setup::redo_last);
+                            }
+                            if ui.add(ghost_button("Restart")).clicked() {
+                                action = Some(Setup::redo_all);
+                            }
+                        });
+                        ui.add_space(8.0);
+                        keycap_hints(ui, &[("Space", "record"), ("Backspace", "undo"), ("Esc", "box")]);
+                        if p.note.is_some() {
+                            ui.add_space(8.0);
+                            note_banner(ui, &p.note, ROSE);
+                        }
+                    });
                 });
-                ui.label("Space: record the point now. Backspace: redo the last point. Esc: back to the box.");
-                note(ui, &p.note);
                 if space {
                     action = Some(Setup::record);
                 }
             } else if let Some(cal) = &p.result {
-                ui.heading(match verdict(cal.rms) {
-                    "good" => "The calibration is good.",
-                    "usable" => "The calibration is usable. Redoing the points with the largest error can make it better.",
-                    _ => "The calibration is not good enough. Redo the points with the largest error.",
-                });
-                ui.label(format!("Average error: {:.1} pixels. Good is up to {GOOD_PX:.0}, usable up to {USABLE_PX:.0}.", result_rms.unwrap_or(cal.rms)));
-                ui.label(format!("Hold the disc over the sand: a cross marked \"disc\" should sit on its centre. Discs seen: {}.", p.discs.len()));
-                note(ui, &p.note);
-                if saved {
-                    ui.heading("Saved. The sandbox will place its picture with this calibration from now on.");
-                    if ui.add(big_button("Close the set-up")).clicked() {
-                        v.quit = true;
-                    }
-                } else {
-                    ui.horizontal(|ui| {
-                        if ui.add(big_button("Save")).clicked() {
-                            action = Some(Setup::save_projector);
+                let rms = result_rms.unwrap_or(cal.rms);
+                let vcol = verdict_color(rms);
+                ui.columns(2, |cols| {
+                    card_frame().show(&mut cols[0], |ui| {
+                        ui.horizontal(|ui| {
+                            draw_radial_gauge(ui, 128.0, (1.0 - (rms / 8.0) as f32).clamp(0.15, 1.0), vcol, &format!("{rms:.2}"), "px RMS", None);
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(match verdict(rms) {
+                                    "good" => "EXCELLENT LOCK",
+                                    "usable" => "USABLE ALIGNMENT",
+                                    _ => "NEEDS REFINEMENT",
+                                }).size(12.0).strong().color(vcol));
+                                ui.label(RichText::new(match verdict(rms) {
+                                    "good" => "Optical alignment is crisp.",
+                                    "usable" => "Redo the amber points to tighten further.",
+                                    _ => "Redo the highest-error points below.",
+                                }).size(18.0).strong().color(TEXT_HI));
+                                ui.label(RichText::new(format!("Good ≤ {GOOD_PX:.0} px  ·  Usable ≤ {USABLE_PX:.0} px")).size(13.0).color(TEXT_DIM));
+                                ui.add_space(4.0);
+                                let disc_msg = if p.discs.is_empty() { "Hold disc over sand to verify tracking" } else { "Disc tracked — check green cross on sand" };
+                                pill(ui, disc_msg, if p.discs.is_empty() { TEXT_DIM } else { EMERALD });
+                            });
+                        });
+                        if p.note.is_some() {
+                            ui.add_space(8.0);
+                            note_banner(ui, &p.note, ROSE);
                         }
-                        if ui.button("Start the points again").clicked() {
-                            action = Some(Setup::redo_all);
+                        ui.add_space(12.0);
+                        if saved {
+                            note_banner(ui, &Some("Calibration saved to ProjectorMatrix.dat and projector-window.txt.".into()), EMERALD);
+                            ui.add_space(10.0);
+                            if ui.add(primary_button("Close Set-Up")).clicked() {
+                                v.quit = true;
+                            }
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.add(primary_button("Save Calibration")).clicked() {
+                                    action = Some(Setup::save_projector);
+                                }
+                                if ui.add(ghost_button("Start points again")).clicked() {
+                                    action = Some(Setup::redo_all);
+                                }
+                            });
                         }
                     });
-                }
-                ui.separator();
-                egui::Grid::new("errors_dual").show(ui, |ui| {
-                    for k in 0..ROUND {
-                        ui.label(format!("Point {}:", k + 1));
-                        for (i, height) in [(k, "first height"), (k + ROUND, "second height")] {
-                            let e = cal.errors.get(i).copied().unwrap_or(f64::NAN);
-                            ui.label(format!("{height} {e:.1} px, {}.", verdict(e)));
-                            if ui.button("Redo").clicked() {
-                                redo = Some(i);
-                            }
+                    card_frame().show(&mut cols[1], |ui| {
+                        ui.label(RichText::new("ACCURACY HEATMAP (MAX PX ERROR)").size(11.0).strong().color(CYAN));
+                        ui.add_space(6.0);
+                        draw_error_heatmap(ui, cal, s.area, s.window);
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            pill(ui, "Good ≤ 3 px", EMERALD);
+                            pill(ui, "Usable ≤ 6 px", AMBER);
+                            pill(ui, "Redo > 6 px", ROSE);
+                        });
+                    });
+                });
+                ui.add_space(12.0);
+                card_frame().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(RichText::new("PER-POINT RESIDUALS  (ALL 24 TARGETS)").size(11.0).strong().color(CYAN));
+                    ui.add_space(8.0);
+                    ui.columns(2, |cols| {
+                        for (col_idx, range) in [(0, 0..6), (1, 6..ROUND)] {
+                            egui::Grid::new(format!("errors_dual_{col_idx}")).striped(true).spacing(Vec2::new(12.0, 6.0)).show(&mut cols[col_idx], |ui| {
+                                for k in range {
+                                    ui.label(RichText::new(format!("Pt {:>2}", k + 1)).monospace().strong().color(TEXT_MID));
+                                    for (i, height) in [(k, "R1"), (k + ROUND, "R2")] {
+                                        let e = cal.errors.get(i).copied().unwrap_or(f64::NAN);
+                                        let ec = verdict_color(e);
+                                        ui.label(RichText::new(format!("{height} {e:.1} px")).monospace().color(ec));
+                                        pill(ui, verdict(e), ec);
+                                        if ui.small_button(RichText::new("Redo").size(13.0)).clicked() {
+                                            redo = Some(i);
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+                            });
                         }
-                        ui.end_row();
-                    }
+                    });
                 });
             } else {
-                note(ui, &p.note);
-                if ui.add(big_button("Start the points again")).clicked() {
-                    action = Some(Setup::redo_all);
-                }
+                card_frame().show(ui, |ui| {
+                    note_banner(ui, &p.note, ROSE);
+                    ui.add_space(8.0);
+                    if ui.add(primary_button("Start the points again")).clicked() {
+                        action = Some(Setup::redo_all);
+                    }
+                });
             }
         });
     });
@@ -1432,7 +2588,7 @@ fn draw_projector_controls(ui: &mut Ui, s: &mut Setup, v: &mut View) {
     }
 }
 
-/// Single-screen / `--window` mode: pure black outside `SafeArea`, bounded graphics + compact controls inside.
+/// Single-screen / `--window` mode: pure black outside `SafeArea`, bounded precision optics + sleek compact glass HUD inside.
 fn draw_projector_single(ui: &mut Ui, s: &mut Setup, v: &mut View) {
     let (window, ppp) = (s.window, ui.ctx().pixels_per_point());
     let full = ui.ctx().viewport_rect();
@@ -1449,14 +2605,14 @@ fn draw_projector_single(ui: &mut Ui, s: &mut Setup, v: &mut View) {
     let pad = (14.0 / ppp).clamp(8.0, 18.0);
     let inner = safe_rect.shrink(pad);
     let inner = if inner.is_positive() { inner } else { safe_rect };
-    let body_size = (inner.width() / 54.0).clamp(12.0, 19.0);
-    let head_size = (body_size * 1.2).clamp(14.0, 23.0);
+    let body_size = (inner.width() / 56.0).clamp(12.0, 17.0);
+    let head_size = (body_size * 1.18).clamp(14.0, 21.0);
 
     let mut content_rect = inner;
     if !fitting {
         if let Some((_, cross)) = target {
             let c = to_points(cross, window, ppp);
-            let half_h = (inner.height() * 0.44).max(90.0).min(inner.height());
+            let half_h = (inner.height() * 0.42).max(90.0).min(inner.height());
             content_rect = if c.y < safe_rect.center().y {
                 Rect::from_min_max(Pos2::new(inner.min.x, inner.max.y - half_h), inner.max)
             } else {
@@ -1472,112 +2628,116 @@ fn draw_projector_single(ui: &mut Ui, s: &mut Setup, v: &mut View) {
 
     ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
         ui.set_clip_rect(safe_rect);
-        ui.style_mut().visuals = egui::Visuals::dark();
-        ui.visuals_mut().override_text_color = Some(Color32::WHITE);
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-        ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
-        let head = |t: String| RichText::new(t).size(head_size).strong();
-        let body = |t: String| RichText::new(t).size(body_size);
+        ui.spacing_mut().button_padding = Vec2::new(10.0, 5.0);
+        let head = |t: String| RichText::new(t).size(head_size).strong().color(TEXT_HI);
+        let body = |t: String| RichText::new(t).size(body_size).color(TEXT_MID);
 
-        egui::Frame::NONE.fill(Color32::from_rgba_unmultiplied(0, 0, 0, 210)).inner_margin(6.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().max_height(content_rect.height().max(40.0)).show(ui, |ui| {
-                if fitting {
-                    ui.label(head("Fit the border inside the sand box".into()));
-                    let (confirm, reset, sc) = draw_area_controls(ui, s, v, true, body_size);
-                    slider_changed = sc;
-                    if confirm {
-                        action = Some(Setup::confirm_area);
-                    } else if reset {
-                        action = Some(Setup::reset_area);
-                    }
-                    if let Step::Projector(p) = &s.step {
-                        note(ui, &p.note);
-                    }
-                    return;
-                }
-                let Step::Projector(p) = &s.step else { return };
-                if p.background_frames < NUM_BACKGROUND_FRAMES {
-                    ui.label(head("Recording the empty box. Keep hands and disc out.".into()));
-                    ui.label(body(format!("{} of {NUM_BACKGROUND_FRAMES} frames.", p.background_frames)));
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(body("Adjust safe area".into())).clicked() {
-                            action = Some(Setup::open_fit_area);
+        egui::Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(10, 16, 27, 224))
+            .stroke(Stroke::new(1.0, c_alpha(CYAN, 85)))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(content_rect.height().max(40.0)).show(ui, |ui| {
+                    if fitting {
+                        ui.label(RichText::new("SAFE AREA  ·  FIT INSIDE SAND WALLS").size((body_size - 2.0).max(10.5)).strong().color(CYAN));
+                        let (confirm, reset, sc) = draw_area_controls(ui, s, v, true, body_size);
+                        slider_changed = sc;
+                        if confirm {
+                            action = Some(Setup::confirm_area);
+                        } else if reset {
+                            action = Some(Setup::reset_area);
                         }
-                        if ui.button(body("Back to the box".into())).clicked() {
-                            action = Some(Setup::open_box);
+                        if let Step::Projector(p) = &s.step {
+                            note_banner(ui, &p.note, ROSE);
                         }
-                    });
-                } else if let Some((i, _)) = target {
-                    if i == ROUND && !p.history.iter().any(|j| *j >= ROUND) {
-                        ui.label(head("First height done. Now hold the disc higher for round 2.".into()));
+                        return;
                     }
-                    let k = i % ROUND + 1;
-                    ui.label(head(if i < ROUND {
-                        format!("First height, point {k} of {ROUND}: disc level with sand on the cross.")
-                    } else {
-                        format!("Second height, point {k} of {ROUND}: disc 15-20 cm above sand on the cross.")
-                    }));
-                    ui.label(body(disc_status(p)));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(body("Space: record · Backspace: redo last · Esc: box".into()));
-                        if ui.small_button(body("Adjust safe area".into())).clicked() {
-                            action = Some(Setup::open_fit_area);
-                        }
-                    });
-                    note(ui, &p.note);
-                    if space {
-                        action = Some(Setup::record);
-                    }
-                } else if let Some(cal) = &p.result {
-                    ui.label(head(match verdict(cal.rms) {
-                        "good" => "The calibration is good.".into(),
-                        "usable" => "Usable. Redoing the worst points can improve it.".into(),
-                        _ => "Not good enough. Redo the points with the largest error.".into(),
-                    }));
-                    ui.label(body(format!(
-                        "Average error: {:.1} px (good ≤ {GOOD_PX:.0}, usable ≤ {USABLE_PX:.0}). Hold disc to check \"disc\" cross.",
-                        cal.rms
-                    )));
-                    note(ui, &p.note);
-                    if p.saved {
-                        ui.label(head("Saved.".into()));
-                        if ui.button(head("Close the set-up".into())).clicked() {
-                            v.quit = true;
-                        }
-                    } else {
+                    let Step::Projector(p) = &s.step else { return };
+                    if p.background_frames < NUM_BACKGROUND_FRAMES {
+                        ui.label(head("Scanning empty box — keep hands & disc clear".into()));
+                        ui.add(egui::ProgressBar::new(p.background_frames as f32 / NUM_BACKGROUND_FRAMES as f32).text(format!("{} / {NUM_BACKGROUND_FRAMES} frames", p.background_frames)));
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button(head("Save".into())).clicked() {
-                                action = Some(Setup::save_projector);
+                            if ui.button(body("Adjust bounds".into())).clicked() {
+                                action = Some(Setup::open_fit_area);
                             }
-                            if ui.button(body("Start again".into())).clicked() {
-                                action = Some(Setup::redo_all);
+                            if ui.button(body("< Box".into())).clicked() {
+                                action = Some(Setup::open_box);
                             }
-                            if ui.button(body("Adjust safe area".into())).clicked() {
+                        });
+                    } else if let Some((i, _)) = target {
+                        let round = if i < ROUND { 1 } else { 2 };
+                        let k = i % ROUND + 1;
+                        let accent = if round == 1 { CYAN } else { AMBER };
+                        ui.horizontal_wrapped(|ui| {
+                            pill(ui, &format!("R{round}  ·  {k}/{ROUND}"), accent);
+                            ui.label(head(if round == 1 { "Hold disc level with sand on reticle".into() } else { "Hold disc 15–20 cm higher on reticle".into() }));
+                        });
+                        let locked = target_locked(p);
+                        ui.label(RichText::new(disc_status(p)).size(body_size).color(if locked { TARGET_GREEN } else { TARGET_RED }));
+                        ui.horizontal_wrapped(|ui| {
+                            keycap_hints(ui, &[("Space", "record"), ("Backspace", "undo"), ("Esc", "box")]);
+                            if ui.small_button(body("Bounds".into())).clicked() {
                                 action = Some(Setup::open_fit_area);
                             }
                         });
-                    }
-                    egui::Grid::new("errors_single").spacing(Vec2::new(8.0, 4.0)).show(ui, |ui| {
-                        for k in 0..ROUND {
-                            ui.label(body(format!("Pt {}:", k + 1)));
-                            for (i, height) in [(k, "1st"), (k + ROUND, "2nd")] {
-                                let e = cal.errors.get(i).copied().unwrap_or(f64::NAN);
-                                ui.label(body(format!("{height} {e:.1} px ({})", verdict(e))));
-                                if ui.small_button(body("Redo".into())).clicked() {
-                                    redo = Some(i);
-                                }
-                            }
-                            ui.end_row();
+                        note_banner(ui, &p.note, ROSE);
+                        if space {
+                            action = Some(Setup::record);
                         }
-                    });
-                } else {
-                    note(ui, &p.note);
-                    if ui.button(head("Start the points again".into())).clicked() {
-                        action = Some(Setup::redo_all);
+                    } else if let Some(cal) = &p.result {
+                        let vc = verdict_color(cal.rms);
+                        ui.horizontal_wrapped(|ui| {
+                            pill(ui, &format!("{:.1} px RMS", cal.rms), vc);
+                            ui.label(head(match verdict(cal.rms) {
+                                "good" => "Calibration locked.".into(),
+                                "usable" => "Usable — redo amber points to tighten.".into(),
+                                _ => "Redo the highest-error points.".into(),
+                            }));
+                        });
+                        note_banner(ui, &p.note, ROSE);
+                        if p.saved {
+                            ui.horizontal_wrapped(|ui| {
+                                pill(ui, "SAVED", EMERALD);
+                                if ui.add(primary_button_small("Close Set-Up", head_size)).clicked() {
+                                    v.quit = true;
+                                }
+                            });
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.add(primary_button_small("Save Calibration", head_size)).clicked() {
+                                    action = Some(Setup::save_projector);
+                                }
+                                if ui.button(body("Start again".into())).clicked() {
+                                    action = Some(Setup::redo_all);
+                                }
+                                if ui.button(body("Bounds".into())).clicked() {
+                                    action = Some(Setup::open_fit_area);
+                                }
+                            });
+                        }
+                        egui::Grid::new("errors_single").striped(true).spacing(Vec2::new(8.0, 4.0)).show(ui, |ui| {
+                            for k in 0..ROUND {
+                                ui.label(RichText::new(format!("Pt {}:", k + 1)).size(body_size).monospace().color(TEXT_DIM));
+                                for (i, height) in [(k, "R1"), (k + ROUND, "R2")] {
+                                    let e = cal.errors.get(i).copied().unwrap_or(f64::NAN);
+                                    ui.label(RichText::new(format!("{height} {e:.1} px")).size(body_size).monospace().color(verdict_color(e)));
+                                    if ui.small_button(body("Redo".into())).clicked() {
+                                        redo = Some(i);
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    } else {
+                        note_banner(ui, &p.note, ROSE);
+                        if ui.add(primary_button_small("Start again", head_size)).clicked() {
+                            action = Some(Setup::redo_all);
+                        }
                     }
-                }
+                });
             });
-        });
     });
 
     if fitting {
