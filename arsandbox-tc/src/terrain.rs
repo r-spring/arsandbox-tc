@@ -6,6 +6,7 @@
 // Public License as published by the Free Software Foundation; either version 2 of the License, or (at your
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
+use crate::boxlayout::BoxLayout;
 use crate::colormap::ColorMap;
 use crate::depth::{lens, Intrinsics};
 use crate::geom::{self, Mat4, Plane};
@@ -25,6 +26,41 @@ pub struct WaterLook {
     pub animation_time: f32,
     pub color: [f32; 3],
     pub reflection_color: [f32; 3],
+}
+
+/// Four camera-space inward half-space planes `[nx, ny, nz, d]` (in cm) matching `layout.corners`
+/// (ordered LL, LR, UL, UR as in `BoxLayout`), perpendicular to `layout.base_plane.normal`.
+/// A point `p` lies inside the box prism when `dot(plane, [p, 1.0]) >= 0.0`.
+/// Handles both CCW and CW corner winding; degenerate edges produce a pass-through plane.
+pub fn box_edge_planes(layout: &BoxLayout) -> [[f32; 4]; 4] {
+    let n_mag = geom::mag(layout.base_plane.normal);
+    if n_mag == 0.0 || !n_mag.is_finite() {
+        return [[0.0, 0.0, 0.0, 1.0]; 4];
+    }
+    let n = geom::scale(layout.base_plane.normal, 1.0 / n_mag);
+    let c = &layout.corners;
+    let mut center = [0.0; 3];
+    for p in c {
+        center = geom::add(center, *p);
+    }
+    let center = geom::scale(center, 0.25);
+    // Perimeter order for BoxLayout's (LL, LR, UL, UR): (0, 1), (1, 3), (3, 2), (2, 0).
+    [(0, 1), (1, 3), (3, 2), (2, 0)].map(|(a, b)| {
+        let raw = geom::cross(n, geom::sub(c[b], c[a]));
+        let len = geom::mag(raw);
+        if len == 0.0 || !len.is_finite() {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
+        let mut inward = geom::scale(raw, 1.0 / len);
+        if geom::dot(inward, geom::sub(center, c[a])) < 0.0 {
+            inward = geom::scale(inward, -1.0);
+        }
+        let d = -geom::dot(inward, c[a]);
+        if !inward.iter().all(|v| v.is_finite()) || !d.is_finite() {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
+        [inward[0] as f32, inward[1] as f32, inward[2] as f32, d as f32]
+    })
 }
 
 /// The grid as a triangle list, in exactly the triangles Mesa makes of the C++ program's quad strips (index order
@@ -81,7 +117,7 @@ struct SurfaceVariant {
 }
 
 impl SurfaceVariant {
-    fn new(gl: &glow::Context, key: (bool, bool, bool, bool), program: Program, depth_projection: &Mat4) -> SurfaceVariant {
+    fn new(gl: &glow::Context, key: (bool, bool, bool, bool), program: Program, depth_projection: &Mat4, clip_planes: &[[f32; 4]; 4]) -> SurfaceVariant {
         program.bind(gl);
         unsafe {
             for (name, unit) in [
@@ -99,6 +135,9 @@ impl SurfaceVariant {
             }
             if let Some(loc) = program.uniform_location("depthProjection") {
                 gl.uniform_matrix_4_f32_slice(Some(loc), false, &gl::column_major(depth_projection));
+            }
+            if let Some(loc) = program.uniform_location("boxClipPlanes") {
+                gl.uniform_4_f32_slice(Some(loc), clip_planes.as_flattened());
             }
         }
         let u = |n: &str| program.uniform_location(n).cloned();
@@ -154,6 +193,7 @@ pub struct Terrain {
     /// Shared LINEAR/CLAMP_TO_EDGE sampler so drawing water never mutates `water.rs`'s texture parameters.
     water_sampler: glow::Sampler,
     depth_projection: Mat4,
+    clip_planes: [[f32; 4]; 4],
     height_plane_eq: [f32; 4],
     contour: Option<ContourPass>,
 }
@@ -161,7 +201,9 @@ pub struct Terrain {
 impl Terrain {
     /// One vertex per camera pixel, moved to where the lens put it when the camera reports a distortion; the
     /// shaders still read each vertex's depth at its own camera pixel.
-    pub fn new(gl: &glow::Context, shaders: &Path, size: (usize, usize), intrinsics: &Intrinsics, base_plane: &Plane) -> Result<Terrain, String> {
+    pub fn new(gl: &glow::Context, shaders: &Path, size: (usize, usize), intrinsics: &Intrinsics, layout: &BoxLayout) -> Result<Terrain, String> {
+        let base_plane = &layout.base_plane;
+        let clip_planes = box_edge_planes(layout);
         let (w, h) = size;
         let depth_projection = intrinsics.depth_projection;
         let depth_tex = gl::rect_texture(gl, glow::R32F, w, h, glow::RED, glow::FLOAT, Some(gl::bytes_of(&vec![0.0f32; w * h])))?;
@@ -210,6 +252,7 @@ impl Terrain {
             color_map_version: 1,
             water_sampler,
             depth_projection,
+            clip_planes,
             height_plane_eq: [0.0; 4],
             contour: None,
         })
@@ -341,7 +384,7 @@ impl Terrain {
         fragment.extend(pieces.iter().map(String::as_str));
         fragment.push(&fs);
         let p = Program::new(gl, "Surface", &[gl::GLSL_VERSION, &defines, &vs], &fragment)?;
-        let variant = SurfaceVariant::new(gl, key, p, &self.depth_projection);
+        let variant = SurfaceVariant::new(gl, key, p, &self.depth_projection, &self.clip_planes);
         self.surface.push(variant);
         Ok(self.surface.len() - 1)
     }
@@ -455,5 +498,55 @@ mod tests {
         assert_eq!(t_tris, e_tris);
         assert!(grid_indices(1, 5).is_empty());
         assert!(grid_indices(5, 1).is_empty());
+    }
+
+    #[test]
+    fn box_edge_planes_clip_both_windings_and_keep_corners() {
+        let signed = |planes: &[[f32; 4]; 4], p: [f64; 3]| {
+            planes.map(|pl| pl[0] as f64 * p[0] + pl[1] as f64 * p[1] + pl[2] as f64 * p[2] + pl[3] as f64)
+        };
+        let inside = |planes: &[[f32; 4]; 4], p: [f64; 3]| signed(planes, p).iter().all(|&d| d >= -1.0e-4);
+
+        // CCW layout (LL, LR, UL, UR) with non-unit normal to check normalization too.
+        let ccw = BoxLayout::parse(
+            "(0.0, 0.0, 2.0), -200.0\n(-50.0, -40.0, -100.0)\n(50.0, -40.0, -100.0)\n(-50.0, 40.0, -100.0)\n(50.0, 40.0, -100.0)\n",
+        )
+        .unwrap();
+        // CW layout (UL, UR, LL, LR) covering the same rectangle.
+        let cw = BoxLayout::parse(
+            "(0.0, 0.0, 1.0), -100.0\n(-50.0, 40.0, -100.0)\n(50.0, 40.0, -100.0)\n(-50.0, -40.0, -100.0)\n(50.0, -40.0, -100.0)\n",
+        )
+        .unwrap();
+        // Half-turned CCW layout (as `setup/boxfit.rs` produces when `turn = true`).
+        let mut turned = ccw.clone();
+        turned.corners.reverse();
+
+        for layout in [&ccw, &cw, &turned] {
+            let planes = box_edge_planes(layout);
+            // Center and all four corners stay inside, invariant to elevation along base_plane normal.
+            for z in [-115.0, -100.0, -85.0] {
+                assert!(inside(&planes, [0.0, 0.0, z]));
+                for c in &layout.corners {
+                    assert!(inside(&planes, [c[0], c[1], z]));
+                    let min_d = signed(&planes, [c[0], c[1], z]).into_iter().fold(f64::INFINITY, f64::min);
+                    assert!(min_d.abs() < 1.0e-4, "corner signed distance {min_d}");
+                }
+                // Within the -1e-4 cm outward tolerance: kept (prevents float rounding shaving corners).
+                assert!(inside(&planes, [50.00005, 40.0, z]));
+                // Strictly outside each of the four sides: rejected.
+                assert!(!inside(&planes, [-50.0002, 0.0, z]));
+                assert!(!inside(&planes, [50.0002, 0.0, z]));
+                assert!(!inside(&planes, [0.0, -40.0002, z]));
+                assert!(!inside(&planes, [0.0, 40.0002, z]));
+                assert!(!inside(&planes, [55.0, 45.0, z]));
+            }
+        }
+
+        // Degenerate zero normal / collapsed edges fall back to pass-through planes without NaN.
+        let degenerate = BoxLayout {
+            base_plane: Plane { normal: [0.0, 0.0, 0.0], offset: 0.0 },
+            corners: [[0.0; 3]; 4],
+        };
+        assert_eq!(box_edge_planes(&degenerate), [[0.0, 0.0, 0.0, 1.0]; 4]);
     }
 }

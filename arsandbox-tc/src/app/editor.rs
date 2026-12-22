@@ -208,7 +208,7 @@ impl Own {
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop);
         let window = glutin_winit::finalize_window(el, attrs, &win.config).map_err(|e| format!("The editor window cannot open: {e}"))?;
-        let surface_attrs = window.build_surface_attributes(SurfaceAttributesBuilder::new()).map_err(|e| e.to_string())?;
+        let surface_attrs = window.build_surface_attributes(SurfaceAttributesBuilder::new().with_srgb(Some(false))).map_err(|e| e.to_string())?;
         let surface = unsafe { win.config.display().create_window_surface(&win.config, &surface_attrs) }.map_err(|e| e.to_string())?;
         win.context.make_current(&surface).map_err(|e| e.to_string())?;
         let egui = egui_glow::EguiGlow::new(el, win.gl.clone(), None, Some(window.scale_factor() as f32), false);
@@ -259,7 +259,8 @@ impl Own {
         });
         self.egui.paint(&self.window);
         // The window's height follows the content (and the panel's margins), up to most of its screen.
-        let screen = self.window.current_monitor().map_or(800.0, |m| m.size().to_logical::<f32>(m.scale_factor()).height * 0.85);
+        // Use window.scale_factor() rather than MonitorHandle::scale_factor(), which returns integer wl_output.scale on Wayland.
+        let screen = self.window.current_monitor().map_or(800.0, |m| m.size().to_logical::<f32>(self.window.scale_factor()).height * 0.85);
         let want = (content + panel_margin_y).clamp(MIN_HEIGHT, screen.max(MIN_HEIGHT)).ceil();
         let now = self.window.inner_size().to_logical::<f32>(self.window.scale_factor()).height;
         if (want - now).abs() > 1.5 {
