@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -327,6 +327,8 @@ struct Sandbox {
     top_down: Option<(f64, f64)>,
     /// `projector-window.txt`, the window the calibration was made in, when the calibration is the settings'.
     window_text: Option<String>,
+    /// True while awaiting the compositor's initial fullscreen configure before emitting `window_mismatch`.
+    mismatch_pending: bool,
 }
 
 fn load_script(path: &Path) -> Result<BTreeMap<u64, Vec<String>>, String> {
@@ -372,7 +374,7 @@ fn find_color_map(dir: &Path, etc: &Path, name: &str) -> PathBuf {
 }
 
 impl Sandbox {
-    fn new(gl: Arc<glow::Context>, opts: &Options, settings: Settings, viewport: (usize, usize)) -> Result<Sandbox, String> {
+    fn new(gl: Arc<glow::Context>, opts: &Options, settings: Settings, viewport: (usize, usize), fullscreen: bool) -> Result<Sandbox, String> {
         let s = settings;
         let dir = opts.settings_dir();
         let mut notices = Vec::new();
@@ -448,7 +450,7 @@ impl Sandbox {
             _ => unreachable!("one of the two is opened"),
         };
 
-        let mut terrain = Terrain::new(&gl, &opts.shaders, depth_size, &intrinsics, &layout.base_plane)?;
+        let mut terrain = Terrain::new(&gl, &opts.shaders, depth_size, &intrinsics, &layout)?;
         terrain.set_color_map(&gl, &map, &color_plane(&s, &layout));
         let water_settings = WaterSettings { cpp_edge_walls: opts.cpp_edge_walls, ..water_settings(&s) };
         let water = if water_settings.water_speed > 0.0 {
@@ -465,11 +467,17 @@ impl Sandbox {
             (own_layout.is_none() && p.exists()).then_some(p)
         });
         let mut window_text = None;
+        let mut mismatch_pending = false;
         let projection = match &matrix {
             Some(p) => {
                 if opts.projector_matrix.is_none() {
                     let window = std::fs::read_to_string(dir.join(WINDOW_FILE)).unwrap_or_default();
-                    notices.extend(window_mismatch(&window, viewport));
+                    if fullscreen {
+                        // On Wayland, fullscreen configure arrives asynchronously via `Resized`.
+                        mismatch_pending = true;
+                    } else {
+                        notices.extend(window_mismatch(&window, viewport));
+                    }
                     window_text = Some(window);
                 }
                 projector::read_matrix(p).map_err(|e| format!("Cannot read the projector calibration {}: {e}", p.display()))?
@@ -559,6 +567,7 @@ impl Sandbox {
             preview_stops: None,
             top_down: matrix.is_none().then_some(elevation),
             window_text,
+            mismatch_pending,
         })
     }
 
@@ -842,6 +851,15 @@ impl Sandbox {
                 }
             }
         };
+        if self.mismatch_pending && self.started.elapsed() >= Duration::from_secs(1) {
+            self.mismatch_pending = false;
+            if let Some(text) = &self.window_text {
+                if let Some(n) = window_mismatch(text, self.viewport) {
+                    log::warn(&n);
+                    self.notices.push(n);
+                }
+            }
+        }
         let held = f64::from(u8::from(self.sculpt_buttons[0])) - f64::from(u8::from(self.sculpt_buttons[1]));
         let at = self.pointer.filter(|_| held != 0.0).and_then(|p| water::pointer_on_plane(&self.projection, &self.layout.base_plane, self.viewport, p));
         // At most a tenth of a second at once, so a stalled frame does not throw up a mountain.
@@ -937,14 +955,14 @@ impl Sandbox {
         Ok(!self.quit && self.frames.is_none_or(|n| self.frame < n))
     }
 
-    /// The window got a new size: X11 makes a window full screen only once it shows, and a projector can change mode.
+    /// The window got a new size: X11 and Wayland make a window full screen only once configured, and a projector can change mode.
     fn resize(&mut self, viewport: (usize, usize)) {
         if viewport == self.viewport || viewport.0 == 0 || viewport.1 == 0 {
             return;
         }
-        log::info(&format!("Window {}x{}", viewport.0, viewport.1));
         if let Some(text) = &self.window_text {
-            let old = window_mismatch(text, self.viewport);
+            let old = if self.mismatch_pending { None } else { window_mismatch(text, self.viewport) };
+            self.mismatch_pending = false;
             self.notices.retain(|n| Some(n) != old.as_ref());
             let new = window_mismatch(text, viewport);
             new.iter().for_each(|n| log::warn(n));
@@ -1015,11 +1033,18 @@ struct Win {
     /// The GL configuration, for the editor's window.
     config: Config,
     srgb: bool,
+    /// Last logged physical size and scale factor, to keep Wayland/X11 event logs compact.
+    last_size: (u32, u32),
+    last_scale: f64,
     surface: Surface<WindowSurface>,
     /// The sandbox's swap interval, set again after the editor draws: some drivers keep one per context.
     interval: SwapInterval,
     context: PossiblyCurrentContext,
     window: Window,
+}
+
+fn monitor_name(window: &Window) -> String {
+    window.current_monitor().and_then(|m| m.name()).unwrap_or_else(|| "unknown".into())
 }
 
 struct App {
@@ -1119,14 +1144,23 @@ impl App {
             )
         };
         say(&line);
-        Ok(Win { egui: None, gl, config, srgb, surface, interval, context, window })
+        let size = window.inner_size();
+        let scale = window.scale_factor();
+        log::info(&format!(
+            "Window opened {}x{} scale={scale:.3} monitor={}",
+            size.width,
+            size.height,
+            monitor_name(&window)
+        ));
+        Ok(Win { egui: None, gl, config, srgb, last_size: (size.width, size.height), last_scale: scale, surface, interval, context, window })
     }
 
     fn start(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         let win = self.open_window(el)?;
         if self.message.is_none() {
             let size = win.window.inner_size();
-            match Sandbox::new(win.gl.clone(), &self.opts, self.settings.clone(), (size.width as usize, size.height as usize)) {
+            let fullscreen = win.window.fullscreen().is_some();
+            match Sandbox::new(win.gl.clone(), &self.opts, self.settings.clone(), (size.width as usize, size.height as usize), fullscreen) {
                 Ok(mut s) => {
                     if let Some(w) = s.settings.world.clone() {
                         if let Err(e) = s.show_world_named(&w) {
@@ -1371,11 +1405,37 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Resized(size) => {
+                let new_size = (size.width, size.height);
                 if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
                     win.surface.resize(&win.context, w, h);
                     if let Some(s) = self.sandbox.as_mut() {
                         s.resize((size.width as usize, size.height as usize));
                     }
+                    if new_size != win.last_size {
+                        win.last_size = new_size;
+                        log::info(&format!(
+                            "Window resized {}x{} scale={:.3} monitor={}",
+                            size.width,
+                            size.height,
+                            win.window.scale_factor(),
+                            monitor_name(&win.window)
+                        ));
+                    }
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if (scale_factor - win.last_scale).abs() > 1.0e-4 {
+                    win.last_scale = scale_factor;
+                    log::info(&format!(
+                        "Window scale changed scale={scale_factor:.3} monitor={}",
+                        monitor_name(&win.window)
+                    ));
+                }
+                if let Some(egui) = win.egui.as_mut() {
+                    egui.egui_ctx.set_pixels_per_point(scale_factor as f32);
+                }
+                if self.sandbox.is_none() {
+                    win.window.request_redraw();
                 }
             }
             WindowEvent::RedrawRequested => self.redraw(el),
