@@ -109,6 +109,9 @@ pub const TABLE: &[Def] = &[
     d("smoothDepth", Bool, 0.0, 0.0, "true", "", "The camera's own depth smoothing; on is how the C++ program runs."),
     // The program shell (part 6). 7263 spells SAND on a phone keypad.
     d("controlPort", Int, 1024.0, 65535.0, "7263", "", "Port on 127.0.0.1 for commands; it also stops a second sandbox from starting."),
+    d("streamAddress", Text, 0.0, 0.0, "", "", "Live-view TCP listen address (for example 26000 or 0.0.0.0:26000); not set by default."),
+    d("streamFps", Int, 1.0, 30.0, "10", "fps", "Maximum frames per second sent to live-view clients."),
+    d("streamWidth", Int, 160.0, 3840.0, "960", "pixels", "Maximum width of live-view stream frames."),
     d("projectorScreen", Text, 0.0, 0.0, "", "", "Name of the projector's screen; not set until the set-up chooses one."),
     d("pointerHideSeconds", Float, 0.5, 3600.0, "5", "s", "Time without movement before the mouse pointer hides."),
     // The controls: each a list of keys, mouse buttons (MouseLeft, MouseMiddle, MouseBack...) and controller buttons
@@ -179,6 +182,10 @@ pub struct Settings {
     pub source: String,
     pub smooth_depth: bool,
     pub control_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_address: Option<String>,
+    pub stream_fps: u32,
+    pub stream_width: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projector_screen: Option<String>,
     pub pointer_hide_seconds: f64,
@@ -543,6 +550,9 @@ mod tests {
             source = "synthetic:islands"
             smoothDepth = false
             controlPort = 9000
+            streamAddress = "0.0.0.0:26000"
+            streamFps = 12
+            streamWidth = 800
             projectorScreen = "HDMI-1"
             pointerHideSeconds = 3
             keyRain = "Q"
@@ -601,6 +611,9 @@ mod tests {
             source: "synthetic:islands".into(),
             smooth_depth: false,
             control_port: 9000,
+            stream_address: Some("0.0.0.0:26000".into()),
+            stream_fps: 12,
+            stream_width: 800,
             projector_screen: Some("HDMI-1".into()),
             pointer_hide_seconds: 3.0,
             key_rain: "Q".into(),

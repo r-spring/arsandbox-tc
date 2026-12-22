@@ -19,6 +19,7 @@ use crate::picture::Picture;
 use crate::sculpt::Sculpt;
 use crate::settings::{self, ColorMode, Settings};
 use crate::setup::{projector, ui::SCREEN_FILE, ui::WINDOW_FILE};
+use crate::stream::{self, StreamServer};
 use crate::layers::{Layer, Layers, WaterGrids};
 use crate::terrain::{Terrain, WaterLook};
 use crate::water::{self, Adders, Rain, Water, WaterSettings};
@@ -58,6 +59,8 @@ pub struct Options {
     pub cpp_edge_walls: bool,
     /// `--editor`: the look editor opens with the sandbox.
     pub editor: bool,
+    /// `--stream [<port|addr:port>]`: enable the live-view TCP streaming server (overrides `streamAddress`).
+    pub stream: Option<String>,
     pub screenshots: Vec<(u64, PathBuf)>,
     /// The settings file; `platform::settings_file()` when not given. A missing file means the defaults.
     pub settings: Option<PathBuf>,
@@ -1051,6 +1054,7 @@ struct App {
     opts: Options,
     settings: Settings,
     port: Option<ControlPort>,
+    stream: Option<StreamServer>,
     requests: Vec<Request>,
     win: Option<Win>,
     sandbox: Option<Sandbox>,
@@ -1291,6 +1295,16 @@ impl App {
             }
         }
         self.overlay(el);
+        if let (Some(win), Some(s), Some(stream)) = (&self.win, &self.sandbox, self.stream.as_mut()) {
+            if stream.wants_frame() {
+                let (w, h) = s.viewport;
+                if w > 0 && h > 0 {
+                    let rgb = crate::gl::read_window_rgb(&win.gl, w, h);
+                    let app_time_ms = (s.app_time() * 1000.0).max(0.0) as u64;
+                    stream.submit(s.frame, app_time_ms, w, h, rgb);
+                }
+            }
+        }
         if let Some(win) = &self.win {
             if let Err(e) = win.surface.swap_buffers(&win.context) {
                 log::warn(&format!("Cannot show the frame: {e}"));
@@ -1497,7 +1511,7 @@ fn say(line: &str) {
 /// Runs the sandbox until the quit key, the window closing, `quit` on the control port, or the end of `--frames`.
 pub fn run(opts: Options) -> Result<(), String> {
     // Each already in the log; on screen too, as a whole file ignored for one typo looks like a change that did nothing.
-    let (settings, start_notices) = settings::load(&opts.settings_file());
+    let (settings, mut start_notices) = settings::load(&opts.settings_file());
     // The control port is also the lock that keeps a second sandbox from starting. Test runs take any free port,
     // so they can run beside a sandbox in use; they print it for the test that talks to them.
     let port = ControlPort::start(if opts.test_run() { 0 } else { settings.control_port });
@@ -1512,10 +1526,26 @@ pub fn run(opts: Options) -> Result<(), String> {
             (None, Some(e))
         }
     };
+    let stream_spec = opts.stream.clone().or_else(|| settings.stream_address.clone());
+    let stream = match stream_spec {
+        Some(spec) => match stream::parse_listen_addr(&spec).and_then(|addr| StreamServer::start(addr, settings.stream_fps, settings.stream_width as usize)) {
+            Ok(srv) => {
+                say(&format!("STREAMPORT {}", srv.local_addr()));
+                Some(srv)
+            }
+            Err(e) if opts.test_run() => return Err(e),
+            Err(e) => {
+                log::warn(&e);
+                start_notices.push(e);
+                None
+            }
+        },
+        None => None,
+    };
     let _screen = (!opts.test_run() && message.is_none()).then(platform::keep_screen_on);
     let el = EventLoop::new().map_err(|e| format!("Cannot open a window on this display: {e}"))?;
     let pads = (!opts.test_run()).then(Pads::start);
-    let mut app = App { opts, settings, port, requests: Vec::new(), win: None, sandbox: None, message, error: None, last_move: Instant::now(), pointer_hidden: false, start_notices, editor: None, projector_monitor: None, pads };
+    let mut app = App { opts, settings, port, stream, requests: Vec::new(), win: None, sandbox: None, message, error: None, last_move: Instant::now(), pointer_hidden: false, start_notices, editor: None, projector_monitor: None, pads };
     el.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.error {
         Some(e) => Err(e),
