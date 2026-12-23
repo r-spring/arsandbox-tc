@@ -19,8 +19,8 @@ use std::path::PathBuf;
 
 /// Layers drawn at once; more in a world are left out.
 pub const MAX_LAYERS: usize = 8;
-/// shortcut: one fixed size for every layer picture (the fork's default); make it a setting if a slow PC needs less.
-const SIZE: (usize, usize) = (640, 480);
+/// Fixed resolution for every layer picture: matches native WXGA projector width (supersampled over 4:3 box).
+const SIZE: (usize, usize) = (1280, 960);
 
 /// How a layer goes over the sand: the fork's toy blend modes, in its numbering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
