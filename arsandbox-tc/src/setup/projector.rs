@@ -15,6 +15,151 @@ use std::path::Path;
 /// Crosshairs across and up the projector image (`CalibrateProjector.cpp:175-176`).
 pub const GRID: (usize, usize) = (4, 3);
 
+/// Minimum normalized width or height kept by [`SafeArea`] so the box cannot collapse or invert.
+pub const MIN_SAFE_SPAN: f64 = 0.10;
+
+/// Normalized bounds `[0, 1]` inside the projector window that stay strictly inside the sand walls.
+/// `left`/`right` measure from the left edge; `top`/`bottom` measure from the top edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SafeArea {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl Default for SafeArea {
+    fn default() -> SafeArea {
+        SafeArea { left: 0.10, top: 0.10, right: 0.90, bottom: 0.90 }
+    }
+}
+
+impl SafeArea {
+    /// The whole projector window, with no inset.
+    pub fn full() -> SafeArea {
+        SafeArea { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 }
+    }
+
+    /// Replaces non-finite bounds with defaults, clamps to `[0, 1]`, and enforces [`MIN_SAFE_SPAN`].
+    pub fn clamped(self) -> SafeArea {
+        let def = SafeArea::default();
+        let finite = |v: f64, fallback: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { fallback };
+        let (mut l, mut r) = (finite(self.left, def.left), finite(self.right, def.right));
+        let (mut t, mut b) = (finite(self.top, def.top), finite(self.bottom, def.bottom));
+        if r - l < MIN_SAFE_SPAN {
+            let mid = ((l + r) * 0.5).clamp(MIN_SAFE_SPAN * 0.5, 1.0 - MIN_SAFE_SPAN * 0.5);
+            (l, r) = (mid - MIN_SAFE_SPAN * 0.5, mid + MIN_SAFE_SPAN * 0.5);
+        }
+        if b - t < MIN_SAFE_SPAN {
+            let mid = ((t + b) * 0.5).clamp(MIN_SAFE_SPAN * 0.5, 1.0 - MIN_SAFE_SPAN * 0.5);
+            (t, b) = (mid - MIN_SAFE_SPAN * 0.5, mid + MIN_SAFE_SPAN * 0.5);
+        }
+        SafeArea { left: l, top: t, right: r, bottom: b }
+    }
+
+    pub fn is_valid(self) -> bool {
+        [self.left, self.top, self.right, self.bottom].iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            && self.right - self.left >= MIN_SAFE_SPAN - 1e-6
+            && self.bottom - self.top >= MIN_SAFE_SPAN - 1e-6
+    }
+
+    pub fn set_left(&mut self, v: f64) {
+        if v.is_finite() {
+            self.left = v.clamp(0.0, (self.right - MIN_SAFE_SPAN).max(0.0));
+        }
+    }
+
+    pub fn set_right(&mut self, v: f64) {
+        if v.is_finite() {
+            self.right = v.clamp((self.left + MIN_SAFE_SPAN).min(1.0), 1.0);
+        }
+    }
+
+    pub fn set_top(&mut self, v: f64) {
+        if v.is_finite() {
+            self.top = v.clamp(0.0, (self.bottom - MIN_SAFE_SPAN).max(0.0));
+        }
+    }
+
+    pub fn set_bottom(&mut self, v: f64) {
+        if v.is_finite() {
+            self.bottom = v.clamp((self.top + MIN_SAFE_SPAN).min(1.0), 1.0);
+        }
+    }
+
+    /// Top-down pixel bounds `(x0, y0, x1, y1)` inside `[0, window.0] x [0, window.1]`.
+    pub fn to_pixels(self, window: (u32, u32)) -> (f64, f64, f64, f64) {
+        if window.0 == 0 || window.1 == 0 {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let a = self.clamped();
+        let (w, h) = (f64::from(window.0), f64::from(window.1));
+        let x0 = (a.left * w).round().clamp(0.0, w);
+        let x1 = (a.right * w).round().clamp(0.0, w);
+        let y0 = (a.top * h).round().clamp(0.0, h);
+        let y1 = (a.bottom * h).round().clamp(0.0, h);
+        let (x0, x1) = if x1 > x0 { (x0, x1) } else { (x0.min((w - 1.0).max(0.0)), (x0 + 1.0).min(w)) };
+        let (y0, y1) = if y1 > y0 { (y0, y1) } else { (y0.min((h - 1.0).max(0.0)), (y0 + 1.0).min(h)) };
+        (x0, y0, x1, y1)
+    }
+}
+
+pub fn format_area(area: SafeArea) -> String {
+    let a = area.clamped();
+    format!("left {:.6}\ntop {:.6}\nright {:.6}\nbottom {:.6}\n", a.left, a.top, a.right, a.bottom)
+}
+
+pub fn parse_area(text: &str) -> Result<SafeArea, String> {
+    let (mut left, mut top, mut right, mut bottom) = (None, None, None, None);
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(val), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(format!("invalid line in projector safe area: {line:?}"));
+        };
+        let n: f64 = val.parse().map_err(|_| format!("invalid number for {key}: {val:?}"))?;
+        if !n.is_finite() {
+            return Err(format!("{key} must be a finite number"));
+        }
+        let slot = match key {
+            "left" => &mut left,
+            "top" => &mut top,
+            "right" => &mut right,
+            "bottom" => &mut bottom,
+            _ => return Err(format!("unknown key in projector safe area: {key:?}")),
+        };
+        if slot.replace(n).is_some() {
+            return Err(format!("duplicate key in projector safe area: {key:?}"));
+        }
+    }
+    let area = SafeArea {
+        left: left.ok_or("missing left bound")?,
+        top: top.ok_or("missing top bound")?,
+        right: right.ok_or("missing right bound")?,
+        bottom: bottom.ok_or("missing bottom bound")?,
+    };
+    if !area.is_valid() {
+        return Err(format!("projector safe area bounds out of range: {area:?}"));
+    }
+    Ok(area)
+}
+
+pub fn read_area(path: &Path) -> io::Result<SafeArea> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot read the projector safe area {}: {e}", path.display())))?;
+    parse_area(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))
+}
+
+pub fn write_area(path: &Path, area: SafeArea) -> io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    crate::dump::write_atomic(path, format_area(area).as_bytes(), &[])
+}
+
 /// One pair: where the crosshair was and where the disc's centre was (`CalibrateProjector::TiePoint`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TiePoint {
@@ -40,6 +185,19 @@ pub fn crosshair(index: usize, grid: (usize, usize), window: (u32, u32)) -> [f64
     let x = (xi + 1) * window.0 as usize / (grid.0 + 1);
     let y = (yi + 1) * window.1 as usize / (grid.1 + 1);
     [x as f64 + 0.5, y as f64 + 0.5]
+}
+
+/// The centre of crosshair `index` inside `area`, in full-window `TiePoint::projector` pixels (x from the left edge,
+/// y up from the bottom edge). Matches [`crosshair`] when `area` is [`SafeArea::full`].
+pub fn crosshair_in(index: usize, grid: (usize, usize), window: (u32, u32), area: SafeArea) -> [f64; 2] {
+    let (x0, y0_top, x1, y1_top) = area.to_pixels(window);
+    let (w, h) = (x1 - x0, y1_top - y0_top);
+    let y0_gl = f64::from(window.1) - y1_top;
+    let (xi, yi) = (index % grid.0, index / grid.0 % grid.1);
+    let x = (x0 + ((xi + 1) as f64 * w / (grid.0 + 1) as f64).floor() + 0.5).clamp(x0 + 0.5, (x1 - 0.5).max(x0 + 0.5));
+    let y = (y0_gl + ((yi + 1) as f64 * h / (grid.1 + 1) as f64).floor() + 0.5)
+        .clamp(y0_gl + 0.5, (y0_gl + h - 0.5).max(y0_gl + 0.5));
+    [x, y]
 }
 
 /// Where `matrix` puts camera-space `p`, in `TiePoint::projector` pixels of a window of size `window`.
@@ -379,5 +537,111 @@ mod tests {
         write_matrix(&back, &m).unwrap();
         assert_eq!(std::fs::read(&back).unwrap(), bytes);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn safe_area_validation_clamping_and_round_trip() {
+        let def = SafeArea::default();
+        assert_eq!(def, SafeArea { left: 0.10, top: 0.10, right: 0.90, bottom: 0.90 });
+        assert!(def.is_valid());
+        assert_eq!(def.to_pixels((1280, 800)), (128.0, 80.0, 1152.0, 720.0));
+        assert_eq!(def.to_pixels((0, 0)), (0.0, 0.0, 0.0, 0.0));
+
+        // Clamping handles out-of-range, inverted, collapsed, and non-finite bounds.
+        let bad = SafeArea { left: -0.5, top: 0.8, right: 1.5, bottom: 0.2 }.clamped();
+        assert!(bad.is_valid());
+        assert_eq!((bad.left, bad.right), (0.0, 1.0));
+        assert!((bad.bottom - bad.top - MIN_SAFE_SPAN).abs() < 1e-12);
+        let nan = SafeArea { left: f64::NAN, top: f64::INFINITY, right: 0.9, bottom: 0.9 }.clamped();
+        assert!(nan.is_valid());
+
+        // Edge setters respect [0, 1] and MIN_SAFE_SPAN without collapsing.
+        let mut a = def;
+        a.set_left(0.95);
+        assert!((a.left - (0.90 - MIN_SAFE_SPAN)).abs() < 1e-12);
+        a.set_right(0.10);
+        assert!((a.right - (a.left + MIN_SAFE_SPAN)).abs() < 1e-12);
+        a.set_top(0.99);
+        assert!((a.top - (0.90 - MIN_SAFE_SPAN)).abs() < 1e-12);
+        a.set_bottom(0.0);
+        assert!((a.bottom - (a.top + MIN_SAFE_SPAN)).abs() < 1e-12);
+        let prev = a;
+        a.set_left(f64::NAN);
+        assert_eq!(a, prev);
+
+        // File round-trip and validation errors.
+        let dir = std::env::temp_dir().join(format!("tc-projector-area-{}", std::process::id()));
+        let path = dir.join("projector-area.txt");
+        let benq = SafeArea { left: 209.0 / 1280.0, top: 94.0 / 800.0, right: 1165.0 / 1280.0, bottom: 747.0 / 800.0 };
+        write_area(&path, benq).unwrap();
+        let loaded = read_area(&path).unwrap();
+        assert!((loaded.left - benq.left).abs() < 1e-5 && (loaded.top - benq.top).abs() < 1e-5);
+        assert!((loaded.right - benq.right).abs() < 1e-5 && (loaded.bottom - benq.bottom).abs() < 1e-5);
+        assert_eq!(loaded.to_pixels((1280, 800)), (209.0, 94.0, 1165.0, 747.0));
+        assert!(!dir.join("projector-area.txt.tmp").exists());
+
+        for bad_text in [
+            "left 0.1\ntop 0.1\nright 0.9\n",
+            "left 0.5\ntop 0.1\nright 0.4\nbottom 0.9\n",
+            "left nan\ntop 0.1\nright 0.9\nbottom 0.9\n",
+            "left 0.1\ntop 0.1\nright 0.9\nbottom 0.9\nextra 1.0\n",
+            "left 0.1\nleft 0.2\ntop 0.1\nright 0.9\nbottom 0.9\n",
+        ] {
+            assert!(parse_area(bad_text).is_err(), "{bad_text:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn crosshair_in_stays_inside_safe_area_and_matches_full() {
+        for win in [(1280, 800), (1024, 768)] {
+            for i in 0..2 * GRID.0 * GRID.1 {
+                assert_eq!(crosshair_in(i, GRID, win, SafeArea::full()), crosshair(i, GRID, win), "{win:?} point {i}");
+            }
+            for area in [
+                SafeArea::default(),
+                SafeArea { left: 209.0 / 1280.0, top: 94.0 / 800.0, right: 1165.0 / 1280.0, bottom: 747.0 / 800.0 },
+                SafeArea { left: 0.2, top: 0.25, right: 0.75, bottom: 0.8 },
+            ] {
+                let (x0, y0_top, x1, y1_top) = area.to_pixels(win);
+                for i in 0..GRID.0 * GRID.1 {
+                    let p = crosshair_in(i, GRID, win, area);
+                    let y_top = f64::from(win.1) - p[1];
+                    assert!(p[0] > x0 && p[0] < x1, "{win:?} {area:?} pt {i}: x={} not in ({x0}, {x1})", p[0]);
+                    assert!(y_top > y0_top && y_top < y1_top, "{win:?} {area:?} pt {i}: y_top={y_top} not in ({y0_top}, {y1_top})");
+                    assert_eq!(crosshair_in(i + GRID.0 * GRID.1, GRID, win, area), p);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn solve_is_accurate_with_inset_tie_points() {
+        let win = (1280, 800);
+        let area = SafeArea { left: 209.0 / 1280.0, top: 94.0 / 800.0, right: 1165.0 / 1280.0, bottom: 747.0 / 800.0 };
+        let (f, u0, v0) = (1050.0, 640.0, 400.0);
+        let (a, g) = (0.07f64, 0.025f64);
+        let rx = [[1.0, 0.0, 0.0], [0.0, a.cos(), -a.sin()], [0.0, a.sin(), a.cos()]];
+        let rz = [[g.cos(), -g.sin(), 0.0], [g.sin(), g.cos(), 0.0], [0.0, 0.0, 1.0]];
+        let r: [Vec3; 3] = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| rz[i][k] * rx[k][j]).sum()));
+        let c = [5.0, -3.0, 2.0];
+        let h = [add(scale(r[0], f), scale(r[2], -u0)), add(scale(r[1], f), scale(r[2], -v0)), scale(r[2], -1.0)]
+            .map(|row| [row[0], row[1], row[2], -dot(row, c)]);
+        let pts: Vec<TiePoint> = (0..2 * GRID.0 * GRID.1)
+            .map(|i| {
+                let p = crosshair_in(i, GRID, win, area);
+                let z = if i < GRID.0 * GRID.1 { -100.0 } else { -80.0 };
+                let eq: [[f64; 4]; 2] = [0, 1].map(|k| std::array::from_fn(|j| h[k][j] - p[k] * h[2][j]));
+                let b = eq.map(|row| -(row[2] * z + row[3]));
+                let det = eq[0][0] * eq[1][1] - eq[0][1] * eq[1][0];
+                TiePoint { projector: p, camera: [(b[0] * eq[1][1] - eq[0][1] * b[1]) / det, (eq[0][0] * b[1] - b[0] * eq[1][0]) / det, z] }
+            })
+            .collect();
+        let cal = solve(&pts, win).unwrap();
+        assert!(cal.rms < 0.01, "inset RMS {}", cal.rms);
+        let between = [8.0, -4.0, -90.0];
+        let want = true_pixel(&h, between);
+        let got = project(&cal.matrix, win, between);
+        assert!((got[0] - want[0]).hypot(got[1] - want[1]) < 0.01);
     }
 }

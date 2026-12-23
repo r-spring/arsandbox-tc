@@ -165,8 +165,8 @@ pub(crate) fn ortho(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64) -> Mat4 {
     m
 }
 
-const MARKER_VS: &str = "uniform mat4 pmv;\nin vec4 position;\nvoid main(){gl_Position=pmv*position;}\n";
-const MARKER_FS: &str = "out vec4 fragColor;\nvoid main(){fragColor=vec4(0.0,0.0,1.0,0.333);}\n";
+const MARKER_VS: &str = "uniform mat4 pmv;\nuniform vec4 boxClipPlanes[4];\nin vec4 position;\nout vec4 boxClipDist;\nvoid main(){boxClipDist=vec4(dot(boxClipPlanes[0],position),dot(boxClipPlanes[1],position),dot(boxClipPlanes[2],position),dot(boxClipPlanes[3],position));gl_Position=pmv*position;}\n";
+const MARKER_FS: &str = "in vec4 boxClipDist;\nout vec4 fragColor;\nvoid main(){if(any(lessThan(boxClipDist,vec4(-1.0e-4))))discard;fragColor=vec4(0.0,0.0,1.0,0.333);}\n";
 
 /// The box edge. `CppWalls` runs no boundary pass, as the C++ program does with edge walls: the edge cells' clamped
 /// copies are then an open boundary and water crosses the edge at the edge cell's momentum (+3.0% of the water in
@@ -531,6 +531,11 @@ impl Water {
         let add_locs = AddLocs { step_size: loc(gl, &add, "stepSize") };
 
         let marker = Program::new(gl, "PointerMarker", &[gl::GLSL_VERSION, MARKER_VS], &[gl::GLSL_VERSION, MARKER_FS])?;
+        let clip_planes = crate::terrain::box_edge_planes(layout);
+        marker.bind(gl);
+        if let Some(l) = loc(gl, &marker, "boxClipPlanes") {
+            unsafe { gl.uniform_4_f32_slice(Some(&l), clip_planes.as_flattened()) };
+        }
         let marker_locs = MarkerLocs { pmv: loc(gl, &marker, "pmv") };
 
         let programs = Programs {
