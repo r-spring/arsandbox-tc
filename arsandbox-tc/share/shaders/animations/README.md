@@ -3,8 +3,8 @@
 Each `.fs` file here is one animation for the sandbox's animation layers. Pick them in the look editor (key E) or
 name them in a world file (`[[layer]]`, `animation = "OrbitTrap"`).
 
-The animations here began as the AR Sandbox fork's toys, https://github.com/r-spring/arsandbox
-(`share/Shaders/Shadertoys/`), and were rewritten for AR Sandbox TC to move more like living things: they follow the
+The animations here began as toys we added (`share/Shaders/Shadertoys/`) to the C++ AR Sandbox by Dr. Oliver Kreylos,
+https://github.com/vrui-vr/arsandbox, and were rewritten for AR Sandbox TC to move more like living things: they follow the
 sand's slopes and contours and react to water. Like the rest of AR Sandbox TC they are under the GNU General Public
 License, version 2 or later.
 

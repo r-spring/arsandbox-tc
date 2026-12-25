@@ -1,8 +1,8 @@
 // AR Sandbox TC: animation layers over the sand. Each layer is a Shadertoy-style fragment shader (`mainImage`), as
 // the fork's ShadertoyAdapter runs them, drawn into one slice of a texture array that covers the box; the surface
 // shader then blends the slices over the sand colours (SurfaceAddLayers.fs).
-// Copyright (C) 2026 the AR Sandbox TC authors. After ShadertoyAdapter.cpp and SurfaceAddShadertoy.fs of the fork
-// https://github.com/r-spring/arsandbox (GPL 2 or later).
+// Copyright (C) 2026 the AR Sandbox TC authors. After ShadertoyAdapter.cpp and SurfaceAddShadertoy.fs, our C++
+// additions to the AR Sandbox by Dr. Oliver Kreylos, https://github.com/vrui-vr/arsandbox (GPL 2 or later).
 //
 // This program is free software; you can redistribute it and/or modify it under the terms of the GNU General
 // Public License as published by the Free Software Foundation; either version 2 of the License, or (at your

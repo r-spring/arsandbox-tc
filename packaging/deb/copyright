@@ -7,8 +7,8 @@ Comment:
  (SARndbox) by Oliver Kreylos, UC Davis W.M. Keck Center for Active
  Visualization in the Earth Sciences (KeckCAVES), with support from the
  National Science Foundation. Parts of it are ported from his AR Sandbox,
- his Kinect 3D Video Capture Project and his Vrui toolkit, through the
- fork https://github.com/r-spring/arsandbox.
+ his Kinect 3D Video Capture Project and his Vrui toolkit, by way of our
+ earlier C++ fork of https://github.com/vrui-vr/arsandbox.
  .
  Please use and credit the original AR Sandbox:
   Upstream source: https://github.com/vrui-vr/arsandbox

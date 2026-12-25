@@ -79,4 +79,4 @@ AR Sandbox TC is a full open-source Rust rewrite of the **Augmented Reality Sand
 - **GitHub repository:** <https://github.com/r-spring/arsandbox-tc>
 - **Original SARndbox (AR Sandbox):** <https://github.com/vrui-vr/arsandbox> (project page: <https://web.cs.ucdavis.edu/~okreylos/ResDev/SARndbox/> / <https://arsandbox.ucdavis.edu>)
 - **Vrui VR Toolkit:** <https://github.com/vrui-vr/vrui> (project page: <https://web.cs.ucdavis.edu/~okreylos/ResDev/Vrui/> — formerly [KeckCAVES/Vrui](https://github.com/KeckCAVES/Vrui))
-- C++ fork heritage: `r-spring/arsandbox`
+- **Credit:** the Augmented Reality Sandbox is the work of Dr. Oliver Kreylos (UC Davis). AR Sandbox TC is a Rust rewrite of his C++ program, <https://github.com/vrui-vr/arsandbox>.

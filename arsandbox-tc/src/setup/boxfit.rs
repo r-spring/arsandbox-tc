@@ -1,7 +1,7 @@
 // AR Sandbox TC: the box set-up's mathematics, without its screen (part 5, set-up, step 2: the box).
 // Copyright (C) 2026 the AR Sandbox TC authors. Port of the mathematics of bin/arsandbox-calibrate and of the
-// averaging in CaptureDepth.cpp, from the fork https://github.com/r-spring/arsandbox (GPL 2 or later), kept
-// arithmetic for arithmetic so its numbers match the Python tool's.
+// averaging in CaptureDepth.cpp, from our C++ fork of the AR Sandbox by Dr. Oliver Kreylos,
+// https://github.com/vrui-vr/arsandbox (GPL 2 or later), kept arithmetic for arithmetic so its numbers match the Python tool's.
 //
 // This program is free software; you can redistribute it and/or modify it under the terms of the GNU General
 // Public License as published by the Free Software Foundation; either version 2 of the License, or (at your

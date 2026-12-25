@@ -1,7 +1,7 @@
 // AR Sandbox TC: the set-up screens (part 5, set-up): which screen is the projector, the box, the projector.
-// Copyright (C) 2026 the AR Sandbox TC authors. The box screens follow bin/arsandbox-calibrate of the fork
-// https://github.com/r-spring/arsandbox, the projector screens CalibrateProjector.cpp of the AR Sandbox (Oliver
-// Kreylos); both GPL 2 or later.
+// Copyright (C) 2026 the AR Sandbox TC authors. The box screens follow bin/arsandbox-calibrate of our C++
+// fork, the projector screens CalibrateProjector.cpp of the AR Sandbox by Dr. Oliver Kreylos,
+// https://github.com/vrui-vr/arsandbox; both GPL 2 or later.
 //
 // This program is free software; you can redistribute it and/or modify it under the terms of the GNU General
 // Public License as published by the Free Software Foundation; either version 2 of the License, or (at your

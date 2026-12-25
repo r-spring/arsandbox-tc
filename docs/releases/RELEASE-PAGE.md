@@ -16,7 +16,7 @@ First and foremost: **all credit for the vision, science, and magic of the Augme
 
 - **Original AR Sandbox (SARndbox):** <https://github.com/vrui-vr/arsandbox> (project page: <https://web.cs.ucdavis.edu/~okreylos/ResDev/SARndbox/> / <https://arsandbox.ucdavis.edu>)
 - **Vrui VR Development Toolkit:** <https://github.com/vrui-vr/vrui> (project page: <https://web.cs.ucdavis.edu/~okreylos/ResDev/Vrui/> — formerly hosted under [KeckCAVES/Vrui](https://github.com/KeckCAVES/Vrui))
-- **C++ fork heritage:** AR Sandbox TC grew out of and replaces the C++ fork `r-spring/arsandbox` (SARndbox 5.1 with additional worlds, visual effects, and exhibit tooling).
+- **Heritage:** AR Sandbox TC grew out of our earlier C++ fork of Dr. Kreylos's SARndbox 5.1, which added worlds, visual effects and exhibit tooling, and replaces it.
 
 **AR Sandbox TC** (*"total conversion"*) is a completely open-source rewrite in **Rust** (`GPL-2.0-or-later` source, `GPL-3.0` distributed binaries) that faithfully preserves the physics, rendering, and calibration file formats of Dr. Kreylos's original sandbox while bringing it to **both Linux and Windows 10/11 from a single codebase**, dropping the Linux-only Vrui/Kinect dependencies, and adding a suite of creative worlds, live visual editing, organic GPU animation layers, interactive sculpting, built-in setup wizards, and cross-platform tooling.
 
@@ -249,6 +249,5 @@ Step-by-step instructions for non-technical users (including the one-time Window
 
 - **Original Augmented Reality Sandbox (SARndbox):** Dr. Oliver Kreylos, UC Davis — <https://github.com/vrui-vr/arsandbox> · <https://web.cs.ucdavis.edu/~okreylos/ResDev/SARndbox/>
 - **Vrui VR Development Toolkit:** Dr. Oliver Kreylos, UC Davis — <https://github.com/vrui-vr/vrui> · <https://web.cs.ucdavis.edu/~okreylos/ResDev/Vrui/>
-- **C++ fork heritage:** `r-spring/arsandbox`
 - **AR Sandbox TC:** Rust source code is licensed under the **GNU General Public License v2.0 or later** ([COPYING](../../COPYING)). Distributed release binaries are licensed under **GPL v3.0** (`packaging/windows/GPL-3.txt`) to satisfy Apache-2.0-only Rust dependencies; third-party notices are included in `packaging/THIRD-PARTY.txt`.
 - Windows installer built with [Inno Setup](https://jrsoftware.org/isinfo.php) by Jordan Russell and Martijn Laan.

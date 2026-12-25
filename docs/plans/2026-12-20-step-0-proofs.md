@@ -11,7 +11,7 @@ GitHub Actions. C is a branch of the C++ fork with a fixed time step, a frame-nu
 commands, run headless in the packaging containers. Each proof ends in a written result file.
 
 **Tech Stack:** Rust stable; `libusb1-sys` 0.7 (raw libusb calls); `winit` 0.30, `glutin` 0.32, `glutin-winit`,
-`glow` 0.18; GitHub Actions (`ubuntu-24.04`, `windows-latest`); C++ fork https://github.com/r-spring/arsandbox at `main` (5.1.304), Docker, Xvfb.
+`glow` 0.18; GitHub Actions (`ubuntu-24.04`, `windows-latest`); our C++ fork of Dr. Oliver Kreylos's https://github.com/vrui-vr/arsandbox at `main` (5.1.304), Docker, Xvfb.
 
 **Spec:** [`docs/scopes/README.md`](../scopes/README.md) and [`docs/scopes/01-camera.md`](../scopes/01-camera.md),
 [`03-terrain.md`](../scopes/03-terrain.md), [`08-verification.md`](../scopes/08-verification.md) in this repository.
@@ -19,8 +19,8 @@ commands, run headless in the packaging containers. Each proof ends in a written
 ## Global Constraints
 
 - Proofs A and B are throwaway. Only `unpack.rs` and `assemble.rs` (Task 2) are written to be kept.
-- Camera code is a port of `Kinect/Camera.cpp` from `dist/sources/kinect-5.1-fe8d8e0.tar.gz` in the fork,
-  https://github.com/r-spring/arsandbox (GPL 2 or later). Every
+- Camera code is a port of `Kinect/Camera.cpp` from `dist/sources/kinect-5.1-fe8d8e0.tar.gz` in the fork
+  (Dr. Oliver Kreylos's Kinect package, GPL 2 or later). Every
   new source file carries a GPL "version 2 or later" header naming that origin.
 - USB through `libusb1-sys` raw calls only; not `rusb`'s safe layer, not `nusb`. libusb must be 1.0.26 or newer.
 - Depth is 640 by 480, 11 bits per pixel, packed; raw frame size `(640*480*11+7)/8` = 422,400 bytes; 2047 means
@@ -68,7 +68,7 @@ proofs/gl-check/src/checks.rs   one function per check
 .github/workflows/ci.yml        build and test on both systems, upload the two programs
 ```
 
-In the fork (https://github.com/r-spring/arsandbox, checked out in `<checkout of the fork>`, branch `tc-reference` from `main`):
+In our C++ fork of https://github.com/vrui-vr/arsandbox (checked out in `<checkout of the fork>`, branch `tc-reference` from `main`):
 
 ```
 Sandbox.cpp, Sandbox.h          -fixedStep, -script, -exitAfter, dump commands, driver log

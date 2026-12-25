@@ -1,8 +1,8 @@
 /***********************************************************************
 SurfaceAddLayers - Shader fragment that blends the animation layers over
 the sand colour: up to 8 layers, each with its own opacity, blend mode
-and band of heights. AR Sandbox TC, after SurfaceAddShadertoy.fs of the
-AR Sandbox fork https://github.com/r-spring/arsandbox.
+and band of heights. AR Sandbox TC, after SurfaceAddShadertoy.fs, our C++
+addition to Dr. Oliver Kreylos's AR Sandbox, https://github.com/vrui-vr/arsandbox.
 Copyright (c) 2026 Oliver Kreylos / AR-Sandbox contributors
 Copyright (c) 2026 the AR Sandbox TC authors
 Distributed under the GNU General Public License v2 or later, as part of

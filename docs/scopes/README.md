@@ -2,7 +2,7 @@
 
 TC means total conversion. AR Sandbox TC is a new program, written in Rust, that does what the AR Sandbox does today
 and runs on Windows and on Linux from one code base. It replaces the C++ program (Kreylos's SARndbox 5.1 plus the
-additions of the fork https://github.com/r-spring/arsandbox) together with the two Linux-only libraries under it: Vrui and Kreylos's Kinect package.
+additions of our C++ fork; the original is https://github.com/vrui-vr/arsandbox) together with the two Linux-only libraries under it: Vrui and Kreylos's Kinect package.
 
 This folder holds the scope: this overview and one file per part. A scope says what a part must do, what it leaves
 out, how we know it is done, and what is still open. It is not yet a build plan; each part gets one after the owner
@@ -10,7 +10,7 @@ approves its scope.
 
 File names in these scopes that are not in this folder (source files such as `Sandbox.cpp:1060`, and paths under
 `docs/rewrite/`, `docs/packaging/`, `etc/`, `bin/`, `share/`, `packaging/`, `tools/`, `tests/` and `dist/sources/`)
-are files of the C++ fork, https://github.com/r-spring/arsandbox. `01-inventory.md`, `02-windows-landscape.md`,
+are files of our C++ fork of https://github.com/vrui-vr/arsandbox. `01-inventory.md`, `02-windows-landscape.md`,
 `03-review.md` and the "December plan" (`WINDOWS-REWRITE-PLAN.md`) are in the fork's `docs/rewrite/`.
 
 Status: scopes 1 to 8 approved by the owner on 2026-12-20; their code is on the branch, G1 passed on Linux, G2 to G4
