@@ -77,8 +77,6 @@ fn every_command_gets_its_answer() {
         ("waterAttenuation 0.01", "ok"),
         ("rainStrength 0.5", "ok"),
         ("evaporationRate 0", "ok"),
-        ("snowLine 20", "ok"),
-        ("snowMelt 0.1", "ok"),
         ("addWater 0.5", "ok"),
         ("addWaterGentle -0.5", "ok"),
         ("waterClear", "ok"),

@@ -14,7 +14,7 @@ option) any later version.
 
 /* PASS_MODE:
    0 = eco_flux      (Update staggered East/North face discharges qx, qy)
-   1 = eco_depth     (Continuity height update + optional precip/snow)
+   1 = eco_depth     (Continuity height update + optional precip)
    2 = eco_max_depth (8x8 reduction of max water depth for simple CFL)
 */
 #ifndef PASS_MODE
@@ -26,9 +26,6 @@ option) any later version.
 #endif
 #ifndef FUSED_UPDATE
 #define FUSED_UPDATE 0
-#endif
-#ifndef HAS_SNOW
-#define HAS_SNOW 0
 #endif
 #ifndef USE_WATER_TEX
 #define USE_WATER_TEX 0
@@ -132,12 +129,6 @@ uniform sampler2DRect bathymetrySampler;
 uniform sampler2DRect surfaceSampler;
 uniform sampler2DRect momentumSampler;
 #if FUSED_UPDATE
-#if HAS_SNOW
-uniform sampler2DRect snowSampler;
-uniform float snowLine;
-uniform float snowMelt;
-layout(location=1) out float outSnow;
-#endif
 #if USE_WATER_TEX
 uniform sampler2DRect waterSampler;
 #else
@@ -156,9 +147,6 @@ void main()
 	if (p.x == 0 || p.y == 0 || p.x == qMax.x || p.y == qMax.y)
 		{
 		outSurface = bC;
-#if FUSED_UPDATE && HAS_SNOW
-		outSnow = 0.0;
-#endif
 		return;
 		}
 #endif
@@ -180,23 +168,7 @@ void main()
 #else
 	float precip = constantPrecip;
 #endif
-	float dWater = precip;
-#if HAS_SNOW
-	float s = texelFetch(snowSampler, p).r;
-	float dSnow = precip * 4.0;
-	if (precip > 0.0)
-		{
-		float waterSnowFactor = smoothstep(snowLine - 0.25, snowLine + 0.25, bC);
-		dWater = dWater * (1.0 - waterSnowFactor);
-		dSnow = dSnow * waterSnowFactor;
-		}
-	float snowMeltAmount = min(snowMelt, s);
-	dSnow = dSnow - snowMeltAmount;
-	dWater = dWater + snowMeltAmount * 0.25;
-	s = max(s + dSnow, 0.0);
-	outSnow = s;
-#endif
-	hNew = max(hNew + dWater, 0.0);
+	hNew = max(hNew + precip, 0.0);
 #endif
 
 	outSurface = bC + hNew;

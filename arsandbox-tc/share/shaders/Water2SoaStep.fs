@@ -1,9 +1,9 @@
 /***********************************************************************
 Water2SoaStep - Structure-of-Arrays (R32F surface + RG32F momentum)
 Kurganov-Petrova RK2 shallow-water fragment shader (OpenGL 3.3 Core).
-Eliminates the unused RGBA32F alpha channel (-25% traffic), drops snow
-MRT when snow is inactive, reads local rain rate once per frame, and
-outputs CFL step size into a 4-byte R32F target on step 0.
+Eliminates the unused RGBA32F alpha channel (-25% traffic), reads
+local rain rate once per frame, and outputs CFL step size into a 4-byte
+R32F target on step 0.
 Copyright (C) 2026 the AR Sandbox TC authors. Based on
 Water2SlopeAndFluxAndDerivativeShader.fs by Oliver Kreylos (GPL 2+).
 
@@ -18,7 +18,7 @@ option) any later version.
 /* STEP_MODE:
    0 = derivative + CFL (outputs: loc0 derivW R32F, loc1 derivM RG32F, loc2 dt R32F)
    1 = fused derivative + Euler (outputs: loc0 newW R32F, loc1 newM RG32F)
-   2 = fused derivative + RK2 + edge boundary (+ optional precip/snow)
+   2 = fused derivative + RK2 + edge boundary (+ optional precip)
    3 = standalone Euler from derivW/derivM (outputs: loc0 newW, loc1 newM)
    4 = bathymetry update (outputs: loc0 newW R32F only)
    5 = init dry surface (outputs: loc0 bCenter R32F, loc1 vec2(0) RG32F)
@@ -32,9 +32,6 @@ option) any later version.
 #endif
 #ifndef FUSED_UPDATE
 #define FUSED_UPDATE 0
-#endif
-#ifndef HAS_SNOW
-#define HAS_SNOW 0
 #endif
 #ifndef USE_WATER_TEX
 #define USE_WATER_TEX 0
@@ -135,11 +132,6 @@ uniform float attenuation;
 uniform sampler2DRect surfaceOrigSampler;
 uniform sampler2DRect momentumOrigSampler;
 #if FUSED_UPDATE
-#if HAS_SNOW
-uniform sampler2DRect snowSampler;
-uniform float snowLine;
-uniform float snowMelt;
-#endif
 #if USE_WATER_TEX
 uniform sampler2DRect waterSampler;
 #else
@@ -152,8 +144,6 @@ layout(location=0) out float outSurface;
 layout(location=1) out vec2 outMomentum;
 #if STEP_MODE == 0
 layout(location=2) out float outCfl;
-#elif STEP_MODE == 2 && FUSED_UPDATE && HAS_SNOW
-layout(location=2) out float outSnow;
 #endif
 
 vec3 fetchQ(ivec2 c)
@@ -389,40 +379,19 @@ void main()
 #else
 	float precip=constantPrecip;
 #endif
-	float dWater=precip;
-#if HAS_SNOW
-	float s=texelFetch(snowSampler,p).r;
-	float dSnow=precip*4.0;
-	if(precip>0.0)
+	if(precip>=0.0)
 		{
-		float waterSnowFactor=smoothstep(snowLine-0.25,snowLine+0.25,bCenter);
-		dWater=dWater*(1.0-waterSnowFactor);
-		dSnow=dSnow*waterSnowFactor;
-		}
-	float snowMeltAmount=min(snowMelt,s);
-	dSnow=dSnow-snowMeltAmount;
-	dWater=dWater+snowMeltAmount*0.25;
-	s=max(s+dSnow,0.0);
-#endif
-	if(dWater>=0.0)
-		{
-		newQ.x=(hOld+dWater)+bCenter;
+		newQ.x=(hOld+precip)+bCenter;
 		}
 	else
 		{
-		float hNew=max(hOld+dWater,0.0);
+		float hNew=max(hOld+precip,0.0);
 		newQ.x=hNew+bCenter;
 		newQ.yz=hOld>0.0?newQ.yz*(hNew/hOld):vec2(0.0,0.0);
 		}
+#endif
 	outSurface=newQ.x;
 	outMomentum=newQ.yz;
-#if HAS_SNOW
-	outSnow=s;
-#endif
-#else
-	outSurface=newQ.x;
-	outMomentum=newQ.yz;
-#endif
 #endif
 	}
 #endif

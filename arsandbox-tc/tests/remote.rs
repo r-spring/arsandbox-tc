@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn synthetic_terrain(w: usize, h: usize, water_bump: f32, water_level_base: f32) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+fn synthetic_terrain(w: usize, h: usize, water_bump: f32, water_level_base: f32) -> (Vec<f32>, Vec<f32>) {
     let (bw, bh) = (w - 1, h - 1);
     let mut bathy = Vec::with_capacity(bw * bh);
     for y in 0..bh {
@@ -42,8 +42,7 @@ fn synthetic_terrain(w: usize, h: usize, water_bump: f32, water_level_base: f32)
             water.push(water_level_base + ripple);
         }
     }
-    let snow = vec![0.0f32; w * h];
-    (bathy, water, snow)
+    (bathy, water)
 }
 
 #[test]
@@ -152,15 +151,13 @@ fn grid_interpolation_and_ray_intersection_match_surface() {
 fn codec_round_trips_losslessly_and_compresses_well() {
     let (gw, gh) = (640, 480);
     let range = QuantRange::with_margin(-10.0, 25.0);
-    let (bathy, water0, snow0) = synthetic_terrain(gw, gh, 0.0, -2.0);
-    let (_, water1, _) = synthetic_terrain(gw, gh, 0.25, -1.9);
+    let (bathy, water0) = synthetic_terrain(gw, gh, 0.0, -2.0);
+    let (_, water1) = synthetic_terrain(gw, gh, 0.25, -1.9);
 
     let mut q0 = QuantizedFrame::new((gw, gh), range);
     q0.has_water = true;
-    q0.has_snow = false;
     codec::quantize_grid(&bathy, &mut q0.bathymetry, range);
     codec::quantize_grid(&water0, &mut q0.water_level, range);
-    codec::quantize_grid(&snow0, &mut q0.snow_height, range);
 
     let mut scratch = EncoderScratch::default();
     let kf_bytes = codec::encode_keyframe(1, 100, &q0, &mut scratch).unwrap();
@@ -174,7 +171,7 @@ fn codec_round_trips_losslessly_and_compresses_well() {
     assert_eq!((info.seq, info.app_time_ms), (1, 100));
     assert_eq!(dec.bathymetry, q0.bathymetry);
     assert_eq!(dec.water_level, q0.water_level);
-    assert!(dec.has_water && !dec.has_snow);
+    assert!(dec.has_water);
 
     // Identical frame yields Ok(None).
     assert!(codec::encode_delta(2, 150, 1, &q0, &q0, &mut scratch).unwrap().is_none());
@@ -201,7 +198,7 @@ fn server_client_loopback_streams_keyframes_deltas_look_poses_and_range_expansio
     let grid_size = (64, 48);
     let cell_size = [1.5f32, 1.5f32];
     let quant = QuantRange::with_margin(-10.0, 20.0);
-    let server = RemoteServer::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), grid_size, cell_size, quant, 30.0, true, false).unwrap();
+    let server = RemoteServer::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), grid_size, cell_size, quant, 30.0, true).unwrap();
     let addr = server.addr().to_string();
 
     // HTTP client probing the port must be rejected immediately without crashing the server.
@@ -232,14 +229,12 @@ fn server_client_loopback_streams_keyframes_deltas_look_poses_and_range_expansio
     }
     assert!(server.has_clients(), "client 1 failed to connect");
 
-    let (mut bathy, water, snow) = synthetic_terrain(grid_size.0, grid_size.1, 0.1, -1.0);
+    let (mut bathy, water) = synthetic_terrain(grid_size.0, grid_size.1, 0.1, -1.0);
     server.submit_grids(RawGridUpdate {
         app_time_ms: 10,
         bathymetry: bathy.clone(),
         water_level: water.clone(),
-        snow_height: snow.clone(),
         has_water: true,
-        has_snow: false,
     });
 
     let wait_snap = |client: &RemoteClient, after: u64| -> (u64, std::sync::Arc<GridSnapshot>) {
@@ -255,7 +250,7 @@ fn server_client_loopback_streams_keyframes_deltas_look_poses_and_range_expansio
 
     let (v1, s1) = wait_snap(&c1, 0);
     assert_eq!(s1.grid_size, grid_size);
-    assert!(s1.has_water && !s1.has_snow);
+    assert!(s1.has_water);
     let max_err = s1.bathymetry.iter().zip(&bathy).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(max_err <= quant.step() * 1.1, "quant error too high: {max_err}");
 
@@ -263,14 +258,12 @@ fn server_client_loopback_streams_keyframes_deltas_look_poses_and_range_expansio
     assert_eq!(got_look, look);
 
     // Send a delta update (water rises).
-    let (_, water2, _) = synthetic_terrain(grid_size.0, grid_size.1, 0.4, 2.5);
+    let (_, water2) = synthetic_terrain(grid_size.0, grid_size.1, 0.4, 2.5);
     server.submit_grids(RawGridUpdate {
         app_time_ms: 50,
         bathymetry: bathy.clone(),
         water_level: water2.clone(),
-        snow_height: snow.clone(),
         has_water: true,
-        has_snow: false,
     });
     let (v2, s2) = wait_snap(&c1, v1);
     assert!(c1.stats().deltas >= 1, "expected delta frame, stats={:?}", c1.stats());
@@ -305,9 +298,7 @@ fn server_client_loopback_streams_keyframes_deltas_look_poses_and_range_expansio
         app_time_ms: 100,
         bathymetry: bathy.clone(),
         water_level: water2,
-        snow_height: snow,
         has_water: true,
-        has_snow: false,
     });
     let (_, s3) = wait_snap(&c1, v2);
     assert!((s3.bathymetry[100] - 65.0).abs() < 0.05, "expected dynamic range expansion, got {}", s3.bathymetry[100]);

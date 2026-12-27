@@ -285,7 +285,7 @@ pub struct EncoderScratch {
     planes: Vec<u8>,
 }
 
-/// Holds the three quantized grids (`bathymetry`, `water_level`, `snow_height`).
+/// Holds the quantized bathymetry and water surface grids.
 #[derive(Clone)]
 pub struct QuantizedFrame {
     pub grid_size: (usize, usize),
@@ -293,9 +293,7 @@ pub struct QuantizedFrame {
     pub quant: QuantRange,
     pub bathymetry: Vec<u16>,
     pub water_level: Vec<u16>,
-    pub snow_height: Vec<u16>,
     pub has_water: bool,
-    pub has_snow: bool,
 }
 
 impl QuantizedFrame {
@@ -307,24 +305,18 @@ impl QuantizedFrame {
             quant,
             bathymetry: vec![0; bathy_size.0 * bathy_size.1],
             water_level: vec![0; grid_size.0 * grid_size.1],
-            snow_height: vec![0; grid_size.0 * grid_size.1],
             has_water: false,
-            has_snow: false,
         }
     }
 
     pub fn raw_bytes_present(&self) -> usize {
-        self.bathymetry.len() * 2
-            + if self.has_water { self.water_level.len() * 2 } else { 0 }
-            + if self.has_snow { self.snow_height.len() * 2 } else { 0 }
+        self.bathymetry.len() * 2 + if self.has_water { self.water_level.len() * 2 } else { 0 }
     }
 }
 
 /// Encodes a full keyframe packet payload (`KEYFRAME_HDR_LEN` header + compressed or raw body).
 pub fn encode_keyframe(seq: u64, app_time_ms: u64, frame: &QuantizedFrame, scratch: &mut EncoderScratch) -> io::Result<Vec<u8>> {
-    let present_mask = GRID_BATHY
-        | if frame.has_water { GRID_WATER } else { 0 }
-        | if frame.has_snow { GRID_SNOW } else { 0 };
+    let present_mask = GRID_BATHY | if frame.has_water { GRID_WATER } else { 0 };
 
     // Build concatenated Paeth byte-planes across present grids and compress once for better ratio.
     let mut combined = Vec::with_capacity(frame.raw_bytes_present());
@@ -334,10 +326,6 @@ pub fn encode_keyframe(seq: u64, app_time_ms: u64, frame: &QuantizedFrame, scrat
     combined.extend_from_slice(&scratch.planes);
     if frame.has_water {
         encode_paeth_planes(gw, gh, &frame.water_level, &mut scratch.planes);
-        combined.extend_from_slice(&scratch.planes);
-    }
-    if frame.has_snow {
-        encode_paeth_planes(gw, gh, &frame.snow_height, &mut scratch.planes);
         combined.extend_from_slice(&scratch.planes);
     }
 
@@ -356,9 +344,6 @@ pub fn encode_keyframe(seq: u64, app_time_ms: u64, frame: &QuantizedFrame, scrat
         append_u16_raw(&frame.bathymetry, &mut out);
         if frame.has_water {
             append_u16_raw(&frame.water_level, &mut out);
-        }
-        if frame.has_snow {
-            append_u16_raw(&frame.snow_height, &mut out);
         }
     } else {
         out.extend_from_slice(&compressed);
@@ -396,8 +381,9 @@ pub fn decode_keyframe(bytes: &[u8], target: &mut QuantizedFrame) -> io::Result<
     let (gw, gh) = target.grid_size;
     let b_bytes = if present_mask & GRID_BATHY != 0 { bw * bh * 2 } else { 0 };
     let w_bytes = if present_mask & GRID_WATER != 0 { gw * gh * 2 } else { 0 };
-    let s_bytes = if present_mask & GRID_SNOW != 0 { gw * gh * 2 } else { 0 };
-    let expected = b_bytes + w_bytes + s_bytes;
+    // The retired plane is last in a v1 keyframe. Count its bytes without storing its values.
+    let legacy_bytes = if present_mask & GRID_SNOW != 0 { gw * gh * 2 } else { 0 };
+    let expected = b_bytes + w_bytes + legacy_bytes;
 
     match codec {
         CODEC_RAW => {
@@ -411,14 +397,8 @@ pub fn decode_keyframe(bytes: &[u8], target: &mut QuantizedFrame) -> io::Result<
             }
             if present_mask & GRID_WATER != 0 {
                 read_u16_raw(&body[off..off + w_bytes], &mut target.water_level)?;
-                off += w_bytes;
             } else {
                 target.water_level.fill(0);
-            }
-            if present_mask & GRID_SNOW != 0 {
-                read_u16_raw(&body[off..off + s_bytes], &mut target.snow_height)?;
-            } else {
-                target.snow_height.fill(0);
             }
         }
         CODEC_PAETH_DEFLATE => {
@@ -433,14 +413,8 @@ pub fn decode_keyframe(bytes: &[u8], target: &mut QuantizedFrame) -> io::Result<
             }
             if present_mask & GRID_WATER != 0 {
                 decode_paeth_planes(gw, gh, &planes[off..off + w_bytes], &mut target.water_level)?;
-                off += w_bytes;
             } else {
                 target.water_level.fill(0);
-            }
-            if present_mask & GRID_SNOW != 0 {
-                decode_paeth_planes(gw, gh, &planes[off..off + s_bytes], &mut target.snow_height)?;
-            } else {
-                target.snow_height.fill(0);
             }
         }
         other => {
@@ -449,7 +423,6 @@ pub fn decode_keyframe(bytes: &[u8], target: &mut QuantizedFrame) -> io::Result<
     }
     target.quant = QuantRange { min: elev_min, max: elev_max };
     target.has_water = present_mask & GRID_WATER != 0;
-    target.has_snow = present_mask & GRID_SNOW != 0;
     Ok(DecodedKeyframeInfo { seq, app_time_ms, quant: target.quant, present_mask })
 }
 
@@ -479,20 +452,13 @@ pub fn encode_delta(
         combined.extend_from_slice(&len.to_le_bytes());
         combined.extend_from_slice(&scratch.planes);
     }
-    if cur.has_snow && encode_delta_rows(gw, gh, &prev.snow_height, &cur.snow_height, &mut scratch.planes) {
-        changed_mask |= GRID_SNOW;
-        let len = scratch.planes.len() as u32;
-        combined.extend_from_slice(&len.to_le_bytes());
-        combined.extend_from_slice(&scratch.planes);
-    }
     if changed_mask == 0 {
         return Ok(None);
     }
 
     let compressed = deflate_fast(&combined)?;
     let raw_bytes = (if changed_mask & GRID_BATHY != 0 { cur.bathymetry.len() * 2 } else { 0 })
-        + (if changed_mask & GRID_WATER != 0 { cur.water_level.len() * 2 } else { 0 })
-        + (if changed_mask & GRID_SNOW != 0 { cur.snow_height.len() * 2 } else { 0 });
+        + (if changed_mask & GRID_WATER != 0 { cur.water_level.len() * 2 } else { 0 });
     let use_raw = compressed.len() >= raw_bytes;
     let codec = if use_raw { CODEC_RAW } else { CODEC_DELTA_DEFLATE };
 
@@ -508,9 +474,6 @@ pub fn encode_delta(
         }
         if changed_mask & GRID_WATER != 0 {
             append_u16_raw(&cur.water_level, &mut out);
-        }
-        if changed_mask & GRID_SNOW != 0 {
-            append_u16_raw(&cur.snow_height, &mut out);
         }
     } else {
         out.extend_from_slice(&compressed);
@@ -568,11 +531,7 @@ pub fn decode_delta(bytes: &[u8], target: &mut QuantizedFrame) -> io::Result<Dec
                 target.has_water = true;
             }
             if mask & GRID_SNOW != 0 {
-                let len = gw * gh * 2;
-                let slice = body.get(off..off + len).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Raw delta snow truncated."))?;
-                read_u16_raw(slice, &mut target.snow_height)?;
-                off += len;
-                target.has_snow = true;
+                off += gw * gh * 2;
             }
             if off != body.len() {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "Trailing bytes in raw delta frame."));
@@ -602,9 +561,7 @@ pub fn decode_delta(bytes: &[u8], target: &mut QuantizedFrame) -> io::Result<Dec
                 target.has_water = true;
             }
             if mask & GRID_SNOW != 0 {
-                let chunk = take_chunk(&planes, &mut off)?;
-                decode_delta_rows(gw, gh, chunk, &mut target.snow_height)?;
-                target.has_snow = true;
+                take_chunk(&planes, &mut off)?;
             }
             if off != planes.len() {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "Trailing bytes in delta planes."));
@@ -615,4 +572,68 @@ pub fn decode_delta(bytes: &[u8], target: &mut QuantizedFrame) -> io::Result<Dec
         }
     }
     Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_snow_packets_keep_terrain_and_water_decodable() {
+        let quant = QuantRange { min: -3.0, max: 6.0 };
+        let bathy = [300u16];
+        let water = [400u16, 500, 600, 700];
+        let new_water = [405u16, 505, 605, 705];
+        let legacy_snow = [10u16, 20, 30, 40];
+
+        for compressed in [false, true] {
+            let mut key = Vec::new();
+            key.extend_from_slice(&1u64.to_le_bytes());
+            key.extend_from_slice(&0u64.to_le_bytes());
+            key.push(GRID_BATHY | GRID_WATER | GRID_SNOW);
+            key.extend_from_slice(&quant.min.to_le_bytes());
+            key.extend_from_slice(&quant.max.to_le_bytes());
+            key.push(if compressed { CODEC_PAETH_DEFLATE } else { CODEC_RAW });
+
+            let mut delta = Vec::new();
+            delta.extend_from_slice(&2u64.to_le_bytes());
+            delta.extend_from_slice(&33u64.to_le_bytes());
+            delta.extend_from_slice(&1u64.to_le_bytes());
+            delta.push(GRID_WATER | GRID_SNOW);
+            delta.push(if compressed { CODEC_DELTA_DEFLATE } else { CODEC_RAW });
+
+            if compressed {
+                let mut plane = Vec::new();
+                let mut body = Vec::new();
+                for (width, height, values) in [(1, 1, &bathy[..]), (2, 2, &water[..]), (2, 2, &legacy_snow[..])] {
+                    encode_paeth_planes(width, height, values, &mut plane);
+                    body.extend_from_slice(&plane);
+                }
+                key.extend_from_slice(&deflate_fast(&body).unwrap());
+
+                body.clear();
+                for (previous, next) in [(&water, &new_water), (&legacy_snow, &[11, 21, 31, 41])] {
+                    assert!(encode_delta_rows(2, 2, previous, next, &mut plane));
+                    body.extend_from_slice(&(plane.len() as u32).to_le_bytes());
+                    body.extend_from_slice(&plane);
+                }
+                delta.extend_from_slice(&deflate_fast(&body).unwrap());
+            } else {
+                append_u16_raw(&bathy, &mut key);
+                append_u16_raw(&water, &mut key);
+                append_u16_raw(&legacy_snow, &mut key);
+                append_u16_raw(&new_water, &mut delta);
+                append_u16_raw(&[11, 21, 31, 41], &mut delta);
+            }
+
+            let mut target = QuantizedFrame::new((2, 2), quant);
+            assert_eq!(decode_keyframe(&key, &mut target).unwrap().seq, 1);
+            assert!(target.has_water);
+            assert_eq!(target.bathymetry, bathy);
+            assert_eq!(target.water_level, water);
+            assert_eq!(decode_delta(&delta, &mut target).unwrap().base_seq, 1);
+            assert_eq!(target.bathymetry, bathy);
+            assert_eq!(target.water_level, new_water);
+        }
+    }
 }

@@ -1,4 +1,4 @@
-// AR Sandbox TC: non-blocking GPU readback of bathymetry, water surface, and snow grids for remote streaming.
+// AR Sandbox TC: non-blocking GPU readback of bathymetry and water surface grids for remote streaming.
 // Copyright (C) 2026 the AR Sandbox TC authors. Based on RemoteServer.cpp and WaterTable2.cpp of the AR Sandbox
 // (Oliver Kreylos, GPL 2 or later).
 //
@@ -99,12 +99,10 @@ impl PboRing {
 pub struct CapturedGrids {
     pub bathymetry: Vec<f32>,
     pub water_level: Vec<f32>,
-    pub snow_height: Vec<f32>,
     pub has_water: bool,
-    pub has_snow: bool,
 }
 
-/// Manages GPU readback of `(bathymetry, waterLevel, snowHeight)` for `RemoteServer`, including a fallback
+/// Manages GPU readback of `(bathymetry, waterLevel)` for `RemoteServer`, including a fallback
 /// offscreen elevation target so streaming also works when water simulation is disabled (`waterSpeed <= 0`).
 pub struct AsyncReadback {
     grid_size: (usize, usize),
@@ -112,17 +110,14 @@ pub struct AsyncReadback {
     read_fb: glow::Framebuffer,
     bathy_pbo: PboRing,
     water_pbo: PboRing,
-    snow_pbo: PboRing,
     /// Fallback bathymetry render target used only when `water` is `None`.
     fallback_bathy: Option<(glow::Texture, Framebuffer, Mat4, f32)>,
     /// Last collected CPU arrays (reused so unchanged grids don't need re-reading).
     last_bathy: Vec<f32>,
     last_water: Vec<f32>,
-    last_snow: Vec<f32>,
     bathy_valid: bool,
     bathy_dirty: bool,
     water_ever_seen: bool,
-    snow_ever_seen: bool,
     initialized: bool,
 }
 
@@ -161,15 +156,6 @@ impl AsyncReadback {
                 return Err(e);
             }
         };
-        let snow_pbo = match PboRing::new(gl, grid_size.0 * grid_size.1) {
-            Ok(p) => p,
-            Err(e) => {
-                bathy_pbo.delete(gl);
-                water_pbo.delete(gl);
-                unsafe { gl.delete_framebuffer(read_fb) };
-                return Err(e);
-            }
-        };
         let fallback_bathy = if !with_water {
             let (_, pmv) = box_geometry(layout, grid_size, elevation)?;
             let floor = elevation.0 as f32;
@@ -186,15 +172,12 @@ impl AsyncReadback {
             read_fb,
             bathy_pbo,
             water_pbo,
-            snow_pbo,
             fallback_bathy,
             last_bathy: vec![elevation.0 as f32; bathy_size.0 * bathy_size.1],
             last_water: vec![elevation.0 as f32; grid_size.0 * grid_size.1],
-            last_snow: vec![0.0; grid_size.0 * grid_size.1],
             bathy_valid: false,
             bathy_dirty: true,
             water_ever_seen: false,
-            snow_ever_seen: false,
             initialized: false,
         })
     }
@@ -207,10 +190,10 @@ impl AsyncReadback {
     /// Captures the current grids. In live mode, collects the prior capture's PBOs (non-blocking) and kicks off
     /// the next async DMA transfer. In `sync` mode (`--fixed-step`), reads synchronously for frame-exact output.
     pub fn capture(&mut self, gl: &glow::Context, terrain: &Terrain, water: Option<&Water>, sync: bool) -> Option<CapturedGrids> {
-        let (bathy_tex, water_tex, snow_tex, has_water, has_snow) = match water {
+        let (bathy_tex, water_tex, has_water) = match water {
             Some(w) => {
-                let (bt, qt, st) = w.textures();
-                (bt, Some(qt), Some(st), w.has_water(), w.has_snow())
+                let (quantity, _, bathymetry) = w.grids();
+                (bathymetry, Some(quantity), w.has_water())
             }
             None => {
                 let (bt, fb, pmv, floor) = self.fallback_bathy.as_ref()?;
@@ -224,7 +207,7 @@ impl AsyncReadback {
                     terrain.draw_elevation(gl, pmv);
                     unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, None) };
                 }
-                (*bt, None, None, false, false)
+                (*bt, None, false)
             }
         };
 
@@ -243,19 +226,11 @@ impl AsyncReadback {
                     self.water_ever_seen = true;
                 }
             }
-            if has_snow {
-                if let Some(st) = snow_tex {
-                    PboRing::read_sync(gl, self.read_fb, st, gw, gh, &mut self.last_snow);
-                    self.snow_ever_seen = true;
-                }
-            }
             self.initialized = true;
             return Some(CapturedGrids {
                 bathymetry: self.last_bathy.clone(),
                 water_level: self.last_water.clone(),
-                snow_height: self.last_snow.clone(),
                 has_water: has_water && self.water_ever_seen,
-                has_snow: has_snow && self.snow_ever_seen,
             });
         }
 
@@ -268,10 +243,6 @@ impl AsyncReadback {
         if got_water {
             self.water_ever_seen = true;
         }
-        let got_snow = self.snow_pbo.collect_previous(gl, &mut self.last_snow);
-        if got_snow {
-            self.snow_ever_seen = true;
-        }
 
         if self.bathy_dirty || !self.bathy_valid {
             self.bathy_pbo.start_read(gl, self.read_fb, bathy_tex, bw, bh);
@@ -282,11 +253,6 @@ impl AsyncReadback {
                 self.water_pbo.start_read(gl, self.read_fb, wt, gw, gh);
             }
         }
-        if has_snow {
-            if let Some(st) = snow_tex {
-                self.snow_pbo.start_read(gl, self.read_fb, st, gw, gh);
-            }
-        }
 
         if !self.bathy_valid {
             return None;
@@ -294,16 +260,13 @@ impl AsyncReadback {
         Some(CapturedGrids {
             bathymetry: self.last_bathy.clone(),
             water_level: self.last_water.clone(),
-            snow_height: self.last_snow.clone(),
             has_water: has_water && self.water_ever_seen,
-            has_snow: has_snow && self.snow_ever_seen,
         })
     }
 
     pub fn delete(&self, gl: &glow::Context) {
         self.bathy_pbo.delete(gl);
         self.water_pbo.delete(gl);
-        self.snow_pbo.delete(gl);
         if let Some((tex, fb, _, _)) = &self.fallback_bathy {
             fb.delete(gl);
             unsafe { gl.delete_texture(*tex) };

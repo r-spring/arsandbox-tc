@@ -32,9 +32,6 @@ option) any later version.
 #ifndef FUSED_UPDATE
 #define FUSED_UPDATE 0
 #endif
-#ifndef HAS_SNOW
-#define HAS_SNOW 0
-#endif
 #ifndef USE_WATER_TEX
 #define USE_WATER_TEX 0
 #endif
@@ -47,11 +44,11 @@ layout(std430, binding = 0) buffer SimState {
 	float requested_step;   /* upper bound on step 0 (total or total/N) */
 	float attenuation;      /* pow(base_atten, step_size) */
 	float constant_precip;  /* (deposit + global) * step_size */
-	float snow_melt_step;   /* snow_melt * step_size */
-	uint any_wet;           /* 1 if any cell has water/momentum/snow after step */
+	uint any_wet;           /* 1 if any cell has water/momentum after step */
 	uint active_tiles;      /* count of active wet tiles (profiling) */
 	uint steps_taken;       /* sub-steps with step_size > 0 */
 	uint _pad0;
+	uint _pad1;
 } sim;
 
 #if PASS_MODE == 1
@@ -60,7 +57,6 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 uniform int isFirstStep;
 uniform float baseAttenuation;
 uniform float precipRate;
-uniform float snowMeltRate;
 uniform float maxStepLimit;
 
 void main()
@@ -70,7 +66,6 @@ void main()
 		sim.step_size = 0.0;
 		sim.attenuation = 1.0;
 		sim.constant_precip = 0.0;
-		sim.snow_melt_step = 0.0;
 		return;
 		}
 
@@ -91,7 +86,6 @@ void main()
 	sim.remaining_time = max(sim.remaining_time - dt, 0.0);
 	sim.attenuation = dt > 0.0 ? pow(baseAttenuation, dt) : 1.0;
 	sim.constant_precip = precipRate * dt;
-	sim.snow_melt_step = snowMeltRate * dt;
 	if (dt > 0.0)
 		{
 		sim.steps_taken += 1u;
@@ -265,13 +259,9 @@ uniform sampler2DRect momentumSampler;
 uniform sampler2DRect surfaceOrigSampler;
 uniform sampler2DRect momentumOrigSampler;
 #if FUSED_UPDATE
-#if HAS_SNOW
-uniform sampler2DRect snowSampler;
-uniform float snowLine;
-layout(r32f, binding = 2) writeonly uniform image2DRect outSnow;
-#endif
 #if USE_WATER_TEX
 uniform sampler2DRect waterSampler;
+uniform ivec4 rainTileBounds;
 #endif
 #endif
 #endif
@@ -458,8 +448,11 @@ void main()
 #elif PASS_MODE == 4
 	bool hasPrecip = false;
 #if FUSED_UPDATE
-#if USE_WATER_TEX || HAS_SNOW
-	hasPrecip = true;
+#if USE_WATER_TEX
+	ivec2 wg = ivec2(gl_WorkGroupID.xy);
+	bool inRain = (wg.x >= rainTileBounds.x && wg.x <= rainTileBounds.z &&
+	               wg.y >= rainTileBounds.y && wg.y <= rainTileBounds.w);
+	hasPrecip = (sim.constant_precip > 0.0) || inRain;
 #else
 	hasPrecip = (sim.constant_precip > 0.0);
 #endif
@@ -477,9 +470,6 @@ void main()
 			{
 			imageStore(outSurface, p, vec4(texelFetch(surfaceOrigSampler, p).r, 0.0, 0.0, 0.0));
 			imageStore(outMomentum, p, vec4(texelFetch(momentumOrigSampler, p).rg, 0.0, 0.0));
-#if FUSED_UPDATE && HAS_SNOW
-			imageStore(outSnow, p, vec4(texelFetch(snowSampler, p).r, 0.0, 0.0, 0.0));
-#endif
 			}
 		if (tid == 0u)
 			{
@@ -580,7 +570,6 @@ void main()
 			newQ = vec3(bCenter, 0.0, 0.0);
 #endif
 
-		float snowVal = 0.0;
 #if FUSED_UPDATE
 		float hOld = newQ.x - bCenter;
 #if USE_WATER_TEX
@@ -588,30 +577,13 @@ void main()
 #else
 		float precip = sim.constant_precip;
 #endif
-		float dWater = precip;
-#if HAS_SNOW
-		float s = texelFetch(snowSampler, p).r;
-		float dSnow = precip * 4.0;
-		if (precip > 0.0)
+		if (precip >= 0.0)
 			{
-			float waterSnowFactor = smoothstep(snowLine - 0.25, snowLine + 0.25, bCenter);
-			dWater = dWater * (1.0 - waterSnowFactor);
-			dSnow = dSnow * waterSnowFactor;
-			}
-		float snowMeltAmount = min(sim.snow_melt_step, s);
-		dSnow = dSnow - snowMeltAmount;
-		dWater = dWater + snowMeltAmount * 0.25;
-		s = max(s + dSnow, 0.0);
-		snowVal = s;
-		imageStore(outSnow, p, vec4(s, 0.0, 0.0, 0.0));
-#endif
-		if (dWater >= 0.0)
-			{
-			newQ.x = (hOld + dWater) + bCenter;
+			newQ.x = (hOld + precip) + bCenter;
 			}
 		else
 			{
-			float hNew = max(hOld + dWater, 0.0);
+			float hNew = max(hOld + precip, 0.0);
 			newQ.x = hNew + bCenter;
 			newQ.yz = hOld > 0.0 ? newQ.yz * (hNew / hOld) : vec2(0.0, 0.0);
 			}
@@ -620,7 +592,7 @@ void main()
 		imageStore(outMomentum, p, vec4(newQ.yz, 0.0, 0.0));
 
 		float depthOut = newQ.x - bCenter;
-		if (depthOut > 1.0e-5 || abs(newQ.y) + abs(newQ.z) > 1.0e-5 || snowVal > 1.0e-5)
+		if (depthOut > 1.0e-5 || abs(newQ.y) + abs(newQ.z) > 1.0e-5)
 			atomicOr(s_wet, 1u);
 #endif
 		}

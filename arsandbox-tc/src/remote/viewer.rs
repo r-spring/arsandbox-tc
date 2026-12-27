@@ -401,7 +401,6 @@ struct RemoteRenderer {
     bathy_prog: Program,
     water_opaque_prog: Program,
     water_trans_prog: Program,
-    snow_prog: Program,
     skirt_prog: Program,
     avatar_prog: Program,
     color_map_tex: glow::Texture,
@@ -409,7 +408,6 @@ struct RemoteRenderer {
     depth_size: (usize, usize),
     bathy_tex: Option<glow::Texture>,
     water_tex: Option<glow::Texture>,
-    snow_tex: Option<glow::Texture>,
     bathy_mesh: Option<gl::Mesh>,
     water_mesh: Option<gl::Mesh>,
     skirt_mesh: Mesh3D,
@@ -430,7 +428,6 @@ impl RemoteRenderer {
         let bathy_prog = load("RemoteBathymetry.vs", "RemoteBathymetry.fs", "RemoteBathymetry")?;
         let water_opaque_prog = load("RemoteWater.vs", "RemoteWaterOpaque.fs", "RemoteWaterOpaque")?;
         let water_trans_prog = load("RemoteWater.vs", "RemoteWaterTransparent.fs", "RemoteWaterTransparent")?;
-        let snow_prog = load("RemoteSnow.vs", "RemoteSnow.fs", "RemoteSnow")?;
         let skirt_prog = load("RemoteSkirt.vs", "RemoteSkirt.fs", "RemoteSkirt")?;
         let avatar_prog = load("RemoteAvatar.vs", "RemoteAvatar.fs", "RemoteAvatar")?;
 
@@ -447,9 +444,6 @@ impl RemoteRenderer {
         water_trans_prog.int(gl, "bathymetrySampler", 1);
         water_trans_prog.int(gl, "depthSampler", 2);
 
-        snow_prog.bind(gl);
-        snow_prog.int(gl, "snowSampler", 0);
-        snow_prog.int(gl, "bathymetrySampler", 1);
 
         let color_map_tex = unsafe {
             let t = gl.create_texture()?;
@@ -470,7 +464,6 @@ impl RemoteRenderer {
             bathy_prog,
             water_opaque_prog,
             water_trans_prog,
-            snow_prog,
             skirt_prog,
             avatar_prog,
             color_map_tex,
@@ -478,7 +471,6 @@ impl RemoteRenderer {
             depth_size: (1, 1),
             bathy_tex: None,
             water_tex: None,
-            snow_tex: None,
             bathy_mesh: None,
             water_mesh: None,
             skirt_mesh,
@@ -499,7 +491,6 @@ impl RemoteRenderer {
         let (bw, bh) = snap.bathy_size;
         self.bathy_tex = Some(gl::rect_texture(gl, glow::R32F, bw, bh, glow::RED, glow::FLOAT, None)?);
         self.water_tex = Some(gl::rect_texture(gl, glow::R32F, gw, gh, glow::RED, glow::FLOAT, None)?);
-        self.snow_tex = Some(gl::rect_texture(gl, glow::R32F, gw, gh, glow::RED, glow::FLOAT, None)?);
         self.bathy_mesh = Some(grid_mesh(gl, bw, bh)?);
         self.water_mesh = Some(grid_mesh(gl, gw, gh)?);
         self.grid_size = snap.grid_size;
@@ -521,8 +512,6 @@ impl RemoteRenderer {
             gl.tex_sub_image_2d(glow::TEXTURE_RECTANGLE, 0, 0, 0, bw as i32, bh as i32, glow::RED, glow::FLOAT, glow::PixelUnpackData::Slice(Some(gl::bytes_of(&snap.bathymetry))));
             gl.bind_texture(glow::TEXTURE_RECTANGLE, self.water_tex);
             gl.tex_sub_image_2d(glow::TEXTURE_RECTANGLE, 0, 0, 0, gw as i32, gh as i32, glow::RED, glow::FLOAT, glow::PixelUnpackData::Slice(Some(gl::bytes_of(&snap.water_level))));
-            gl.bind_texture(glow::TEXTURE_RECTANGLE, self.snow_tex);
-            gl.tex_sub_image_2d(glow::TEXTURE_RECTANGLE, 0, 0, 0, gw as i32, gh as i32, glow::RED, glow::FLOAT, glow::PixelUnpackData::Slice(Some(gl::bytes_of(&snap.snow_height))));
             gl.bind_texture(glow::TEXTURE_RECTANGLE, None);
         }
         let floor_z = snap.quant.min - (snap.quant.max - snap.quant.min) * 0.12;
@@ -564,7 +553,6 @@ impl RemoteRenderer {
         look: &LookState,
         show_contours: bool,
         show_water: bool,
-        show_snow: bool,
         show_skirt: bool,
         show_avatars: bool,
         wireframe: bool,
@@ -586,15 +574,9 @@ impl RemoteRenderer {
         let (bmin, bmax) = snap.bathymetry_domain();
         let inside_domain = eye_f[0] >= bmin[0] && eye_f[0] <= bmax[0] && eye_f[1] >= bmin[1] && eye_f[1] <= bmax[1];
         let underwater = show_water && snap.has_water && inside_domain && eye_f[2] <= snap.calc_water_level(eye_f[0], eye_f[1]);
-        let undersnow = show_snow && snap.has_snow && inside_domain && eye_f[2] <= snap.calc_bathymetry(eye_f[0], eye_f[1]) + snap.calc_snow_height(eye_f[0], eye_f[1]);
 
         unsafe {
             gl.viewport(0, 0, vw as i32, vh as i32);
-            if undersnow {
-                gl.clear_color(0.95, 0.96, 0.99, 1.0);
-                gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
-                return;
-            }
             if underwater {
                 gl.clear_color(look.water_color[0] * 0.45, look.water_color[1] * 0.55 + 0.1, look.water_color[2] * 0.75 + 0.12, 1.0);
             } else {
@@ -607,7 +589,7 @@ impl RemoteRenderer {
             gl.polygon_mode(glow::FRONT_AND_BACK, if wireframe { glow::LINE } else { glow::FILL });
         }
 
-        let (Some(bathy_tex), Some(water_tex), Some(snow_tex)) = (self.bathy_tex, self.water_tex, self.snow_tex) else { return };
+        let (Some(bathy_tex), Some(water_tex)) = (self.bathy_tex, self.water_tex) else { return };
         let (Some(bathy_vao), Some(water_vao)) = (self.bathy_mesh.as_ref().map(|m| m.vao), self.water_mesh.as_ref().map(|m| m.vao)) else { return };
         let [bw, bh] = [snap.bathy_size.0, snap.bathy_size.1];
         let [gw, gh] = [snap.grid_size.0, snap.grid_size.1];
@@ -731,25 +713,6 @@ impl RemoteRenderer {
             }
         }
 
-        // 5. Snow surface.
-        if show_snow && snap.has_snow {
-            self.snow_prog.bind(gl);
-            unsafe {
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(snow_tex));
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(bathy_tex));
-                gl.uniform_2_f32(self.snow_prog.uniform_location("waterCellSize"), snap.cell_size[0], snap.cell_size[1]);
-                gl.uniform_2_f32(self.snow_prog.uniform_location("waterMaxCoord"), gw as f32 - 0.5, gh as f32 - 0.5);
-                gl.uniform_matrix_4_f32_slice(self.snow_prog.uniform_location("viewProj"), false, &vp_f);
-                gl.uniform_1_f32(self.snow_prog.uniform_location("snowHeightThreshold"), threshold);
-                gl.uniform_3_f32(self.snow_prog.uniform_location("sunDir"), sun[0], sun[1], sun[2]);
-                gl.bind_vertex_array(Some(water_vao));
-                gl.draw_elements(glow::TRIANGLES, ((gw - 1) * (gh - 1) * 6) as i32, glow::UNSIGNED_INT, 0);
-                gl.bind_vertex_array(None);
-            }
-        }
-
         unsafe {
             gl.polygon_mode(glow::FRONT_AND_BACK, glow::FILL);
             gl.active_texture(glow::TEXTURE0);
@@ -758,7 +721,7 @@ impl RemoteRenderer {
 
     fn delete_grid(&mut self, gl: &glow::Context) {
         unsafe {
-            for t in [self.bathy_tex.take(), self.water_tex.take(), self.snow_tex.take()].into_iter().flatten() {
+            for t in [self.bathy_tex.take(), self.water_tex.take()].into_iter().flatten() {
                 gl.delete_texture(t);
             }
         }
@@ -781,7 +744,6 @@ impl RemoteRenderer {
         self.bathy_prog.delete(gl);
         self.water_opaque_prog.delete(gl);
         self.water_trans_prog.delete(gl);
-        self.snow_prog.delete(gl);
         self.skirt_prog.delete(gl);
         self.avatar_prog.delete(gl);
     }
@@ -819,7 +781,6 @@ struct ViewerApp {
     local_lut_version: u64,
     show_contours: bool,
     show_water: bool,
-    show_snow: bool,
     show_skirt: bool,
     show_avatars: bool,
     show_hud: bool,
@@ -945,7 +906,6 @@ impl ViewerApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut self.show_contours, "Contours (C)");
                         ui.checkbox(&mut self.show_water, "Water (W)");
-                        ui.checkbox(&mut self.show_snow, "Snow");
                         ui.checkbox(&mut self.show_skirt, "Base");
                         ui.checkbox(&mut self.show_avatars, "Viewers");
                         ui.checkbox(&mut self.wireframe, "Wire (M)");
@@ -1027,7 +987,6 @@ impl ViewerApp {
                 &effective_look,
                 self.show_contours,
                 self.show_water,
-                self.show_snow,
                 self.show_skirt,
                 self.show_avatars,
                 self.wireframe,
@@ -1241,7 +1200,6 @@ pub fn run(opts: ViewerOptions) -> Result<(), String> {
         local_lut_version: u64::MAX,
         show_contours: true,
         show_water: true,
-        show_snow: true,
         show_skirt: true,
         show_avatars: true,
         show_hud: true,

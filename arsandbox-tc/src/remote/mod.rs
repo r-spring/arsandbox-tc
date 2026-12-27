@@ -6,14 +6,14 @@
 // Public License as published by the Free Software Foundation; either version 2 of the License, or (at your
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
-//! Streams the live 3D simulation grids (bathymetry, water surface, snow height) plus look state and connected
+//! Streams the live 3D simulation grids (bathymetry and water surface) plus look state and connected
 //! viewer poses over TCP so another computer running `arsandbox-tc --client <host[:port]>` can render and
 //! explore the sandbox interactively in full 3D.
 //!
 //! Improvements over the original SARndbox `-remote` / `SARndboxClient` protocol:
 //! - Explicit little-endian, versioned, length-framed binary protocol (distinct magic bytes reject HTTP/wrong peers).
 //! - Adaptive serpentine Paeth + ZigZag byte-plane deflate keyframes and changed-row delta frames (no hardcoded
-//!   dataset Huffman codebook); unchanged grids (e.g. static sand or zero snow) cost 0 bytes.
+//!   dataset Huffman codebook); unchanged grids (e.g. static sand) cost 0 bytes.
 //! - Dynamic elevation quantization range carried on keyframes, with `base_seq` validation and `RequestKeyframe`
 //!   recovery for resync or late/slow clients.
 //! - Live `LookState` sync (color map LUT, contour lines, water color/reflection/opacity).
@@ -47,11 +47,11 @@ pub const MAX_NOTICE_BYTES: usize = 1024;
 /// Grid presence / change bit flags.
 pub const GRID_BATHY: u8 = 1 << 0;
 pub const GRID_WATER: u8 = 1 << 1;
+// Legacy v1 servers may still include a third plane. The client consumes and discards it.
 pub const GRID_SNOW: u8 = 1 << 2;
 
 /// Server capability / initial stream flags carried in `ServerHello`.
 pub const HELLO_FLAG_HAS_WATER: u16 = 1 << 0;
-pub const HELLO_FLAG_HAS_SNOW: u16 = 1 << 1;
 
 /// Server -> client message IDs.
 pub const MSG_HEARTBEAT: u8 = 0;
@@ -485,13 +485,10 @@ pub struct GridSnapshot {
     pub cell_size: [f32; 2],
     pub quant: QuantRange,
     pub has_water: bool,
-    pub has_snow: bool,
     /// Vertex-centered `(grid_w - 1) * (grid_h - 1)` elevations in cm.
     pub bathymetry: Vec<f32>,
     /// Cell-centered `grid_w * grid_h` water surface elevations in cm.
     pub water_level: Vec<f32>,
-    /// Cell-centered `grid_w * grid_h` snow thicknesses in cm.
-    pub snow_height: Vec<f32>,
 }
 
 impl GridSnapshot {
@@ -505,10 +502,8 @@ impl GridSnapshot {
             cell_size,
             quant,
             has_water: false,
-            has_snow: false,
             bathymetry: vec![quant.min; bathy_size.0 * bathy_size.1],
             water_level: vec![quant.min; grid_size.0 * grid_size.1],
-            snow_height: vec![0.0; grid_size.0 * grid_size.1],
         }
     }
 
@@ -526,7 +521,7 @@ impl GridSnapshot {
     }
 
     /// Bilinearly interpolates a grid given the coordinate offset of sample `(0, 0)` (1.0 for vertex-centered
-    /// bathymetry, 0.5 for cell-centered water/snow).
+    /// bathymetry, 0.5 for cell-centered water).
     fn sample_grid(data: &[f32], (w, h): (usize, usize), cell: [f32; 2], origin: f32, x: f32, y: f32) -> f32 {
         if w < 2 || h < 2 || data.len() != w * h {
             return data.first().copied().unwrap_or(0.0);
@@ -552,10 +547,6 @@ impl GridSnapshot {
 
     pub fn calc_water_level(&self, x: f32, y: f32) -> f32 {
         Self::sample_grid(&self.water_level, self.grid_size, self.cell_size, 0.5, x, y)
-    }
-
-    pub fn calc_snow_height(&self, x: f32, y: f32) -> f32 {
-        Self::sample_grid(&self.snow_height, self.grid_size, self.cell_size, 0.5, x, y)
     }
 
     /// Analytic ray/segment intersection against the bilinear bathymetry surface (`SandboxClient::intersectLine`).

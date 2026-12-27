@@ -17,11 +17,11 @@ and the water's colour on the surface.
 
 ## In scope
 
-**The simulation, ported pass for pass.** Same grid, same textures, same order, same arithmetic.
+**The liquid-water simulation.** Keep the shallow-water solver and its reference grid. The optimized shader fuses the source update with the second Runge–Kutta stage.
 
 - Grid of 640 by 480 cells by default (`waterTableSize`), covering the box.
 - Textures: sand height (bathymetry), water quantity (level and two momentum components), time derivative, largest
-  safe step, snow, and the water-adding target. The three-channel float targets become four-channel ones, because
+  safe step, and the water-adding target. The three-channel float targets become four-channel ones, because
   three-channel float targets are not guaranteed to be drawable in core OpenGL (December plan §7.3).
 - Sand height is checked every drawn frame and redone only when a new depth image has arrived
   (`WaterTable2.cpp:899`); the water then adapts to it.
@@ -32,11 +32,9 @@ and the water's colour on the surface.
 - Per frame the simulated time is frame time times `waterSpeed`, cut into at most `waterMaxSteps` sub-steps (30).
 - Settings with today's names and defaults, the shipped `etc/SARndbox.cfg` winning where it differs from the code:
   `waterSpeed`, `waterMaxSteps`, `waterMinTimeStep`, `waterAmortizeCfl`, `waterEdgeWalls` (on in the shipped file:
-  walls at the box edges so water pools), attenuation, `evaporationRate`, `snowLine`, `snowMelt`.
+  walls at the box edges so water pools), attenuation, `evaporationRate`.
 - `evaporationRate` keeps today's meaning, including its sign: the value is a deposit, so a positive number adds
   water and a negative one removes it.
-- Snow stays, because it lives in the same passes and textures; with the default snow line it does nothing. It gets
-  no keys and no screen of its own.
 
 **A fixed-step mode for tests:** a set time step and no dependence on frame time, so two builds can be compared.
 
@@ -88,7 +86,14 @@ Shockwaves that push water. Any change to the numerical method.
 
 ## My calls
 
-- Snow is ported and left idle, instead of being cut out of the shaders: cutting it is more work and moves the
-  result away from the reference.
+- Precipitation enters the water solver as liquid at every elevation. Old `snowLine` and `snowMelt` settings are
+  ignored by the config loader. The 3D stream still accepts older v1 packets carrying a snow grid.
 - The marker fix is in scope: the fault is known, documented in the guide, and falls out of drawing the marker anew.
 - The traditional mode only. The engineering mode needs the colour camera, which part 1 leaves out.
+
+## Future snowpack and spring runoff
+
+An optional seasonal model could accumulate a snowpack by elevation and express the stored amount as snow water
+equivalent. A spring temperature scenario would turn part of that storage into liquid water and feed it into the
+existing solver. Track stored snow, meltwater supplied to the solver and outlet discharge separately so the exhibit
+can display both runoff timing and total volume. This feature needs its own inputs and water-budget checks.

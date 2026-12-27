@@ -9,7 +9,7 @@
 use super::codec::{self, EncoderScratch, QuantizedFrame};
 use super::{
     decode_viewer_pose, encode_viewer_list, read_client_hello, read_message, write_message, LookState, QuantRange, ServerHello, ViewerPose,
-    CMSG_HEARTBEAT, CMSG_REQUEST_KEYFRAME, CMSG_VIEWER_POSE, HELLO_FLAG_HAS_SNOW, HELLO_FLAG_HAS_WATER, MSG_DELTA_FRAME, MSG_HEARTBEAT,
+    CMSG_HEARTBEAT, CMSG_REQUEST_KEYFRAME, CMSG_VIEWER_POSE, HELLO_FLAG_HAS_WATER, MSG_DELTA_FRAME, MSG_HEARTBEAT,
     MSG_KEYFRAME, MSG_LOOK_STATE, MSG_SERVER_NOTICE, MSG_VIEWER_LIST, PROTOCOL_VERSION,
 };
 use crate::log;
@@ -35,9 +35,7 @@ pub struct RawGridUpdate {
     pub app_time_ms: u64,
     pub bathymetry: Vec<f32>,
     pub water_level: Vec<f32>,
-    pub snow_height: Vec<f32>,
     pub has_water: bool,
-    pub has_snow: bool,
 }
 
 #[derive(Clone)]
@@ -224,12 +222,11 @@ impl RemoteServer {
         initial_quant: QuantRange,
         target_fps: f32,
         has_water: bool,
-        has_snow: bool,
     ) -> Result<Self, String> {
         let fps = target_fps.clamp(1.0, 60.0);
         let listener = TcpListener::bind(bind_addr).map_err(|e| format!("Cannot open 3D stream port {bind_addr}: {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
-        let flags = u32::from(if has_water { HELLO_FLAG_HAS_WATER } else { 0 } | if has_snow { HELLO_FLAG_HAS_SNOW } else { 0 });
+        let flags = u32::from(if has_water { HELLO_FLAG_HAS_WATER } else { 0 });
         let shared = Arc::new(ServerShared {
             grid_size,
             cell_size,
@@ -621,7 +618,7 @@ fn encoder_loop(shared: Arc<ServerShared>) {
             continue;
         };
 
-        // Dynamically expand quantization range if sand, water, or snow exceeds the current range.
+        // Dynamically expand quantization range if sand or water exceeds the current range.
         let mut range_changed = false;
         let mut check_range = |slice: &[f32]| {
             if let Some((lo, hi)) = finite_minmax(slice) {
@@ -634,27 +631,20 @@ fn encoder_loop(shared: Arc<ServerShared>) {
         if raw.has_water {
             check_range(&raw.water_level);
         }
-        if raw.has_snow {
-            check_range(&raw.snow_height);
-        }
         if range_changed {
             *shared.initial_quant.lock().unwrap() = quant;
         }
-        let flags = u32::from(if raw.has_water { HELLO_FLAG_HAS_WATER } else { 0 } | if raw.has_snow { HELLO_FLAG_HAS_SNOW } else { 0 });
+        let flags = u32::from(if raw.has_water { HELLO_FLAG_HAS_WATER } else { 0 });
         shared.initial_flags.store(flags, Ordering::Release);
 
         cur.quant = quant;
         cur.has_water = raw.has_water;
-        cur.has_snow = raw.has_snow;
         codec::quantize_grid(&raw.bathymetry, &mut cur.bathymetry, quant);
         if raw.has_water {
             codec::quantize_grid(&raw.water_level, &mut cur.water_level, quant);
         }
-        if raw.has_snow {
-            codec::quantize_grid(&raw.snow_height, &mut cur.snow_height, quant);
-        }
 
-        let topology_changed = prev.as_ref().is_none_or(|p| p.has_water != cur.has_water || p.has_snow != cur.has_snow);
+        let topology_changed = prev.as_ref().is_none_or(|p| p.has_water != cur.has_water);
         let clients_snapshot: Vec<Arc<ClientEntry>> = shared.clients.lock().unwrap().clone();
         if clients_snapshot.is_empty() {
             prev = Some(cur.clone());

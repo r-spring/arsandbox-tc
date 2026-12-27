@@ -18,13 +18,11 @@ use std::path::{Path, PathBuf};
 pub struct WaterLook {
     pub transform: Mat4,
     pub bathymetry: glow::Texture,
-    pub snow: glow::Texture,
     pub quantity: glow::Texture,
     /// Separate SoA momentum texture (`RG32F`); `None` for the packed `RGBA32F` Reference backend.
     pub momentum: Option<glow::Texture>,
     /// Procedural 128x128 RGBA8 tileable detail texture (normals, caustics, foam).
     pub detail: glow::Texture,
-    pub has_snow: bool,
     pub realistic: bool,
     pub cell_size: [f32; 2],
     pub opacity: f32,
@@ -68,8 +66,8 @@ struct ContourPass {
 }
 
 struct SurfaceVariant {
-    /// (contour, water, lava, layers, realistic, packed_quantity, has_snow)
-    key: (bool, bool, bool, bool, bool, bool, bool),
+    /// (contour, water, lava, layers, realistic, packed_quantity)
+    key: (bool, bool, bool, bool, bool, bool),
     program: Program,
     color_map_version: u64,
     pmv_dp: Option<glow::UniformLocation>,
@@ -88,7 +86,7 @@ struct SurfaceVariant {
 }
 
 impl SurfaceVariant {
-    fn new(gl: &glow::Context, key: (bool, bool, bool, bool, bool, bool, bool), program: Program, depth_projection: &Mat4) -> SurfaceVariant {
+    fn new(gl: &glow::Context, key: (bool, bool, bool, bool, bool, bool), program: Program, depth_projection: &Mat4) -> SurfaceVariant {
         program.bind(gl);
         unsafe {
             for (name, unit) in [
@@ -96,7 +94,6 @@ impl SurfaceVariant {
                 ("heightColorMapSampler", 1),
                 ("pixelCornerElevationSampler", 2),
                 ("bathymetrySampler", 3),
-                ("snowSampler", 4),
                 ("quantitySampler", 5),
                 ("layerSampler", 6),
                 ("waterMomentumSampler", 7),
@@ -349,9 +346,8 @@ impl Terrain {
         layers: bool,
         realistic: bool,
         packed_quantity: bool,
-        has_snow: bool,
     ) -> Result<usize, String> {
-        let key = (contour, water, lava, layers, realistic, packed_quantity, has_snow);
+        let key = (contour, water, lava, layers, realistic, packed_quantity);
         if let Some(i) = self.surface.iter().position(|v| v.key == key) {
             return Ok(i);
         }
@@ -375,9 +371,6 @@ impl Terrain {
             }
             if packed_quantity {
                 defines.push_str("#define WATER_PACKED_QUANTITY 1\n");
-            }
-            if has_snow {
-                defines.push_str("#define WATER_HAS_SNOW 1\n");
             }
             pieces.push(gl::shader_source(&self.shaders, "SurfaceAddWaterColor.fs")?);
         }
@@ -404,8 +397,7 @@ impl Terrain {
         let lava = water.is_some_and(|wl| wl.color[0] - wl.color[1].max(wl.color[2]) > 0.15);
         let realistic = water.is_some_and(|wl| wl.realistic);
         let packed_quantity = water.is_some_and(|wl| wl.momentum.is_none());
-        let has_snow = water.is_some_and(|wl| wl.has_snow);
-        let i = self.surface_program(gl, contour_factor.is_some(), water.is_some(), lava, layers.is_some(), realistic, packed_quantity, has_snow)?;
+        let i = self.surface_program(gl, contour_factor.is_some(), water.is_some(), lava, layers.is_some(), realistic, packed_quantity)?;
         let v = &mut self.surface[i];
         v.program.bind(gl);
         unsafe {
@@ -424,7 +416,7 @@ impl Terrain {
             }
             if let Some(wl) = water {
                 gl.uniform_matrix_4_f32_slice(v.water_transform.as_ref(), false, &gl::column_major(&wl.transform));
-                for (unit, t) in [(3u32, wl.bathymetry), (4, wl.snow), (5, wl.quantity)] {
+                for (unit, t) in [(3u32, wl.bathymetry), (5, wl.quantity)] {
                     gl.active_texture(glow::TEXTURE0 + unit);
                     gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(t));
                     gl.bind_sampler(unit, Some(self.water_sampler));
@@ -457,7 +449,7 @@ impl Terrain {
         self.draw_grid(gl);
         unsafe {
             if let Some(wl) = water {
-                for unit in 3..=5 {
+                for unit in [3, 5] {
                     gl.bind_sampler(unit, None);
                 }
                 if wl.realistic && wl.momentum.is_some() {

@@ -84,8 +84,6 @@ pub const TABLE: &[Def] = &[
     // WaterTable2's attenuation 127/128 is the C++ default; the command and this setting give 1 minus it.
     d("waterAttenuation", Float, 0.001, 1.0, "0.0078125", "", "Damping of the water's flow."),
     d("evaporationRate", Float, -10.0, 10.0, "0", "cm/s", "Water added everywhere per second; negative takes it away."),
-    d("snowLine", Float, -1000.0, 1000.0, "1000", "cm", "Elevation above which water turns to snow."),
-    d("snowMelt", Float, 0.0, 10.0, "0.0625", "cm/s", "How fast snow melts."),
     d("rainStrength", Float, 0.0, 10.0, "0.25", "cm/s", "Rain and drying under the pointer (keys R and F)."),
     d("globalWaterAddRate", Float, 0.0, 10.0, "0.25", "cm/s", "Rain everywhere while key 1 is held."),
     d("globalWaterDrainRate", Float, 0.0, 10.0, "2", "cm/s", "Drain everywhere while key 2 is held."),
@@ -209,8 +207,6 @@ pub struct Settings {
     pub water_edge_walls: bool,
     pub water_attenuation: f64,
     pub evaporation_rate: f64,
-    pub snow_line: f64,
-    pub snow_melt: f64,
     pub rain_strength: f64,
     pub global_water_add_rate: f64,
     pub global_water_drain_rate: f64,
@@ -584,8 +580,6 @@ mod tests {
             waterEdgeWalls = false
             waterAttenuation = 0.01
             evaporationRate = -0.01
-            snowLine = 20.0
-            snowMelt = 0.1
             rainStrength = 0.5
             globalWaterAddRate = 0.5
             globalWaterDrainRate = 1.5
@@ -648,8 +642,6 @@ mod tests {
             water_edge_walls: false,
             water_attenuation: 0.01,
             evaporation_rate: -0.01,
-            snow_line: 20.0,
-            snow_melt: 0.1,
             rain_strength: 0.5,
             global_water_add_rate: 0.5,
             global_water_drain_rate: 1.5,

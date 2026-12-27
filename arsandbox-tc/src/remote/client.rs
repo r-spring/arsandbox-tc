@@ -377,15 +377,11 @@ fn update_rates(stats: &mut ClientStats, window_start: &mut Instant, bytes: &mut
 fn unquantize_snapshot(seq: u64, app_time_ms: u64, cell_size: [f32; 2], qf: &QuantizedFrame) -> GridSnapshot {
     let mut bathymetry = vec![0.0f32; qf.bathymetry.len()];
     let mut water_level = vec![0.0f32; qf.water_level.len()];
-    let mut snow_height = vec![0.0f32; qf.snow_height.len()];
     codec::unquantize_grid(&qf.bathymetry, &mut bathymetry, qf.quant);
     if qf.has_water {
         codec::unquantize_grid(&qf.water_level, &mut water_level, qf.quant);
     } else {
         water_level.fill(qf.quant.min);
-    }
-    if qf.has_snow {
-        codec::unquantize_grid(&qf.snow_height, &mut snow_height, qf.quant);
     }
     GridSnapshot {
         seq,
@@ -395,9 +391,7 @@ fn unquantize_snapshot(seq: u64, app_time_ms: u64, cell_size: [f32; 2], qf: &Qua
         cell_size,
         quant: qf.quant,
         has_water: qf.has_water,
-        has_snow: qf.has_snow,
         bathymetry,
         water_level,
-        snow_height,
     }
 }

@@ -118,7 +118,6 @@ Water shading function:
 **********************/
 
 uniform sampler2DRect bathymetrySampler;
-uniform sampler2DRect snowSampler;
 uniform sampler2DRect quantitySampler;
 #ifdef WATER_REALISTIC
 uniform sampler2DRect waterMomentumSampler;
@@ -174,20 +173,9 @@ void addWaterColor(in vec2 fragCoord,inout vec4 baseColor)
 	float b=texture(bathymetrySampler,vec2(waterTexCoord.x-0.5,waterTexCoord.y-0.5)).r;
 	float waterLevel=texture(quantitySampler,waterTexCoord).r-b;
 
-	#ifdef WATER_HAS_SNOW
-	float snowLevel=texture(snowSampler,waterTexCoord).r;
-	if(snowLevel>1.0e-4)
+	if(waterLevel>1.0e-4)
 		{
-		vec4 snowColor=vec4(1.0,1.0,1.0,1.0);
-		baseColor=mix(baseColor,snowColor,min(snowLevel*waterOpacity*2.0,1.0));
-		}
-	#else
-	const float snowLevel=0.0;
-	#endif
-
-	if(waterLevel>snowLevel+1.0e-4)
-		{
-		float depth=waterLevel-snowLevel;
+		float depth=waterLevel;
 
 		#ifdef LAVA
 		float lavaness=smoothstep(0.15,0.35,waterColor.r-max(waterColor.g,waterColor.b));
@@ -211,8 +199,10 @@ void addWaterColor(in vec2 fragCoord,inout vec4 baseColor)
 			vec2 mom=texture(waterMomentumSampler,waterTexCoord).rg;
 			#endif
 			vec2 vel=mom/max(depth,0.18);
-			float speed=length(vel);
-			vec2 flowDir=speed>1.0e-3?vel/speed:vec2(0.0);
+			float speed2=dot(vel,vel);
+			float invSpeed=speed2>1.0e-6?inversesqrt(speed2):0.0;
+			float speed=speed2*invSpeed;
+			vec2 flowDir=vel*invSpeed;
 			float flowMag=min(speed,18.0);
 
 			/* 3. Non-repeating rotated dual-octave flow-advected detail map (2 taps, 128x128 RGBA8). */
@@ -237,7 +227,7 @@ void addWaterColor(in vec2 fragCoord,inout vec4 baseColor)
 			float od=depth*waterOpacity;
 			vec3 kRgb=vec3(1.45,0.92,0.58)*(1.15-0.35*waterColor);
 			vec3 transmit=exp(-od*kRgb);
-			vec3 deepColor=waterColor*mix(1.0,0.72,1.0-exp(-od*0.32));
+			vec3 deepColor=waterColor*mix(0.72,1.0,transmit.b);
 
 			/* 5. Organic underwater caustic filaments on clear shallow submerged sand. */
 			float causticWeb=smoothstep(0.18,0.85,d0.b*d1.b*2.2);
@@ -304,7 +294,7 @@ void addWaterColor(in vec2 fragCoord,inout vec4 baseColor)
 		baseColor=vec4(realisticRgb,baseColor.a);
 
 		#else
-		/* Classic SARndbox shading path (exact G1 parity when compiled with WATER_HAS_SNOW). */
+		/* Classic SARndbox shading path (exact G1 parity when snow is absent). */
 		vec3 effectiveWaterColor=waterColor;
 		float effectiveSpecular=0.0;
 

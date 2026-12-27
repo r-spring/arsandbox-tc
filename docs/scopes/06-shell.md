@@ -64,7 +64,7 @@ can be changed in the settings file.
 - Reachable from this PC only. A connection whose first line looks like a web request is closed, so a web page
   cannot send commands (December plan §3).
 - Command words and arguments are today's, for the commands whose features exist in this version: `waterSpeed`,
-  `waterMaxSteps`, `waterAttenuation`, `rainStrength`, `evaporationRate`, `snowLine`, `snowMelt`, `addWater`,
+  `waterMaxSteps`, `waterAttenuation`, `rainStrength`, `evaporationRate`, `addWater`,
   `addWaterGentle`, `waterClear`, `colorMap`, `heightMapPlane`, `useContourLines`, `contourLineSpacing`, `ping`.
   Plus `get <setting>`, `set <setting> <value>` and `screenshot <file>`. `<file>` is a file name only: the picture
   goes in the `screenshots` folder next to `sandbox.toml`, so the port cannot write anywhere else.
