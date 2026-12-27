@@ -32,6 +32,7 @@ pub const LOOK: &[&str] = &[
     "waterColor",
     "waterReflectionColor",
     "waterOpacity",
+    "waterLook",
     "waterSpeed",
     "waterAttenuation",
     "evaporationRate",

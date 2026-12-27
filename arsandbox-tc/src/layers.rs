@@ -118,13 +118,21 @@ const TOY_MAIN: &str = "\nvoid main(){vec4 color=vec4(0.0);mainImage(color,gl_Fr
 /// The fork's "water" channel: depth over `norm.y` in red, the flow over `norm.x` around 0.5 in green and blue.
 const WATER_FS: &str = "uniform sampler2DRect quantitySampler;
 uniform sampler2DRect bathymetrySampler;
+#ifdef WATER_SOA
+uniform sampler2DRect momentumSampler;
+#endif
 uniform vec2 waterSize;
 uniform vec2 outSize;
 uniform vec2 norm;
 out vec4 fragColor;
-void main(){vec2 src=gl_FragCoord.xy/outSize*waterSize;vec4 raw=texture(quantitySampler,src);
-float b=texture(bathymetrySampler,src-vec2(0.5)).r;float depth=clamp((raw.r-b)/max(norm.y,0.0001),0.0,1.0);
-vec2 flow=clamp(raw.gb*0.5/max(abs(norm.x),0.0001)+vec2(0.5),vec2(0.0),vec2(1.0));fragColor=vec4(depth,flow,1.0);}
+void main(){vec2 src=gl_FragCoord.xy/outSize*waterSize;
+#ifdef WATER_SOA
+float w=texture(quantitySampler,src).r;vec2 m=texture(momentumSampler,src).rg;
+#else
+vec4 raw=texture(quantitySampler,src);float w=raw.r;vec2 m=raw.gb;
+#endif
+float b=texture(bathymetrySampler,src-vec2(0.5)).r;float depth=clamp((w-b)/max(norm.y,0.0001),0.0,1.0);
+vec2 flow=clamp(m*0.5/max(abs(norm.x),0.0001)+vec2(0.5),vec2(0.0),vec2(1.0));fragColor=vec4(depth,flow,1.0);}
 ";
 
 const SAND_FS: &str = "uniform sampler2DRect heightSampler;
@@ -141,6 +149,8 @@ pub fn compile(gl: &glow::Context, name: &str, source: &str) -> Result<Program, 
 /// The water simulation's current grids and their size in cells, for the water channel.
 pub struct WaterGrids {
     pub quantity: glow::Texture,
+    /// Separate SoA momentum texture (`RG32F`); `None` when using packed `RGBA32F` Reference solver.
+    pub momentum: Option<glow::Texture>,
     pub bathymetry: glow::Texture,
     pub size: (usize, usize),
 }
@@ -228,6 +238,10 @@ pub struct Layers {
     water_program: Program,
     water_size_loc: Option<glow::UniformLocation>,
     water_norm_loc: Option<glow::UniformLocation>,
+    water_soa_program: Program,
+    water_soa_size_loc: Option<glow::UniformLocation>,
+    water_soa_norm_loc: Option<glow::UniformLocation>,
+    water_sampler: glow::Sampler,
     water_cleared: bool,
     /// The water channel's full depth and flow, in cm and cm²/s (the fork's defaults).
     water_norm: [f32; 2],
@@ -330,6 +344,27 @@ impl Layers {
         water_program.vec2(gl, "outSize", [w as f32, h as f32]);
         let water_size_loc = water_program.uniform_location("waterSize").cloned();
         let water_norm_loc = water_program.uniform_location("norm").cloned();
+        let water_soa_program = Program::new(
+            gl,
+            "animation water soa",
+            &[gl::GLSL_VERSION, FULL_SCREEN_VS],
+            &[gl::GLSL_VERSION, "#define WATER_SOA 1\n", WATER_FS],
+        )?;
+        water_soa_program.bind(gl);
+        water_soa_program.int(gl, "quantitySampler", 0);
+        water_soa_program.int(gl, "bathymetrySampler", 1);
+        water_soa_program.int(gl, "momentumSampler", 2);
+        water_soa_program.vec2(gl, "outSize", [w as f32, h as f32]);
+        let water_soa_size_loc = water_soa_program.uniform_location("waterSize").cloned();
+        let water_soa_norm_loc = water_soa_program.uniform_location("norm").cloned();
+        let water_sampler = unsafe {
+            let s = gl.create_sampler()?;
+            gl.sampler_parameter_i32(s, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+            gl.sampler_parameter_i32(s, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.sampler_parameter_i32(s, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+            gl.sampler_parameter_i32(s, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            s
+        };
         let previous_fb = unsafe { gl.create_framebuffer()? };
         let vao = unsafe { gl.create_vertex_array()? };
         Ok(Layers {
@@ -349,6 +384,10 @@ impl Layers {
             water_program,
             water_size_loc,
             water_norm_loc,
+            water_soa_program,
+            water_soa_size_loc,
+            water_soa_norm_loc,
+            water_sampler,
             water_cleared: false,
             water_norm: [1.0, 1.0],
             previous: std::array::from_fn(|_| None),
@@ -410,7 +449,9 @@ impl Layers {
         self.height_fb.delete(gl);
         self.sand_program.delete(gl);
         self.water_program.delete(gl);
+        self.water_soa_program.delete(gl);
         unsafe {
+            gl.delete_sampler(self.water_sampler);
             gl.delete_framebuffer(self.fb);
             gl.delete_framebuffer(self.sand_fb);
             gl.delete_framebuffer(self.water_fb);
@@ -496,16 +537,45 @@ impl Layers {
             match water {
                 Some(g) => {
                     unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.water_fb)) };
-                    self.water_program.bind(gl);
-                    unsafe {
-                        gl.active_texture(glow::TEXTURE0);
-                        gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(g.quantity));
-                        gl.active_texture(glow::TEXTURE1);
-                        gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(g.bathymetry));
-                        gl.uniform_2_f32_slice(self.water_size_loc.as_ref(), &[g.size.0 as f32, g.size.1 as f32]);
-                        gl.uniform_2_f32_slice(self.water_norm_loc.as_ref(), &self.water_norm);
+                    if let Some(mom) = g.momentum {
+                        self.water_soa_program.bind(gl);
+                        unsafe {
+                            gl.active_texture(glow::TEXTURE0);
+                            gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(g.quantity));
+                            gl.bind_sampler(0, Some(self.water_sampler));
+                            gl.active_texture(glow::TEXTURE1);
+                            gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(g.bathymetry));
+                            gl.bind_sampler(1, Some(self.water_sampler));
+                            gl.active_texture(glow::TEXTURE2);
+                            gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(mom));
+                            gl.bind_sampler(2, Some(self.water_sampler));
+                            gl.uniform_2_f32_slice(self.water_soa_size_loc.as_ref(), &[g.size.0 as f32, g.size.1 as f32]);
+                            gl.uniform_2_f32_slice(self.water_soa_norm_loc.as_ref(), &self.water_norm);
+                        }
+                        self.draw_full(gl);
+                        unsafe {
+                            for unit in 0..=2 {
+                                gl.bind_sampler(unit, None);
+                            }
+                        }
+                    } else {
+                        self.water_program.bind(gl);
+                        unsafe {
+                            gl.active_texture(glow::TEXTURE0);
+                            gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(g.quantity));
+                            gl.bind_sampler(0, Some(self.water_sampler));
+                            gl.active_texture(glow::TEXTURE1);
+                            gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(g.bathymetry));
+                            gl.bind_sampler(1, Some(self.water_sampler));
+                            gl.uniform_2_f32_slice(self.water_size_loc.as_ref(), &[g.size.0 as f32, g.size.1 as f32]);
+                            gl.uniform_2_f32_slice(self.water_norm_loc.as_ref(), &self.water_norm);
+                        }
+                        self.draw_full(gl);
+                        unsafe {
+                            gl.bind_sampler(0, None);
+                            gl.bind_sampler(1, None);
+                        }
                     }
-                    self.draw_full(gl);
                     self.water_cleared = false;
                 }
                 None if !self.water_cleared => {

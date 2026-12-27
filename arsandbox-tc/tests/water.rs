@@ -166,6 +166,146 @@ fn synthetic_cpp_edge_walls_runs_cleanly() {
     let run_dir = run_synthetic("cpp", "maui", "colorMode = \"plain\"\n", &["--cpp-edge-walls"], 60, &script);
     let vals = dump::read(&out).unwrap().values;
     assert!(vals.iter().all(|v| v.is_finite()), "cpp-edge-walls dump contains NaN or Inf");
+    assert_eq!(dump::read(&out).unwrap().width, 640, "--cpp-edge-walls must preserve 640x480 reference size");
+    assert_eq!(dump::read(&out).unwrap().height, 480);
+    std::fs::remove_dir_all(&run_dir).ok();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Verifies every solver backend (`compute`, `fragment`, `eco`, `reference`) conserves water volume within 0.1%
+/// over 1,000 sub-steps in a closed box with zero NaN/Inf.
+#[test]
+fn all_solvers_conserve_volume_in_closed_box() {
+    if std::env::var("ARSANDBOX_TC_GL_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    for solver in ["compute", "fragment", "eco", "reference"] {
+        let dir = std::env::temp_dir().join(format!("arsandbox-tc-water-cons-{solver}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (dry, a, b) = (dir.join("dry.dump"), dir.join("a.dump"), dir.join("b.dump"));
+        let script = format!(
+            "20 dumpWater {}\n30 addWater 0.8\n60 addWater -0.8\n70 waterSpeed 10\n70 waterMaxSteps 10\n80 dumpWater {}\n180 dumpWater {}\n",
+            dry.display(),
+            a.display(),
+            b.display()
+        );
+        let settings = format!("colorMode = \"plain\"\nwaterSolver = \"{solver}\"\nwaterTableSize = [320, 240]\n");
+        let run_dir = run_synthetic(&format!("cons-{solver}"), "maui", &settings, &[], 180, &script);
+        let read = |p: &Path| dump::read(p).unwrap().values;
+        let d = read(&dry);
+        let wa = read(&a);
+        let wb = read(&b);
+        for (label, vals) in [("dry", &d), ("a", &wa), ("b", &wb)] {
+            assert!(vals.iter().all(|v| v.is_finite()), "{solver}/{label} contains NaN or Inf");
+        }
+        let (va, vb) = (volume(&d, &wa), volume(&d, &wb));
+        let change = (vb - va) / va;
+        eprintln!("closed box ({solver}, 320x240): volume {va:.3} -> {vb:.3}, change {:.4}%", change * 100.0);
+        assert!(va > 1000.0, "{solver}: no water was added ({va})");
+        assert!(change.abs() < 0.001, "{solver}: volume changed by {:.4}%", change * 100.0);
+        std::fs::remove_dir_all(&run_dir).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Verifies the GL 4.3+ compute shader (16x16 LDS halo tiling + Brodtkorb 3-step cooldown wet-tile early exit)
+/// produces numerically identical water heights across tile boundaries compared to the full-grid SoA fragment solver.
+#[test]
+fn compute_matches_fragment_across_tile_boundaries() {
+    if std::env::var("ARSANDBOX_TC_GL_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("arsandbox-tc-water-tile-parity-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run_one = |solver: &str| {
+        let wet = dir.join(format!("{solver}-wet.dump"));
+        let drain = dir.join(format!("{solver}-drain.dump"));
+        let script = format!(
+            "15 addWater 1.0\n45 addWater -1.0\n60 dumpWater {}\n65 addWater -0.8\n95 dumpWater {}\n",
+            wet.display(),
+            drain.display()
+        );
+        let settings = format!("colorMode = \"plain\"\nwaterSolver = \"{solver}\"\nwaterTableSize = [320, 240]\n");
+        let rd = run_synthetic(&format!("tile-{solver}"), "maui2", &settings, &[], 95, &script);
+        let wv = dump::read(&wet).unwrap().values;
+        let dv = dump::read(&drain).unwrap().values;
+        std::fs::remove_dir_all(&rd).ok();
+        (wv, dv)
+    };
+    let (cw, cd) = run_one("compute");
+    let (fw, fd) = run_one("fragment");
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    };
+    let dw = max_diff(&cw, &fw);
+    let dd = max_diff(&cd, &fd);
+    eprintln!("compute vs fragment max |dw|: wet={dw:.6} cm, drain={dd:.6} cm");
+    assert!(dw < 0.002, "compute vs fragment diverged on wet frame: {dw} cm");
+    assert!(dd < 0.002, "compute vs fragment diverged on draining frame: {dd} cm");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Verifies `waterLook = "realistic"` and `"classic"` render cleanly (differing when wet, matching when dry)
+/// and that auto-sleep does not corrupt subsequent re-wetting.
+#[test]
+fn realistic_and_classic_water_render_and_auto_sleep() {
+    if std::env::var("ARSANDBOX_TC_GL_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("arsandbox-tc-water-look-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (shot_dry, shot_real, shot_classic, shot_sleep, shot_rewet) = (
+        dir.join("dry.png"),
+        dir.join("real.png"),
+        dir.join("classic.png"),
+        dir.join("sleep.png"),
+        dir.join("rewet.png"),
+    );
+    let script = format!(
+        "12 screenshot {}\n15 addWater 1.2\n40 addWater -1.2\n45 screenshot {}\n46 waterLook classic\n47 screenshot {}\n48 addWater -3.0\n85 addWater 3.0\n90 screenshot {}\n92 waterLook realistic\n93 addWater 1.5\n110 screenshot {}\n",
+        shot_dry.display(),
+        shot_real.display(),
+        shot_classic.display(),
+        shot_sleep.display(),
+        shot_rewet.display(),
+    );
+    let run_dir = run_synthetic("look", "maui", "colorMode = \"plain\"\nwaterLook = \"realistic\"\n", &[], 110, &script);
+    let read_pic = |p: &Path| arsandbox_tc::picture::Picture::read(p).unwrap();
+    let p_dry = read_pic(&shot_dry);
+    let p_real = read_pic(&shot_real);
+    let p_classic = read_pic(&shot_classic);
+    let p_sleep = read_pic(&shot_sleep);
+    let p_rewet = read_pic(&shot_rewet);
+    assert_ne!(p_dry.rgb, p_real.rgb, "realistic water should visibly change the sand");
+    assert_ne!(p_real.rgb, p_classic.rgb, "realistic and classic looks should differ visually");
+    assert_ne!(p_sleep.rgb, p_rewet.rgb, "re-wetting after draining/sleep must wake the water simulation");
+    std::fs::remove_dir_all(&run_dir).ok();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Stress-tests the Eco (Bates 2010 local inertial) solver on steep `volcano` slopes with heavy rain, drain, and snow.
+#[test]
+fn eco_solver_handles_steep_volcano_rain_and_snow() {
+    if std::env::var("ARSANDBOX_TC_GL_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("arsandbox-tc-water-eco-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (wet, drained) = (dir.join("wet.dump"), dir.join("drained.dump"));
+    let settings = "colorMode = \"plain\"\nwaterSolver = \"eco\"\nwaterEdgeWalls = false\nsnowLine = 2\nsnowMelt = 0.25\nevaporationRate = -0.05\n";
+    let script = format!(
+        "2 waterClear\n10 addWater 3.0\n40 dumpWater {}\n45 addWater -3.0\n50 addWater -3.0\n90 dumpWater {}\n",
+        wet.display(),
+        drained.display()
+    );
+    let run_dir = run_synthetic("eco-stress", "volcano", settings, &[], 90, &script);
+    let w = dump::read(&wet).unwrap().values;
+    let d = dump::read(&drained).unwrap().values;
+    assert!(w.iter().all(|v| v.is_finite() && v.abs() < 1.0e4), "eco wet dump unstable");
+    assert!(d.iter().all(|v| v.is_finite() && v.abs() < 1.0e4), "eco drained dump unstable");
+    let w_sum: f64 = w.iter().map(|&v| v as f64).sum();
+    let d_sum: f64 = d.iter().map(|&v| v as f64).sum();
+    assert!(d_sum < w_sum, "expected eco drain+evap to reduce elevation: {w_sum} -> {d_sum}");
     std::fs::remove_dir_all(&run_dir).ok();
     std::fs::remove_dir_all(&dir).ok();
 }

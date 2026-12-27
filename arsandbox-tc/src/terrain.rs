@@ -20,6 +20,12 @@ pub struct WaterLook {
     pub bathymetry: glow::Texture,
     pub snow: glow::Texture,
     pub quantity: glow::Texture,
+    /// Separate SoA momentum texture (`RG32F`); `None` for the packed `RGBA32F` Reference backend.
+    pub momentum: Option<glow::Texture>,
+    /// Procedural 128x128 RGBA8 tileable detail texture (normals, caustics, foam).
+    pub detail: glow::Texture,
+    pub has_snow: bool,
+    pub realistic: bool,
     pub cell_size: [f32; 2],
     pub opacity: f32,
     pub animation_time: f32,
@@ -62,7 +68,8 @@ struct ContourPass {
 }
 
 struct SurfaceVariant {
-    key: (bool, bool, bool, bool), // (contour, water, lava, layers)
+    /// (contour, water, lava, layers, realistic, packed_quantity, has_snow)
+    key: (bool, bool, bool, bool, bool, bool, bool),
     program: Program,
     color_map_version: u64,
     pmv_dp: Option<glow::UniformLocation>,
@@ -81,7 +88,7 @@ struct SurfaceVariant {
 }
 
 impl SurfaceVariant {
-    fn new(gl: &glow::Context, key: (bool, bool, bool, bool), program: Program, depth_projection: &Mat4) -> SurfaceVariant {
+    fn new(gl: &glow::Context, key: (bool, bool, bool, bool, bool, bool, bool), program: Program, depth_projection: &Mat4) -> SurfaceVariant {
         program.bind(gl);
         unsafe {
             for (name, unit) in [
@@ -92,6 +99,8 @@ impl SurfaceVariant {
                 ("snowSampler", 4),
                 ("quantitySampler", 5),
                 ("layerSampler", 6),
+                ("waterMomentumSampler", 7),
+                ("waterDetailSampler", 8),
             ] {
                 if let Some(loc) = program.uniform_location(name) {
                     gl.uniform_1_i32(Some(loc), unit);
@@ -330,8 +339,19 @@ impl Terrain {
         &self.color_lut_rgb
     }
 
-    fn surface_program(&mut self, gl: &glow::Context, contour: bool, water: bool, lava: bool, layers: bool) -> Result<usize, String> {
-        let key = (contour, water, lava, layers);
+    #[allow(clippy::too_many_arguments)]
+    fn surface_program(
+        &mut self,
+        gl: &glow::Context,
+        contour: bool,
+        water: bool,
+        lava: bool,
+        layers: bool,
+        realistic: bool,
+        packed_quantity: bool,
+        has_snow: bool,
+    ) -> Result<usize, String> {
+        let key = (contour, water, lava, layers, realistic, packed_quantity, has_snow);
         if let Some(i) = self.surface.iter().position(|v| v.key == key) {
             return Ok(i);
         }
@@ -349,6 +369,15 @@ impl Terrain {
             defines.push_str("#define WATER 1\n");
             if lava {
                 defines.push_str("#define LAVA 1\n");
+            }
+            if realistic {
+                defines.push_str("#define WATER_REALISTIC 1\n");
+            }
+            if packed_quantity {
+                defines.push_str("#define WATER_PACKED_QUANTITY 1\n");
+            }
+            if has_snow {
+                defines.push_str("#define WATER_HAS_SNOW 1\n");
             }
             pieces.push(gl::shader_source(&self.shaders, "SurfaceAddWaterColor.fs")?);
         }
@@ -373,7 +402,10 @@ impl Terrain {
             unsafe { gl.delete_texture(c.texture) };
         }
         let lava = water.is_some_and(|wl| wl.color[0] - wl.color[1].max(wl.color[2]) > 0.15);
-        let i = self.surface_program(gl, contour_factor.is_some(), water.is_some(), lava, layers.is_some())?;
+        let realistic = water.is_some_and(|wl| wl.realistic);
+        let packed_quantity = water.is_some_and(|wl| wl.momentum.is_none());
+        let has_snow = water.is_some_and(|wl| wl.has_snow);
+        let i = self.surface_program(gl, contour_factor.is_some(), water.is_some(), lava, layers.is_some(), realistic, packed_quantity, has_snow)?;
         let v = &mut self.surface[i];
         v.program.bind(gl);
         unsafe {
@@ -397,6 +429,15 @@ impl Terrain {
                     gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(t));
                     gl.bind_sampler(unit, Some(self.water_sampler));
                 }
+                if wl.realistic {
+                    if let Some(mom) = wl.momentum {
+                        gl.active_texture(glow::TEXTURE7);
+                        gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(mom));
+                        gl.bind_sampler(7, Some(self.water_sampler));
+                    }
+                    gl.active_texture(glow::TEXTURE8);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(wl.detail));
+                }
                 gl.uniform_2_f32_slice(v.water_cell_size.as_ref(), &wl.cell_size);
                 gl.uniform_1_f32(v.water_opacity.as_ref(), wl.opacity);
                 gl.uniform_1_f32(v.water_animation_time.as_ref(), wl.animation_time);
@@ -415,9 +456,12 @@ impl Terrain {
         }
         self.draw_grid(gl);
         unsafe {
-            if water.is_some() {
+            if let Some(wl) = water {
                 for unit in 3..=5 {
                     gl.bind_sampler(unit, None);
+                }
+                if wl.realistic && wl.momentum.is_some() {
+                    gl.bind_sampler(7, None);
                 }
             }
             gl.active_texture(glow::TEXTURE0);

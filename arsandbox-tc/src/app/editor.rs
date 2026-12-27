@@ -10,7 +10,7 @@ use super::{bindings, Sandbox, Win, ACTIONS};
 use crate::colormap::{ColorMap, Stop};
 use crate::gl::glow;
 use crate::layers::{Blend, Layer, MAX_LAYERS};
-use crate::settings::Settings;
+use crate::settings::{Settings, WaterLookMode, WaterSolver};
 use crate::world::{self, World};
 use egui::{Color32, ComboBox, DragValue, RichText, Slider, Ui};
 use glow::HasContext;
@@ -518,6 +518,34 @@ impl Form {
         let mut opacity = s.settings.water_opacity;
         if ui.add(Slider::new(&mut opacity, 0.1..=20.0).logarithmic(true).text("Depth that hides the sand (per cm)")).changed() {
             let _ = s.set("waterOpacity", &opacity.to_string());
+        }
+        ui.horizontal(|ui| {
+            ui.label("Look");
+            let mut look = s.settings.water_look;
+            ComboBox::from_id_salt("water_look").selected_text(look.as_str()).width(110.0).show_ui(ui, |ui| {
+                for m in WaterLookMode::ALL {
+                    ui.selectable_value(&mut look, m, m.as_str());
+                }
+            });
+            if look != s.settings.water_look {
+                let _ = s.set("waterLook", look.as_str());
+            }
+            ui.label("Solver");
+            let mut solver = s.settings.water_solver;
+            ComboBox::from_id_salt("water_solver").selected_text(solver.as_str()).width(110.0).show_ui(ui, |ui| {
+                for sv in WaterSolver::ALL {
+                    ui.selectable_value(&mut solver, sv, sv.as_str());
+                }
+            });
+            if solver != s.settings.water_solver {
+                if let Err(e) = s.set("waterSolver", solver.as_str()) {
+                    self.message = e;
+                }
+            }
+        });
+        if let Some(w) = &s.water {
+            let (gw, gh) = w.size();
+            ui.label(RichText::new(format!("Active water engine: {} ({gw}x{gh})", w.backend_name())).weak());
         }
         ui.label(RichText::new("Rain, drain, raising and digging the sand: see Controls, at the bottom.").weak());
         if let Some(c) = s.sculpt.as_mut().filter(|c| c.active()) {

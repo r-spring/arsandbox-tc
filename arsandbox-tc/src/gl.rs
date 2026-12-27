@@ -12,8 +12,30 @@ use std::path::Path;
 
 pub use glow;
 
-/// The GLSL version line every TC shader starts with: OpenGL 3.3 core is all the features need.
+/// The GLSL version line every TC shader starts with: OpenGL 3.3 core is all the baseline features need.
 pub const GLSL_VERSION: &str = "#version 330 core\n";
+/// The GLSL version line for OpenGL 4.3+ compute shaders.
+pub const GLSL_COMPUTE_VERSION: &str = "#version 430 core\n";
+
+/// Returns `(major, minor)` OpenGL context version.
+pub fn gl_version(gl: &glow::Context) -> (u32, u32) {
+    let v = gl.version();
+    (v.major, v.minor)
+}
+
+/// Returns true when the current OpenGL context supports GL 4.3+ compute shaders, SSBOs, and at least
+/// 16x16 workgroups with >= 16 KB shared memory.
+pub fn supports_compute(gl: &glow::Context) -> bool {
+    let (maj, min) = gl_version(gl);
+    if (maj, min) < (4, 3) {
+        return false;
+    }
+    unsafe {
+        let inv = gl.get_parameter_i32(glow::MAX_COMPUTE_WORK_GROUP_INVOCATIONS);
+        let shm = gl.get_parameter_i32(glow::MAX_COMPUTE_SHARED_MEMORY_SIZE);
+        inv >= 256 && shm >= 16384
+    }
+}
 
 /// Reads a shader piece from the shader folder.
 pub fn shader_source(dir: &Path, name: &str) -> Result<String, String> {
@@ -71,6 +93,52 @@ impl Program {
                 let log = gl.get_program_info_log(id);
                 gl.delete_program(id);
                 return Err(format!("The {label} shader does not link: {log}"));
+            }
+            let count = gl.get_active_uniforms(id);
+            let mut uniforms = HashMap::with_capacity(count as usize);
+            for i in 0..count {
+                if let Some(active) = gl.get_active_uniform(id, i) {
+                    if let Some(loc) = gl.get_uniform_location(id, &active.name) {
+                        if let Some(base) = active.name.strip_suffix("[0]") {
+                            if let Some(base_loc) = gl.get_uniform_location(id, base) {
+                                uniforms.insert(base.to_string(), base_loc);
+                            }
+                        }
+                        uniforms.insert(active.name, loc);
+                    }
+                }
+            }
+            Ok(Program { id, label: label.to_string(), uniforms })
+        }
+    }
+
+    /// Compiles and links a compute shader program (requires OpenGL 4.3+).
+    pub fn compute(gl: &glow::Context, label: &str, source: &[&str]) -> Result<Program, String> {
+        unsafe {
+            let id = gl.create_program()?;
+            let s = match gl.create_shader(glow::COMPUTE_SHADER) {
+                Ok(s) => s,
+                Err(e) => {
+                    gl.delete_program(id);
+                    return Err(e);
+                }
+            };
+            gl.shader_source(s, &source.concat());
+            gl.compile_shader(s);
+            if !gl.get_shader_compile_status(s) {
+                let log = gl.get_shader_info_log(s);
+                gl.delete_shader(s);
+                gl.delete_program(id);
+                return Err(format!("The {label} compute shader does not compile: {log}"));
+            }
+            gl.attach_shader(id, s);
+            gl.link_program(id);
+            gl.detach_shader(id, s);
+            gl.delete_shader(s);
+            if !gl.get_program_link_status(id) {
+                let log = gl.get_program_info_log(id);
+                gl.delete_program(id);
+                return Err(format!("The {label} compute shader does not link: {log}"));
             }
             let count = gl.get_active_uniforms(id);
             let mut uniforms = HashMap::with_capacity(count as usize);
@@ -153,7 +221,10 @@ pub fn column_major(m: &Mat4) -> [f32; 16] {
 }
 
 /// Creates a rectangle texture with nearest sampling and edge clamping, optionally filled.
+/// On OpenGL 4.2+, allocates immutable storage via `glTexStorage2D` so compute shaders can bind it via
+/// `glBindImageTexture` (`image2DRect`) cleanly on all drivers.
 pub fn rect_texture(gl: &glow::Context, internal: u32, w: usize, h: usize, format: u32, ty: u32, data: Option<&[u8]>) -> Result<glow::Texture, String> {
+    let immutable = gl_version(gl) >= (4, 2);
     unsafe {
         let t = gl.create_texture()?;
         gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(t));
@@ -165,9 +236,97 @@ pub fn rect_texture(gl: &glow::Context, internal: u32, w: usize, h: usize, forma
         ] {
             gl.tex_parameter_i32(glow::TEXTURE_RECTANGLE, p, v as i32);
         }
-        gl.tex_image_2d(glow::TEXTURE_RECTANGLE, 0, internal as i32, w as i32, h as i32, 0, format, ty, glow::PixelUnpackData::Slice(data));
+        if immutable {
+            gl.tex_storage_2d(glow::TEXTURE_RECTANGLE, 1, internal, w as i32, h as i32);
+            if let Some(bytes) = data {
+                gl.tex_sub_image_2d(glow::TEXTURE_RECTANGLE, 0, 0, 0, w as i32, h as i32, format, ty, glow::PixelUnpackData::Slice(Some(bytes)));
+            }
+        } else {
+            gl.tex_image_2d(glow::TEXTURE_RECTANGLE, 0, internal as i32, w as i32, h as i32, 0, format, ty, glow::PixelUnpackData::Slice(data));
+        }
         gl.bind_texture(glow::TEXTURE_RECTANGLE, None);
         Ok(t)
+    }
+}
+
+/// Non-blocking ring of `GL_TIME_ELAPSED` GPU timer queries (3-frame ring avoids stalls).
+pub struct GpuTimer {
+    queries: [glow::Query; 3],
+    in_flight: [bool; 3],
+    write: usize,
+    last_ns: u64,
+}
+
+impl GpuTimer {
+    pub fn new(gl: &glow::Context) -> Result<Self, String> {
+        unsafe {
+            let q0 = gl.create_query()?;
+            let q1 = match gl.create_query() {
+                Ok(q) => q,
+                Err(e) => {
+                    gl.delete_query(q0);
+                    return Err(e);
+                }
+            };
+            let q2 = match gl.create_query() {
+                Ok(q) => q,
+                Err(e) => {
+                    gl.delete_query(q0);
+                    gl.delete_query(q1);
+                    return Err(e);
+                }
+            };
+            Ok(GpuTimer { queries: [q0, q1, q2], in_flight: [false; 3], write: 0, last_ns: 0 })
+        }
+    }
+
+    pub fn begin(&mut self, gl: &glow::Context) {
+        let slot = self.write;
+        if self.in_flight[slot] {
+            unsafe {
+                if gl.get_query_parameter_u32(self.queries[slot], glow::QUERY_RESULT_AVAILABLE) != 0 {
+                    self.last_ns = gl.get_query_parameter_u64(self.queries[slot], glow::QUERY_RESULT);
+                    self.in_flight[slot] = false;
+                }
+            }
+        }
+        if !self.in_flight[slot] {
+            unsafe { gl.begin_query(glow::TIME_ELAPSED, self.queries[slot]) };
+        }
+    }
+
+    pub fn end(&mut self, gl: &glow::Context) {
+        let slot = self.write;
+        if !self.in_flight[slot] {
+            unsafe { gl.end_query(glow::TIME_ELAPSED) };
+            self.in_flight[slot] = true;
+        }
+        self.write = (slot + 1) % 3;
+    }
+
+    /// Most recently completed GPU duration in milliseconds (non-blocking; may lag 1-2 frames).
+    pub fn last_ms(&mut self, gl: &glow::Context) -> f64 {
+        // Harvest any ready oldest slot without blocking.
+        for offset in 0..3 {
+            let idx = (self.write + offset) % 3;
+            if self.in_flight[idx] {
+                unsafe {
+                    if gl.get_query_parameter_u32(self.queries[idx], glow::QUERY_RESULT_AVAILABLE) != 0 {
+                        self.last_ns = gl.get_query_parameter_u64(self.queries[idx], glow::QUERY_RESULT);
+                        self.in_flight[idx] = false;
+                    }
+                }
+            }
+        }
+        self.last_ns as f64 * 1.0e-6
+    }
+
+    pub fn delete(&self, gl: &glow::Context) {
+        unsafe {
+            for q in self.queries {
+                gl.delete_query(q);
+            }
+        }
     }
 }
 
