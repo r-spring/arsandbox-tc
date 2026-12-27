@@ -25,16 +25,26 @@ uniform sampler1D heightColorMapSampler;
 in float heightColorMapTexCoord; // Texture coordinate for the height color map
 #endif
 
+in vec4 boxClipDist; // TC: signed distance in cm inside each calibrated box edge (>= 0 inside)
+
 out vec4 fragColor;
 
 void main()
 	{
+	#ifndef LAYERS
+	/* TC: discard outside the calibrated BoxLayout.txt quad; keep a 1e-4 cm outward tolerance for float rounding: */
+	if(any(lessThan(boxClipDist,vec4(-1.0e-4))))
+		discard;
+	#endif
 	/* Get the fragment's color from the height color map: */
 	vec4 baseColor=texture(heightColorMapSampler,heightColorMapTexCoord);
 	
 	#ifdef LAYERS
 	/* TC: the animation layers, before the lines and the water so both stay on top: */
 	addLayers(baseColor);
+	/* Keep discard after addLayers so fwidth() runs in uniform control flow: */
+	if(any(lessThan(boxClipDist,vec4(-1.0e-4))))
+		discard;
 	#endif
 	
 	#ifdef CONTOUR_LINES
