@@ -3,7 +3,7 @@ Water2SlopeAndFluxAndDerivativeShader - Shader to compute the temporal
 derivative of the conserved quantities directly from spatial partial
 derivatives, bypassing the separate partial flux computation.
 Optionally fuses the Euler step (STEP_MODE == 1) or the Runge-Kutta +
-edge boundary + water/snow update (STEP_MODE == 2) so amortized
+edge boundary + water source update (STEP_MODE == 2) so amortized
 sub-steps run in 2 passes total with zero intermediate derivative traffic.
 Copyright (c) 2012-2025 Oliver Kreylos
 Upgraded to GLSL 3.30 core for AR Sandbox TC, 2026.
@@ -39,7 +39,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 #ifndef EDGE_MODE
 #define EDGE_MODE 1
 #endif
-/* FUSED_UPDATE: 0 = RK + edge boundary only, 1 = fused with water/snow update (used when STEP_MODE == 2) */
+/* FUSED_UPDATE: 0 = RK + edge boundary only, 1 = fused with water source update (used when STEP_MODE == 2) */
 #ifndef FUSED_UPDATE
 #define FUSED_UPDATE 0
 #endif
@@ -71,22 +71,14 @@ uniform float attenuation;
 #if STEP_MODE == 2
 uniform sampler2DRect quantityOrigSampler;
 #if FUSED_UPDATE
-uniform sampler2DRect snowSampler;
-uniform float snowLine;
-uniform float snowMelt;
 #if USE_WATER_TEX
 uniform sampler2DRect waterSampler;
 #else
 uniform float constantPrecip;
 #endif
-layout(location=0) out vec4 fragData0;
-layout(location=1) out vec4 fragData1;
-#else
-out vec4 fragColor;
 #endif
-#else
-out vec4 fragColor;
 #endif
+out vec4 fragColor;
 
 #if EXACT_G1
 vec3 calcSlopeDelta(in vec3 q0,in vec3 q1,in vec3 q2,in float cs,in float b0,in float b1)
@@ -377,7 +369,7 @@ void main()
 	newQ.yz*=attenuation;
 	fragColor=vec4(newQ,0.0);
 #else
-	/* Fused derivative + Runge-Kutta step + edge boundary (+ optional water/snow update). */
+	/* Fused derivative + Runge-Kutta step + edge boundary (+ optional water source update). */
 	vec3 qOrig=texelFetch(quantityOrigSampler,p).rgb;
 	vec3 newQ=(qOrig+q4+deriv*stepSize)*0.5;
 	newQ.yz*=attenuation;
@@ -393,7 +385,6 @@ void main()
 
 #if FUSED_UPDATE
 	float b=(b00+b10+b01+b11)*0.25;
-	float s=texelFetch(snowSampler,p).r;
 	float hOld=newQ.x-b;
 
 #if USE_WATER_TEX
@@ -401,37 +392,19 @@ void main()
 #else
 	float precip=constantPrecip;
 #endif
-	float dWater=precip;
-	float dSnow=precip*4.0; // Snow is four times fluffier than water
 
-	if(precip>0.0)
+	if(precip>=0.0)
 		{
-		float waterSnowFactor=smoothstep(snowLine-0.25,snowLine+0.25,b);
-		dWater=dWater*(1.0-waterSnowFactor);
-		dSnow=dSnow*waterSnowFactor;
-		}
-
-	float snowMeltAmount=min(snowMelt,s);
-	dSnow=dSnow-snowMeltAmount;
-	dWater=dWater+snowMeltAmount/4.0;
-
-	s=max(s+dSnow,0.0);
-
-	if(dWater>=0.0)
-		{
-		newQ.x=(hOld+dWater)+b;
+		newQ.x=(hOld+precip)+b;
 		}
 	else
 		{
-		float hNew=max(hOld+dWater,0.0);
+		float hNew=max(hOld+precip,0.0);
 		newQ.x=hNew+b;
 		newQ.yz=hOld>0.0?newQ.yz*(hNew/hOld):vec2(0.0,0.0);
 		}
 
-	fragData0=vec4(newQ,0.0);
-	fragData1=vec4(s,0.0,0.0,0.0);
-#else
-	fragColor=vec4(newQ,0.0);
 #endif
+	fragColor=vec4(newQ,0.0);
 #endif
 	}

@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 pub struct WaterLook {
     pub transform: Mat4,
     pub bathymetry: glow::Texture,
-    pub snow: glow::Texture,
     pub quantity: glow::Texture,
     pub cell_size: [f32; 2],
     pub opacity: f32,
@@ -89,7 +88,6 @@ impl SurfaceVariant {
                 ("heightColorMapSampler", 1),
                 ("pixelCornerElevationSampler", 2),
                 ("bathymetrySampler", 3),
-                ("snowSampler", 4),
                 ("quantitySampler", 5),
                 ("layerSampler", 6),
             ] {
@@ -392,7 +390,7 @@ impl Terrain {
             }
             if let Some(wl) = water {
                 gl.uniform_matrix_4_f32_slice(v.water_transform.as_ref(), false, &gl::column_major(&wl.transform));
-                for (unit, t) in [(3u32, wl.bathymetry), (4, wl.snow), (5, wl.quantity)] {
+                for (unit, t) in [(3u32, wl.bathymetry), (5, wl.quantity)] {
                     gl.active_texture(glow::TEXTURE0 + unit);
                     gl.bind_texture(glow::TEXTURE_RECTANGLE, Some(t));
                     gl.bind_sampler(unit, Some(self.water_sampler));
@@ -416,7 +414,7 @@ impl Terrain {
         self.draw_grid(gl);
         unsafe {
             if water.is_some() {
-                for unit in 3..=5 {
+                for unit in [3, 5] {
                     gl.bind_sampler(unit, None);
                 }
             }

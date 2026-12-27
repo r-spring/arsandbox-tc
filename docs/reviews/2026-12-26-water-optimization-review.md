@@ -2,6 +2,24 @@
 
 **December 26, 2026 · Codex · Peer review with Claude Fable 5.2**
 
+## Follow-up decision
+
+Snow was removed from the simulator, projector rendering, and live 3D stream. The debate below describes the prior
+build, so its recommendation to gate snow work is superseded. Elevation-based snowpack and spring meltwater runoff
+are recorded as a future optional model. [Updated water scope](../scopes/04-water.md#future-snowpack-and-spring-runoff)
+
+A fixed-step synthetic rain check produced identical water dumps with and without the retired `snowLine` and
+`snowMelt` settings. The loader reported the two old keys and continued using the rest of the configuration.
+
+Using the regenerated, hash-verified G0 inputs under llvmpipe, the pre-removal `fc06c88` build and the snow-free
+build produced identical water levels in all 307,200 cells at Maui frame 260 in `--cpp-edge-walls` mode. Both
+exceeded the original C++ tolerance at that snapshot by the same amount, with a maximum difference of
+0.00947 cm against the 0.001 cm limit. This discrepancy predates the snow removal. The full G1 run was interrupted.
+
+The release checks passed 159 tests across the completed suites and the restarted synthetic water suite, including
+the 3D viewer loopback and legacy packet decoding. The closed-box synthetic test measured −0.0020% drift. The
+archive-stream conservation test was skipped.
+
 ## Verdict
 
 Keep the current Kurganov–Petrova shallow-water solver and its two-stage Runge–Kutta update. The plan correctly identifies several places to reduce work inside the existing solver. I would start with profiling and small, same-grid changes. The proposed one-frame-old stability limit is unsafe as specified. A 320×240 grid is a credible performance preset, with physical differences that must be measured before it becomes the default. The forecast of 8–25× faster water and the frame-rate targets remain hypotheses.

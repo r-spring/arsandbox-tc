@@ -34,24 +34,11 @@ pub struct WaterSettings {
     pub global_water_add_rate: f32,
     /// cm/s removed everywhere while 2 is held.
     pub global_water_drain_rate: f32,
-    pub snow_line: f64,
-    pub snow_melt: f64,
     /// Added to every cell per second; despite the name a positive value adds water (WaterTable2's waterDeposit).
     pub evaporation_rate: f64,
     /// TC only: radius of the rain disc under the pointer, in cm (the `rainRadius` setting; Vrui used 3 x its point
     /// pick distance).
     pub rain_radius: f64,
-}
-
-/// Math::clamp: never panics, unlike f64::clamp with a reversed range.
-pub fn clamp(v: f64, min: f64, max: f64) -> f64 {
-    if v < min {
-        min
-    } else if v > max {
-        max
-    } else {
-        v
-    }
 }
 
 /// The full-area source's rate after `addWater`: the sum, held within +-3 cm/s (Sandbox.cpp).
@@ -202,8 +189,6 @@ struct StepLocs {
 struct RkLocs {
     step_size: Option<glow::UniformLocation>,
     attenuation: Option<glow::UniformLocation>,
-    snow_line: Option<glow::UniformLocation>,
-    snow_melt: Option<glow::UniformLocation>,
     constant_precip: Option<glow::UniformLocation>,
 }
 
@@ -231,13 +216,13 @@ struct Programs {
     /// Pass 1+ of 8x8 CFL reduction reading `max_step[cur].r`.
     max_step: Program,
     max_step_locs: MaxStepLocs,
-    /// Fused derivative #2 + RK + edge boundary only (no snow, zero precip).
+    /// Fused derivative #2 + RK + edge boundary only (zero precip).
     deriv_rk_pure: Program,
     deriv_rk_pure_locs: RkLocs,
-    /// Fused derivative #2 + RK + edge boundary + snow/water update from scalar `constantPrecip`.
+    /// Fused derivative #2 + RK + edge boundary + water source update from scalar `constantPrecip`.
     deriv_rk_const: Program,
     deriv_rk_const_locs: RkLocs,
-    /// Fused derivative #2 + RK + edge boundary + snow/water update reading `waterSampler`.
+    /// Fused derivative #2 + RK + edge boundary + water source update reading `waterSampler`.
     deriv_rk_water: Program,
     deriv_rk_water_locs: RkLocs,
     add: Program,
@@ -321,19 +306,15 @@ pub struct Water {
     pub attenuation: f32,
     max_step_size: f32,
     amortize_cfl: bool,
-    pub snow_line: f32,
-    pub snow_melt: f32,
     /// Added to every cell per second (`evaporationRate`, the 1 and 2 keys).
     pub water_deposit: f32,
     /// What the outermost cells do after each step.
     edges: Edges,
     clear_pending: bool,
-    /// False until any positive water/snow input or `request_clear()` occurs; dry grids skip RK2 sub-steps.
+    /// False until any positive water input or a pending clear is applied; dry grids skip RK2 sub-steps.
     has_water: bool,
-    /// False until any positive precipitation could create snow on the grid.
-    has_snow: bool,
     /// Tracks whether `look()` exposed textures that `terrain.rs` may have switched to `GL_LINEAR`.
-    last_look: Option<[glow::Texture; 3]>,
+    last_look: Option<[glow::Texture; 2]>,
     /// Cached `powf(step)` result to avoid repeated `powf` across amortized sub-steps.
     atten_cache: Option<(f32, f32, f32)>,
     /// Reusable CPU buffer for reading back the tiny final CFL reduction tile (<= 16x16 floats).
@@ -341,8 +322,6 @@ pub struct Water {
     // The double-buffered grids and their current slots; quantity has a third, scratch slot for the Euler step.
     bathymetry: [glow::Texture; 2],
     current_bathymetry: usize,
-    snow: [glow::Texture; 2],
-    current_snow: usize,
     quantity: [glow::Texture; 3],
     current_quantity: usize,
     derivative: glow::Texture,
@@ -424,7 +403,6 @@ impl Water {
         };
         // Three-channel grids are RGBA32F: core OpenGL does not promise that RGB32F can be drawn into.
         let bathymetry = [tex(glow::R32F, w - 1, h - 1, glow::RED, &[floor])?, tex(glow::R32F, w - 1, h - 1, glow::RED, &[floor])?];
-        let snow = [tex(glow::R32F, w, h, glow::RED, &[0.0])?, tex(glow::R32F, w, h, glow::RED, &[0.0])?];
         let q0 = [floor, 0.0, 0.0, 0.0];
         let quantity = [tex(glow::RGBA32F, w, h, glow::RGBA, &q0)?, tex(glow::RGBA32F, w, h, glow::RGBA, &q0)?, tex(glow::RGBA32F, w, h, glow::RGBA, &q0)?];
         let derivative = tex(glow::RGBA32F, w, h, glow::RGBA, &[0.0; 4])?;
@@ -434,7 +412,7 @@ impl Water {
         let bathymetry_fb = Framebuffer::new(gl, &bathymetry, None)?;
         let derivative_fb = Framebuffer::new(gl, &[derivative], None)?;
         let max_step_fb = [Framebuffer::new(gl, &[max_step[0]], None)?, Framebuffer::new(gl, &[max_step[1]], None)?];
-        let integration_fb = Framebuffer::new(gl, &[quantity[0], quantity[1], quantity[2], snow[0], snow[1]], None)?;
+        let integration_fb = Framebuffer::new(gl, &quantity, None)?;
         let water_fb = Framebuffer::new(gl, &[water], None)?;
 
         // The C++ program's vertex shader for whole-grid passes. Its numbers are printed in full, not with %f's six
@@ -479,11 +457,8 @@ impl Water {
             set_sampler_unit(gl, &p, "quantitySampler", 1);
             if step_mode == 2 {
                 set_sampler_unit(gl, &p, "quantityOrigSampler", 2);
-                if fused != 0 {
-                    set_sampler_unit(gl, &p, "snowSampler", 3);
-                    if use_water != 0 {
-                        set_sampler_unit(gl, &p, "waterSampler", 4);
-                    }
+                if use_water != 0 {
+                    set_sampler_unit(gl, &p, "waterSampler", 3);
                 }
             }
             Ok(p)
@@ -491,8 +466,6 @@ impl Water {
         let rk_locs_of = |p: &Program| RkLocs {
             step_size: loc(gl, p, "stepSize"),
             attenuation: loc(gl, p, "attenuation"),
-            snow_line: loc(gl, p, "snowLine"),
-            snow_melt: loc(gl, p, "snowMelt"),
             constant_precip: loc(gl, p, "constantPrecip"),
         };
 
@@ -583,20 +556,15 @@ impl Water {
             attenuation: 127.0 / 128.0,
             max_step_size: 1.0,
             amortize_cfl: settings.water_amortize_cfl,
-            snow_line: clamp(settings.snow_line, elevation.0, elevation.1) as f32,
-            snow_melt: settings.snow_melt as f32,
             water_deposit: settings.evaporation_rate as f32,
             edges,
             clear_pending: false,
             has_water: false,
-            has_snow: false,
             last_look: None,
             atten_cache: None,
             cfl_read_buf: vec![0.0; REDUCE_CPU_THRESHOLD * REDUCE_CPU_THRESHOLD],
             bathymetry,
             current_bathymetry: 0,
-            snow,
-            current_snow: 0,
             quantity,
             current_quantity: 0,
             derivative,
@@ -624,7 +592,7 @@ impl Water {
         self.integration_fb.delete(gl);
         self.water_fb.delete(gl);
         unsafe {
-            for t in self.bathymetry.into_iter().chain(self.snow).chain(self.quantity).chain(self.max_step).chain([self.derivative, self.water]) {
+            for t in self.bathymetry.into_iter().chain(self.quantity).chain(self.max_step).chain([self.derivative, self.water]) {
                 gl.delete_texture(t);
             }
             gl.delete_buffer(self.add_vbo);
@@ -668,17 +636,6 @@ impl Water {
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb.id));
             gl.draw_buffers(&[glow::COLOR_ATTACHMENT0 + attachment]);
-            if let Some((w, h)) = viewport {
-                gl.viewport(0, 0, w as i32, h as i32);
-            }
-        }
-    }
-
-    /// Selects a frame buffer, two draw buffer attachments, and optionally updates the viewport.
-    fn target2(gl: &glow::Context, fb: &Framebuffer, a0: u32, a1: u32, viewport: Option<(usize, usize)>) {
-        unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb.id));
-            gl.draw_buffers(&[glow::COLOR_ATTACHMENT0 + a0, glow::COLOR_ATTACHMENT0 + a1]);
             if let Some((w, h)) = viewport {
                 gl.viewport(0, 0, w as i32, h as i32);
             }
@@ -833,48 +790,29 @@ impl Water {
             self.draw_adders(gl, step, adders, culling);
             unsafe { gl.bind_vertex_array(Some(self.quad.vao)) };
         }
-        let need_update = has_rain_disc || self.has_snow || constant_precip != 0.0 || self.edges == Edges::CppWalls;
-        let s = self.current_snow;
-        if !need_update {
-            Self::target1(gl, &self.integration_fb, 1 - cur as u32, None);
-            self.programs.deriv_rk_pure.bind(gl);
-            unsafe {
-                gl.uniform_1_f32(self.programs.deriv_rk_pure_locs.step_size.as_ref(), step);
-                gl.uniform_1_f32(self.programs.deriv_rk_pure_locs.attenuation.as_ref(), attenuation);
-            }
-            bind_unit(gl, 0, self.bathymetry[cb]);
-            bind_unit(gl, 1, self.quantity[2]);
-            bind_unit(gl, 2, self.quantity[cur]);
-            self.draw_quad_bound(gl);
-            self.current_quantity = 1 - cur;
+        // Keep the zero-source water update in legacy mode for its reference arithmetic order.
+        let (prog, locs) = if has_rain_disc {
+            (&self.programs.deriv_rk_water, &self.programs.deriv_rk_water_locs)
+        } else if constant_precip != 0.0 || self.edges == Edges::CppWalls {
+            (&self.programs.deriv_rk_const, &self.programs.deriv_rk_const_locs)
         } else {
-            let (prog, locs) = if has_rain_disc {
-                (&self.programs.deriv_rk_water, &self.programs.deriv_rk_water_locs)
-            } else {
-                (&self.programs.deriv_rk_const, &self.programs.deriv_rk_const_locs)
-            };
-            Self::target2(gl, &self.integration_fb, 1 - cur as u32, 3 + 1 - s as u32, None);
-            prog.bind(gl);
-            unsafe {
-                gl.uniform_1_f32(locs.step_size.as_ref(), step);
-                gl.uniform_1_f32(locs.attenuation.as_ref(), attenuation);
-                gl.uniform_1_f32(locs.snow_line.as_ref(), self.snow_line);
-                gl.uniform_1_f32(locs.snow_melt.as_ref(), self.snow_melt * step);
-                if !has_rain_disc {
-                    gl.uniform_1_f32(locs.constant_precip.as_ref(), constant_precip);
-                }
-            }
-            bind_unit(gl, 0, self.bathymetry[cb]);
-            bind_unit(gl, 1, self.quantity[2]);
-            bind_unit(gl, 2, self.quantity[cur]);
-            bind_unit(gl, 3, self.snow[s]);
-            if has_rain_disc {
-                bind_unit(gl, 4, self.water);
-            }
-            self.draw_quad_bound(gl);
-            self.current_snow = 1 - s;
-            self.current_quantity = 1 - cur;
+            (&self.programs.deriv_rk_pure, &self.programs.deriv_rk_pure_locs)
+        };
+        Self::target1(gl, &self.integration_fb, 1 - cur as u32, None);
+        prog.bind(gl);
+        unsafe {
+            gl.uniform_1_f32(locs.step_size.as_ref(), step);
+            gl.uniform_1_f32(locs.attenuation.as_ref(), attenuation);
+            gl.uniform_1_f32(locs.constant_precip.as_ref(), constant_precip);
         }
+        bind_unit(gl, 0, self.bathymetry[cb]);
+        bind_unit(gl, 1, self.quantity[2]);
+        bind_unit(gl, 2, self.quantity[cur]);
+        if has_rain_disc {
+            bind_unit(gl, 3, self.water);
+        }
+        self.draw_quad_bound(gl);
+        self.current_quantity = 1 - cur;
         unsafe { gl.bind_vertex_array(None) };
         step
     }
@@ -960,7 +898,6 @@ impl Water {
         let positive_input = self.water_deposit > 0.0 || adders.global > 0.0 || adders.rain.as_ref().is_some_and(|r| r.strength > 0.0);
         if positive_input {
             self.has_water = true;
-            self.has_snow = true;
         }
         if !self.has_water && !self.clear_pending {
             Self::done(gl);
@@ -1000,15 +937,6 @@ impl Water {
         self.has_water
     }
 
-    pub fn has_snow(&self) -> bool {
-        self.has_snow
-    }
-
-    /// Current `(bathymetry, quantity, snow)` rectangle textures for remote 3D streaming readback.
-    pub fn textures(&self) -> (glow::Texture, glow::Texture, glow::Texture) {
-        (self.bathymetry[self.current_bathymetry], self.quantity[self.current_quantity], self.snow[self.current_snow])
-    }
-
     /// Converts a grid-space `(x, y)` coordinate (cm from the domain's lower-left corner) onto the camera-space base plane.
     pub fn grid_to_camera(&self, xy: [f32; 2]) -> Vec3 {
         geom::transform_point(&self.base_inverse, [self.domain_min[0] + xy[0] as f64, self.domain_min[1] + xy[1] as f64, 0.0])
@@ -1018,13 +946,11 @@ impl Water {
     pub fn look(&mut self, gl: &glow::Context, opacity: f32, animation_time: f32) -> WaterLook {
         self.apply_pending_clear(gl);
         let b = self.bathymetry[self.current_bathymetry];
-        let s = self.snow[self.current_snow];
         let q = self.quantity[self.current_quantity];
-        self.last_look = Some([b, s, q]);
+        self.last_look = Some([b, q]);
         WaterLook {
             transform: self.texture_transform,
             bathymetry: b,
-            snow: s,
             quantity: q,
             cell_size: self.cell_size,
             opacity,

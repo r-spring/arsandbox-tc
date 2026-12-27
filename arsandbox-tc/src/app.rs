@@ -240,8 +240,6 @@ fn water_settings(s: &Settings) -> WaterSettings {
         rain_strength: s.rain_strength as f32,
         global_water_add_rate: s.global_water_add_rate as f32,
         global_water_drain_rate: s.global_water_drain_rate as f32,
-        snow_line: s.snow_line,
-        snow_melt: s.snow_melt,
         evaporation_rate: s.evaporation_rate,
         rain_radius: s.rain_radius,
     }
@@ -311,9 +309,6 @@ struct Sandbox {
     /// Sand raised and dug with the mouse; the left and right buttons held.
     sculpt: Option<Sculpt>,
     sculpt_buttons: [bool; 2],
-    /// The ranges the C++ water dialog's sliders hold `snowLine` and `snowMelt` to.
-    snow_line_range: (f64, f64),
-    snow_melt_max: f64,
     sand_changed: bool,
     last_frame: Option<Instant>,
     /// The settings as the sandbox started, which a world's look goes back to before it sets its own.
@@ -470,7 +465,6 @@ impl Sandbox {
         } else {
             None
         };
-        let snow_melt_max = 10f64.powf((water_settings.snow_melt as f32 as f64).log10().ceil() + 1.0);
 
         let matrix = opts.projector_matrix.clone().or_else(|| {
             let p = in_dir(&dir, &s.projector_matrix_file);
@@ -531,8 +525,7 @@ impl Sandbox {
                 let quant = QuantRange::with_margin(elevation.0 as f32, elevation.1 as f32);
                 let fps = opts.remote_fps.unwrap_or(s.remote_fps).clamp(1, 60) as f32;
                 let has_water = water.as_ref().is_some_and(Water::has_water);
-                let has_snow = water.as_ref().is_some_and(Water::has_snow);
-                let server = RemoteServer::start(addr, grid_size, cell_size, quant, fps, has_water, has_snow)?;
+                let server = RemoteServer::start(addr, grid_size, cell_size, quant, fps, has_water)?;
                 let rb = AsyncReadback::new(&gl, grid_size, &layout, elevation, water.is_some())?;
                 say(&format!("REMOTEPORT {}", server.port()));
                 log::info(&format!("3D remote streaming listening on {} ({}x{} @ {:.0} fps)", server.addr(), grid_size.0, grid_size.1, fps));
@@ -576,8 +569,6 @@ impl Sandbox {
             pointer: None,
             sculpt,
             sculpt_buttons: [false; 2],
-            snow_line_range: elevation,
-            snow_melt_max,
             sand_changed: false,
             last_frame: None,
             start_settings: s.clone(),
@@ -735,15 +726,14 @@ impl Sandbox {
             "rainRadius" => Ok(ws.rain_radius = s.rain_radius),
             "globalWaterAddRate" => Ok(ws.global_water_add_rate = s.global_water_add_rate as f32),
             "globalWaterDrainRate" => Ok(ws.global_water_drain_rate = s.global_water_drain_rate as f32),
-            "waterAttenuation" | "evaporationRate" | "snowLine" | "snowMelt" => {
+            "waterAttenuation" | "evaporationRate" => {
                 // Water-table values; without a water table there is nothing to change, as in the C++ program.
                 if let Some(w) = self.water.as_mut() {
-                    match name {
-                        "waterAttenuation" => w.attenuation = (1.0 - s.water_attenuation) as f32,
+                    if name == "waterAttenuation" {
+                        w.attenuation = (1.0 - s.water_attenuation) as f32;
+                    } else {
                         // Rain and drain keys held now keep their share; they take it back on release.
-                        "evaporationRate" => w.water_deposit = s.evaporation_rate as f32 + self.deposit_keys.iter().flatten().sum::<f32>(),
-                        "snowLine" => w.snow_line = water::clamp(s.snow_line, self.snow_line_range.0, self.snow_line_range.1) as f32,
-                        _ => w.snow_melt = water::clamp(s.snow_melt, 0.0, self.snow_melt_max) as f32,
+                        w.water_deposit = s.evaporation_rate as f32 + self.deposit_keys.iter().flatten().sum::<f32>();
                     }
                 }
                 Ok(())
@@ -1014,9 +1004,7 @@ impl Sandbox {
                             app_time_ms,
                             bathymetry: captured.bathymetry,
                             water_level: captured.water_level,
-                            snow_height: captured.snow_height,
                             has_water: captured.has_water,
-                            has_snow: captured.has_snow,
                         });
                     }
                 }

@@ -127,7 +127,6 @@ Water shading function:
 **********************/
 
 uniform sampler2DRect bathymetrySampler;
-uniform sampler2DRect snowSampler;
 uniform sampler2DRect quantitySampler;
 uniform vec2 waterCellSize;
 uniform float waterOpacity;
@@ -160,31 +159,8 @@ void addWaterColor(in vec2 fragCoord,inout vec4 baseColor)
 	/* Fetch the water surface height w (r channel of the water quantity): */
 	float waterLevel=texture(quantitySampler,waterTexCoord).r-b;
 	
-	/* Retrieve the snow height above this fragment: */
-	float snowLevel=texture(snowSampler,waterTexCoord).r;
-	
-	/* Check if the surface is under water and/or snow: */
-	if(snowLevel>1.0e-4)
-		{
-		/* Calculate the snow color: */
-		#if 0
-		float sxp=texture(snowSampler,vec2(waterTexCoord.x+1.0,waterTexCoord.y)).r+texture(bathymetrySampler,vec2(waterTexCoord.x+0.5,waterTexCoord.y-0.5)).r;
-		float sxm=texture(snowSampler,vec2(waterTexCoord.x-1.0,waterTexCoord.y)).r+texture(bathymetrySampler,vec2(waterTexCoord.x-1.5,waterTexCoord.y-0.5)).r;
-		float syp=texture(snowSampler,vec2(waterTexCoord.x,waterTexCoord.y+1.0)).r+texture(bathymetrySampler,vec2(waterTexCoord.x-0.5,waterTexCoord.y+0.5)).r;
-		float sym=texture(snowSampler,vec2(waterTexCoord.x,waterTexCoord.y-1.0)).r+texture(bathymetrySampler,vec2(waterTexCoord.x-0.5,waterTexCoord.y-1.5)).r;
-		vec3 sn=normalize(vec3((sxm-sxp)*waterCellSize.y,(sym-syp)*waterCellSize.x,2.0*waterCellSize.x*waterCellSize.y));
-		float colorS=pow(dot(sn,WATER_LIGHT_DIR),100.0)*0.25+0.75;
-		
-		vec4 snowColor=vec4(colorS,colorS,colorS,1.0);
-		#else
-		vec4 snowColor=vec4(1.0,1.0,1.0,1.0);
-		#endif
-		
-		/* Mix the snow color with the base surface color based on the snow level: */
-		baseColor=mix(baseColor,snowColor,min(snowLevel*waterOpacity*2.0,1.0));
-		}
-	
-	if(waterLevel>snowLevel+1.0e-4)
+	/* Check if the surface is under water: */
+	if(waterLevel>1.0e-4)
 		{
 		/* Effective water color / specular, possibly modified by the lava effect below
 		   (an exact no-op for a non-red waterColor, compiled out when !LAVA). */
@@ -281,6 +257,6 @@ void addWaterColor(in vec2 fragCoord,inout vec4 baseColor)
 		vec4 finalWaterColor=vec4(effectiveWaterColor + waterReflectionColor * effectiveSpecular, 1.0);
 		
 		/* Mix the water color with the base surface color based on the water level: */
-		baseColor=mix(baseColor,finalWaterColor,min((waterLevel-snowLevel)*waterOpacity,1.0));
+		baseColor=mix(baseColor,finalWaterColor,min(waterLevel*waterOpacity,1.0));
 		}
 	}

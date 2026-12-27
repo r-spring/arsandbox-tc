@@ -90,7 +90,7 @@ fn run_synthetic(tag: &str, scene: &str, settings_toml: &str, extra_args: &[&str
 }
 
 /// Synthetic `maui` closed-box conservation check (no external stream files required): verifies the dry-grid fast
-/// path, `rk_const` fused global-water pass, `rk_pure` / snow-enabled settling over 1,000 sub-steps, and zero NaN/Inf.
+/// path, `rk_const` fused global-water pass, `rk_pure` settling over 1,000 sub-steps, and zero NaN/Inf.
 #[test]
 fn synthetic_closed_box_keeps_its_water() {
     if std::env::var("ARSANDBOX_TC_GL_TESTS").as_deref() != Ok("1") {
@@ -124,17 +124,17 @@ fn synthetic_closed_box_keeps_its_water() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Exercises steep slopes (`volcano`), heavy rain (`+3.0 cm/s`), heavy drain (`-3.0 cm/s`), snow accumulation and melt,
-/// evaporation, and open drain walls (`waterEdgeWalls = false`) checking numerical stability and zero NaN/Inf.
+/// Exercises steep slopes (`volcano`), heavy rain (`+3.0 cm/s`), heavy drain (`-3.0 cm/s`), evaporation,
+/// and open drain walls (`waterEdgeWalls = false`) checking numerical stability and zero NaN/Inf.
 #[test]
-fn synthetic_heavy_rain_drain_snow_and_steep_slope_stay_finite() {
+fn synthetic_heavy_rain_drain_and_steep_slope_stay_finite() {
     if std::env::var("ARSANDBOX_TC_GL_TESTS").as_deref() != Ok("1") {
         return;
     }
     let dir = std::env::temp_dir().join(format!("arsandbox-tc-water-stress-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (wet, drained) = (dir.join("wet.dump"), dir.join("drained.dump"));
-    let settings = "colorMode = \"plain\"\nwaterEdgeWalls = false\nwaterAmortizeCfl = false\nsnowLine = 2\nsnowMelt = 0.25\nevaporationRate = -0.05\n";
+    let settings = "colorMode = \"plain\"\nwaterEdgeWalls = false\nwaterAmortizeCfl = false\nevaporationRate = -0.05\n";
     let script = format!(
         "2 waterClear\n10 addWater 3.0\n40 dumpWater {}\n45 addWater -3.0\n50 addWater -3.0\n90 dumpWater {}\n",
         wet.display(),
