@@ -73,7 +73,9 @@ pub const TABLE: &[Def] = &[
     // it (Sandbox.cpp:1347-1380). Port that before allowing other values.
     d("scaleFactor", Float, 100.0, 100.0, "100", "percent", "Size of the box's units: 100, centimetres, in this version."),
     // The water (part 4).
-    d("waterTableSize", Size, 16.0, 4096.0, "640 480", "cells", "Width and height of the water grid."),
+    d("waterTableSize", Size, 16.0, 4096.0, "320 240", "cells", "Width and height of the water grid (320 240 default for fast L2-resident physics; 640 480 for full reference detail)."),
+    d("waterSolver", Choice(&["auto", "compute", "fragment", "eco", "reference"]), 0.0, 0.0, "auto", "", "Water physics backend: auto (GL 4.3+ compute else fragment), compute, fragment, eco (fast local inertial), or reference (original parity)."),
+    d("waterLook", Choice(&["realistic", "classic"]), 0.0, 0.0, "realistic", "", "Water surface shading: realistic (bicubic upsampling, flow ripples, caustics, foam, Beer-Lambert depth) or classic (original flat tint + glint)."),
     d("waterSpeed", Float, 0.0, 10.0, "1", "simulated seconds per second", "Speed of the water; 0 at start leaves the water out."),
     d("waterMaxSteps", Int, 0.0, 200.0, "30", "steps", "Most simulation sub-steps per frame."),
     d("waterMinTimeStep", Float, 0.0, 1.0, "0", "s", "Smallest sub-step; 0 lets the simulation choose."),
@@ -135,12 +137,56 @@ pub const TABLE: &[Def] = &[
     d("showRemoteViewers", Bool, 0.0, 0.0, "false", "", "Show a faint blue disc on the sand beneath connected remote 3D viewers."),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ColorMode {
     Auto,
     Srgb,
     Plain,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WaterSolver {
+    #[default]
+    Auto,
+    Compute,
+    Fragment,
+    Eco,
+    Reference,
+}
+
+impl WaterSolver {
+    pub const ALL: [WaterSolver; 5] = [WaterSolver::Auto, WaterSolver::Compute, WaterSolver::Fragment, WaterSolver::Eco, WaterSolver::Reference];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WaterSolver::Auto => "auto",
+            WaterSolver::Compute => "compute",
+            WaterSolver::Fragment => "fragment",
+            WaterSolver::Eco => "eco",
+            WaterSolver::Reference => "reference",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WaterLookMode {
+    #[default]
+    Realistic,
+    Classic,
+}
+
+impl WaterLookMode {
+    pub const ALL: [WaterLookMode; 2] = [WaterLookMode::Realistic, WaterLookMode::Classic];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WaterLookMode::Realistic => "realistic",
+            WaterLookMode::Classic => "classic",
+        }
+    }
 }
 
 /// The settings as typed values. Field names are TABLE's names in snake case; TABLE holds everything else.
@@ -154,6 +200,8 @@ pub struct Settings {
     pub elevation_range: [f64; 2],
     pub scale_factor: f64,
     pub water_table_size: [u32; 2],
+    pub water_solver: WaterSolver,
+    pub water_look: WaterLookMode,
     pub water_speed: f64,
     pub water_max_steps: u32,
     pub water_min_time_step: f64,
@@ -500,13 +548,16 @@ mod tests {
             assert!(TABLE[..i].iter().all(|b| !b.name.eq_ignore_ascii_case(a.name)), "{} twice", a.name);
         }
         assert!(defaults.water_edge_walls, "etc/SARndbox.cfg turns the walls on, against the code's default");
-        assert_eq!((defaults.water_table_size, defaults.color_mode, defaults.height_map_plane), ([640, 480], ColorMode::Auto, None));
+        assert_eq!(
+            (defaults.water_table_size, defaults.water_solver, defaults.water_look, defaults.color_mode, defaults.height_map_plane),
+            ([320, 240], WaterSolver::Auto, WaterLookMode::Realistic, ColorMode::Auto, None)
+        );
     }
 
     #[test]
     fn default_file_loads_back_as_the_defaults() {
         let text = default_file();
-        for line in ["waterSpeed = 1.0\n", "waterTableSize = [640, 480]\n", "# heightMapPlane = (not set)\n", "source = \"kinect\"\n"] {
+        for line in ["waterSpeed = 1.0\n", "waterTableSize = [320, 240]\n", "waterSolver = \"auto\"\n", "waterLook = \"realistic\"\n", "# heightMapPlane = (not set)\n", "source = \"kinect\"\n"] {
             assert!(text.contains(line), "{line}");
         }
         assert!(text.contains("# Height between contour lines. (cm, 0.1 to 100)\n"));
@@ -523,7 +574,9 @@ mod tests {
             hysteresis = 0.2
             elevationRange = [-10.0, 25.0]
             scaleFactor = 100
-            waterTableSize = [320, 240]
+            waterTableSize = [640, 480]
+            waterSolver = "eco"
+            waterLook = "classic"
             waterSpeed = 50.0
             waterMaxSteps = 40
             waterMinTimeStep = 0.001
@@ -585,7 +638,9 @@ mod tests {
             hysteresis: 0.2,
             elevation_range: [-10.0, 25.0],
             scale_factor: 100.0,
-            water_table_size: [320, 240],
+            water_table_size: [640, 480],
+            water_solver: WaterSolver::Eco,
+            water_look: WaterLookMode::Classic,
             water_speed: 10.0,
             water_max_steps: 40,
             water_min_time_step: 0.001,
@@ -672,7 +727,12 @@ mod tests {
         s.set("projectorScreen", "DP-2").unwrap();
         assert_eq!(s.get("heightMapPlane").unwrap(), "0.0 0.0 1.0 -120.0");
         assert_eq!(s.get("elevationRange").unwrap(), "-10.0 25.0");
-        assert_eq!(s.get("waterTableSize").unwrap(), "640 480");
+        assert_eq!(s.get("waterTableSize").unwrap(), "320 240");
+        assert_eq!(s.get("waterSolver").unwrap(), "auto");
+        assert_eq!(s.get("waterLook").unwrap(), "realistic");
+        s.set("waterSolver", "compute").unwrap();
+        s.set("waterLook", "classic").unwrap();
+        assert_eq!((s.water_solver, s.water_look), (WaterSolver::Compute, WaterLookMode::Classic));
         assert_eq!((s.use_contour_lines, s.source.as_str(), s.color_mode), (false, "file:/data/rec 1", ColorMode::Srgb));
         assert_eq!(s.set("elevationRange", "25 -10"), Err("elevationRange needs the low value first".into()));
         assert_eq!(s.set("heightMapPlane", "0 0 0 5"), Err("heightMapPlane needs a normal: its first three numbers cannot all be 0".into()));

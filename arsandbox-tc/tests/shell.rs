@@ -69,6 +69,11 @@ fn every_command_gets_its_answer() {
     let cases: &[(&str, &str)] = &[
         ("waterSpeed 1.5", "ok"),
         ("waterMaxSteps 20", "ok"),
+        ("waterLook classic", "ok"),
+        ("get waterLook", "classic"),
+        ("waterLook realistic", "ok"),
+        ("waterSolver fragment", "ok"),
+        ("waterSolver auto", "ok"),
         ("waterAttenuation 0.01", "ok"),
         ("rainStrength 0.5", "ok"),
         ("evaporationRate 0", "ok"),

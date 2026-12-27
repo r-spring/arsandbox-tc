@@ -79,6 +79,8 @@ const SETTING_WORDS: &[(&str, &str)] = &[
     ("contourLineSpacing", "contourLineSpacing"),
     ("waterColor", "waterColor"),
     ("waterReflectionColor", "waterReflectionColor"),
+    ("waterLook", "waterLook"),
+    ("waterSolver", "waterSolver"),
 ];
 
 /// Every other word of the C++ control pipe: features that come in later versions.

@@ -23,8 +23,10 @@ window of its own, as tall as what it shows. Close it when you are done; the san
   sand at that height gets. Click a colour to change it, drag a height to move it, add or remove rows. Changed colours
   are kept when you save the world, as a colour map of the same name.
 - **Contour lines**: on or off, and how far apart.
-- **Water**: its colour, the colour of its glints, and how deep water must be to hide the sand. The editor lists the
-  water keys: `1` rain everywhere and `2` drain, `R` rain and `F` dry under the mouse, all while held.
+- **Water**: its colour, the colour of its glints, how deep water must be to hide the sand, **Look** (`realistic`
+  with bicubic upsampling, flow-advected ripples, Beer–Lambert depth tint, caustics, and foam, or `classic`), and
+  **Solver** (`auto`, `compute`, `fragment`, `eco`, or `reference`). The editor lists the water keys: `1` rain
+  everywhere and `2` drain, `R` rain and `F` dry under the mouse, all while held.
 - **Sculpting**: hold the left mouse button over the sand to raise it, the right button to dig (both can be rebound in **Controls**). Undo the sculpting
   smooths it all away. The sculpted sand is shown, rained on and animated like real sand, on a camera too; it is not
   kept when the sandbox stops.
@@ -72,7 +74,7 @@ heights = [-5.0, 2.0]
 ```
 
 A world can set `heightColorMap`, `useContourLines`, `contourLineSpacing`, `waterColor`, `waterReflectionColor`,
-`waterOpacity`, `waterSpeed`, `waterAttenuation`, `evaporationRate` and `rainStrength`; what it leaves out is taken
+`waterOpacity`, `waterLook`, `waterSpeed`, `waterAttenuation`, `evaporationRate` and `rainStrength`; what it leaves out is taken
 from `sandbox.toml`. Writing your own animation: see `share/shaders/animations/README.md` in the program's folder.
 
 ## Not in this version

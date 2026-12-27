@@ -13,11 +13,11 @@ use crate::control::{self, Command, ControlPort, Request};
 use crate::depth::{self, file::DepthFile, file::FileSource, mark_no_reading, DepthSource, RawFrame};
 use crate::filter::{FilterSettings, FilterThread, FrameFilter};
 use crate::geom::{self, Mat4, Plane, Vec3};
-use crate::gl::glow;
+use crate::gl::{glow, GpuTimer};
 use crate::pad::Pads;
 use crate::picture::Picture;
 use crate::sculpt::Sculpt;
-use crate::settings::{self, ColorMode, Settings};
+use crate::settings::{self, ColorMode, Settings, WaterLookMode, WaterSolver};
 use crate::setup::{projector, ui::SCREEN_FILE, ui::WINDOW_FILE};
 use crate::layers::{Layer, Layers, WaterGrids};
 use crate::remote::readback::{self, AsyncReadback};
@@ -230,6 +230,8 @@ fn color_plane(s: &Settings, layout: &BoxLayout) -> Plane {
 fn water_settings(s: &Settings) -> WaterSettings {
     WaterSettings {
         water_table_size: (s.water_table_size[0] as usize, s.water_table_size[1] as usize),
+        water_solver: s.water_solver,
+        water_look: s.water_look,
         water_speed: s.water_speed,
         water_max_steps: s.water_max_steps,
         water_min_time_step: s.water_min_time_step as f32,
@@ -244,6 +246,63 @@ fn water_settings(s: &Settings) -> WaterSettings {
         snow_melt: s.snow_melt,
         evaporation_rate: s.evaporation_rate,
         rain_radius: s.rain_radius,
+    }
+}
+
+/// Optional non-blocking per-pass GPU timer ring enabled by `SARNDBOX_BENCH=1`.
+struct BenchProfiler {
+    water: GpuTimer,
+    layers: GpuTimer,
+    terrain: GpuTimer,
+    frames: u64,
+    sum_frame_ms: f64,
+    sum_water_ms: f64,
+    sum_layers_ms: f64,
+    sum_terrain_ms: f64,
+    sum_steps: u64,
+}
+
+impl BenchProfiler {
+    fn new(gl: &glow::Context) -> Option<Self> {
+        if std::env::var("SARNDBOX_BENCH").as_deref() != Ok("1") {
+            return None;
+        }
+        let water = GpuTimer::new(gl).ok()?;
+        let layers = match GpuTimer::new(gl) {
+            Ok(t) => t,
+            Err(_) => {
+                water.delete(gl);
+                return None;
+            }
+        };
+        let terrain = match GpuTimer::new(gl) {
+            Ok(t) => t,
+            Err(_) => {
+                water.delete(gl);
+                layers.delete(gl);
+                return None;
+            }
+        };
+        Some(BenchProfiler { water, layers, terrain, frames: 0, sum_frame_ms: 0.0, sum_water_ms: 0.0, sum_layers_ms: 0.0, sum_terrain_ms: 0.0, sum_steps: 0 })
+    }
+
+    fn delete(&self, gl: &glow::Context) {
+        if self.frames > 0 {
+            let n = self.frames as f64;
+            eprintln!(
+                "BENCH_SUMMARY frames={} avg_ms={:.3} fps={:.1} water_gpu_ms={:.3} layers_gpu_ms={:.3} terrain_gpu_ms={:.3} avg_steps={:.2}",
+                self.frames,
+                self.sum_frame_ms / n,
+                1000.0 / (self.sum_frame_ms / n).max(1.0e-6),
+                self.sum_water_ms / n,
+                self.sum_layers_ms / n,
+                self.sum_terrain_ms / n,
+                self.sum_steps as f64 / n,
+            );
+        }
+        self.water.delete(gl);
+        self.layers.delete(gl);
+        self.terrain.delete(gl);
     }
 }
 
@@ -292,7 +351,9 @@ struct Sandbox {
     screenshots: Vec<(u64, PathBuf)>,
     frames: Option<u64>,
     fixed_step: Option<f64>,
+    shaders: PathBuf,
     etc: PathBuf,
+    bench: Option<BenchProfiler>,
     pending_dumps: Vec<(DumpKind, PathBuf)>,
     /// Lines shown on screen over the sand, such as "no camera".
     notices: Vec<String>,
@@ -462,7 +523,13 @@ impl Sandbox {
 
         let mut terrain = Terrain::new(&gl, &opts.shaders, depth_size, &intrinsics, &layout.base_plane)?;
         terrain.set_color_map(&gl, &map, &color_plane(&s, &layout));
-        let water_settings = WaterSettings { cpp_edge_walls: opts.cpp_edge_walls, ..water_settings(&s) };
+        let mut water_settings = WaterSettings { cpp_edge_walls: opts.cpp_edge_walls, ..water_settings(&s) };
+        if opts.cpp_edge_walls {
+            // G1 C++ parity flag forces original 640x480 reference solver and classic flat shading.
+            water_settings.water_table_size = (640, 480);
+            water_settings.water_solver = WaterSolver::Reference;
+            water_settings.water_look = WaterLookMode::Classic;
+        }
         let water = if water_settings.water_speed > 0.0 {
             let mut w = Water::new(&gl, &opts.shaders, &water_settings, &layout, elevation)?;
             w.attenuation = (1.0 - s.water_attenuation) as f32;
@@ -470,6 +537,7 @@ impl Sandbox {
         } else {
             None
         };
+        let bench = BenchProfiler::new(&gl);
         let snow_melt_max = 10f64.powf((water_settings.snow_melt as f32 as f64).log10().ceil() + 1.0);
 
         let matrix = opts.projector_matrix.clone().or_else(|| {
@@ -564,7 +632,9 @@ impl Sandbox {
             screenshots: opts.screenshots.clone(),
             frames: opts.frames,
             fixed_step: opts.fixed_step,
+            shaders: opts.shaders.clone(),
             etc: opts.etc.clone(),
+            bench,
             pending_dumps: Vec::new(),
             notices,
             quit: false,
@@ -727,8 +797,28 @@ impl Sandbox {
         let (s, ws) = (&self.settings, &mut self.water_settings);
         let applied = match name {
             // Read where they are used, each frame.
-            "useContourLines" | "contourLineSpacing" | "waterOpacity" | "waterColor" | "waterReflectionColor" | "showRemoteViewers" => Ok(()),
+            "useContourLines" | "contourLineSpacing" | "waterOpacity" | "waterColor" | "waterReflectionColor" | "waterLook" | "showRemoteViewers" => Ok(()),
             "heightColorMap" | "heightMapPlane" => self.load_color_map(),
+            "waterSolver" => {
+                ws.water_solver = s.water_solver;
+                if let Some(old_w) = self.water.take() {
+                    old_w.delete(&self.gl);
+                    match Water::new(&self.gl, &self.shaders, ws, &self.layout, self.snow_line_range) {
+                        Ok(mut w) => {
+                            w.attenuation = (1.0 - s.water_attenuation) as f32;
+                            w.water_deposit = s.evaporation_rate as f32 + self.deposit_keys.iter().flatten().sum::<f32>();
+                            w.set_snow_line(s.snow_line, self.snow_line_range);
+                            w.snow_melt = water::clamp(s.snow_melt, 0.0, self.snow_melt_max) as f32;
+                            self.water = Some(w);
+                            self.sand_changed = true;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(())
+                }
+            }
             "waterSpeed" => Ok(ws.water_speed = s.water_speed),
             "waterMaxSteps" => Ok(ws.water_max_steps = s.water_max_steps),
             "rainStrength" => Ok(ws.rain_strength = s.rain_strength as f32),
@@ -742,7 +832,7 @@ impl Sandbox {
                         "waterAttenuation" => w.attenuation = (1.0 - s.water_attenuation) as f32,
                         // Rain and drain keys held now keep their share; they take it back on release.
                         "evaporationRate" => w.water_deposit = s.evaporation_rate as f32 + self.deposit_keys.iter().flatten().sum::<f32>(),
-                        "snowLine" => w.snow_line = water::clamp(s.snow_line, self.snow_line_range.0, self.snow_line_range.1) as f32,
+                        "snowLine" => w.set_snow_line(s.snow_line, self.snow_line_range),
                         _ => w.snow_melt = water::clamp(s.snow_melt, 0.0, self.snow_melt_max) as f32,
                     }
                 }
@@ -920,15 +1010,23 @@ impl Sandbox {
         let now = Instant::now();
         // Clamp live frame deltas to avoid spiral-of-death or giant surges after a stall or sleep.
         let frame_time = self.last_frame.map_or(0.0, |t| now.duration_since(t).as_secs_f64()).min(0.1);
+        let wall_ms = self.last_frame.map_or(0.0, |t| now.duration_since(t).as_secs_f64() * 1000.0);
         self.last_frame = Some(now);
         let ws = &self.water_settings;
         let rain = self.pointer_rain().filter(|r| r.strength.is_finite() && r.strength != 0.0);
+        let sync_cfl = self.fixed_step.is_some() && self.bench.is_none();
+        if let Some(b) = self.bench.as_mut() {
+            b.water.begin(&self.gl);
+        }
         if let Some(water) = &mut self.water {
             // Sandbox::addGlobalWater runs only while the simulation does.
             let global = if ws.water_speed > 0.0 { self.global_water_rate / ws.water_speed as f32 } else { 0.0 };
             let total = (self.fixed_step.unwrap_or(frame_time) * ws.water_speed) as f32;
             let sand_changed = std::mem::take(&mut self.sand_changed);
-            water.run_frame(&self.gl, &self.terrain, sand_changed, total, ws.water_max_steps, &Adders { global, rain });
+            water.run_frame(&self.gl, &self.terrain, sand_changed, total, ws.water_max_steps, &Adders { global, rain }, sync_cfl);
+        }
+        if let Some(b) = self.bench.as_mut() {
+            b.water.end(&self.gl);
         }
         unsafe {
             self.gl.viewport(0, 0, self.viewport.0 as i32, self.viewport.1 as i32);
@@ -937,13 +1035,16 @@ impl Sandbox {
         // Into the shaders as 32-bit floats, which lose the fractions of a second after days: one jump every 4.5 hours.
         let time = self.app_time() % 16384.0;
         let any_layer = self.layer_gpu.is_some() && self.layers.iter().any(|l| l.on && l.opacity > 0.0);
+        if let Some(b) = self.bench.as_mut() {
+            b.layers.begin(&self.gl);
+        }
         let layer_look = match self.layer_gpu.as_mut() {
             Some(g) if any_layer || self.had_active_layers => {
                 let dirs = &self.animation_dirs;
                 let find = |name: &str| world::named_files(dirs, "fs").into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, p)| p);
-                let water = self.water.as_ref().map(|w| {
-                    let (quantity, bathymetry) = w.grids();
-                    WaterGrids { quantity, bathymetry, size: w.size() }
+                let water = self.water.as_ref().filter(|w| w.should_render_surface()).map(|w| {
+                    let (quantity, momentum, bathymetry) = w.grids();
+                    WaterGrids { quantity, momentum, bathymetry, size: w.size() }
                 });
                 let (look, errors) = g.render(&self.gl, &self.terrain, water, &self.layers, time, self.terrain.color_range(), find);
                 // Every frame has them; the log gets them when they change.
@@ -956,6 +1057,9 @@ impl Sandbox {
             }
             _ => None,
         };
+        if let Some(b) = self.bench.as_mut() {
+            b.layers.end(&self.gl);
+        }
         if any_layer {
             unsafe {
                 self.gl.viewport(0, 0, self.viewport.0 as i32, self.viewport.1 as i32);
@@ -966,8 +1070,39 @@ impl Sandbox {
         let (opacity, time) = (s.water_opacity as f32, time as f32);
         let rgb = |c: [f64; 3]| c.map(|x| x as f32);
         let (color, reflection_color) = (rgb(s.water_color), rgb(s.water_reflection_color));
-        let look = self.water.as_mut().map(|w| WaterLook { color, reflection_color, ..w.look(&self.gl, opacity, time) });
+        let water_mode = if self.water_settings.cpp_edge_walls { WaterLookMode::Classic } else { s.water_look };
+        let look = self
+            .water
+            .as_mut()
+            .filter(|w| w.should_render_surface())
+            .map(|w| WaterLook { color, reflection_color, ..w.look(&self.gl, opacity, time, water_mode) });
+        if let Some(b) = self.bench.as_mut() {
+            b.terrain.begin(&self.gl);
+        }
         self.terrain.draw(&self.gl, self.viewport, &self.projection, contour, look.as_ref(), layer_look.as_ref())?;
+        if let Some(b) = self.bench.as_mut() {
+            b.terrain.end(&self.gl);
+        }
+        if let Some(b) = self.bench.as_mut() {
+            let w_ms = b.water.last_ms(&self.gl);
+            let l_ms = b.layers.last_ms(&self.gl);
+            let t_ms = b.terrain.last_ms(&self.gl);
+            let st = self.water.as_ref().map_or_else(Default::default, Water::stats);
+            if self.frame > 2 {
+                b.frames += 1;
+                b.sum_frame_ms += wall_ms;
+                b.sum_water_ms += w_ms;
+                b.sum_layers_ms += l_ms;
+                b.sum_terrain_ms += t_ms;
+                b.sum_steps += st.steps as u64;
+            }
+            if self.frame % 30 == 0 {
+                eprintln!(
+                    "BENCH frame={} ms={:.2} water_gpu={:.3} terrain_gpu={:.3} layers_gpu={:.3} backend={} steps={} tiles={}/{} sleep={}",
+                    self.frame, wall_ms, w_ms, t_ms, l_ms, st.backend, st.steps, st.active_tiles, st.total_tiles, u8::from(st.sleeping)
+                );
+            }
+        }
         if let (Some(w), Some(rain)) = (&self.water, rain) {
             w.draw_marker(&self.gl, &self.projection, rain.center, rain.radius);
         }
@@ -1008,6 +1143,9 @@ impl Sandbox {
             }
             let force_sync = self.fixed_step.is_some();
             if server.should_capture(force_sync) {
+                if let Some(w) = self.water.as_mut() {
+                    w.ensure_bathymetry(&self.gl, &self.terrain);
+                }
                 if let Some(rb) = self.remote_readback.as_mut() {
                     if let Some(captured) = rb.capture(&self.gl, &self.terrain, self.water.as_ref(), force_sync) {
                         server.submit_grids(RawGridUpdate {
@@ -1063,8 +1201,9 @@ impl Sandbox {
                     let (w, h) = self.viewport;
                     Picture { width: w, height: h, rgb: crate::gl::read_window_rgb(&self.gl, w, h) }.write_png(&path)
                 }
-                DumpKind::Water => match &self.water {
+                DumpKind::Water => match self.water.as_mut() {
                     Some(w) => {
+                        w.ensure_bathymetry(&self.gl, &self.terrain);
                         let (ww, wh) = w.size();
                         dump::write(&path, "water", ww, wh, self.frame, &w.read_levels(&self.gl)).map_err(|e| e.to_string())
                     }
@@ -1087,6 +1226,9 @@ impl Sandbox {
             source.stop();
         }
         self.remote_server.take();
+        if let Some(b) = self.bench.take() {
+            b.delete(&self.gl);
+        }
         if let Some(rb) = self.remote_readback.take() {
             rb.delete(&self.gl);
         }
@@ -1141,6 +1283,9 @@ const MESSAGE_WIDTH: f32 = 900.0;
 impl App {
     fn open_window(&mut self, el: &ActiveEventLoop) -> Result<Win, String> {
         let mut attrs = Window::default_attributes().with_title("AR Sandbox TC");
+        if std::env::var("SARNDBOX_HIDDEN").as_deref() == Ok("1") {
+            attrs = attrs.with_visible(false);
+        }
         match (self.opts.window, &self.message) {
             (_, Some(_)) => attrs = attrs.with_inner_size(winit::dpi::LogicalSize::new(MESSAGE_WIDTH, 300.0)),
             (Some((w, h)), _) => attrs = attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h)).with_resizable(false),
@@ -1172,12 +1317,24 @@ impl App {
         let window = window.ok_or("The window could not be created.")?;
         let mut srgb = want_srgb && config.srgb_capable();
         let raw = window.window_handle().map_err(|e| e.to_string())?.as_raw();
-        let ctx_attrs = ContextAttributesBuilder::new()
-            .with_profile(GlProfile::Core)
-            .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
-            .build(Some(raw));
         let display = config.display();
-        let not_current = unsafe { display.create_context(&config, &ctx_attrs) }.map_err(|e| format!("This PC's graphics do not offer OpenGL 3.3: {e}"))?;
+        // Request the highest available core profile (4.6 -> 4.5 -> 4.3 -> 3.3) so compute shaders activate on GL 4.3+ GPUs.
+        let mut not_current = None;
+        let mut last_err = String::new();
+        for (major, minor) in [(4, 6), (4, 5), (4, 3), (3, 3)] {
+            let ctx_attrs = ContextAttributesBuilder::new()
+                .with_profile(GlProfile::Core)
+                .with_context_api(ContextApi::OpenGl(Some(Version::new(major, minor))))
+                .build(Some(raw));
+            match unsafe { display.create_context(&config, &ctx_attrs) } {
+                Ok(c) => {
+                    not_current = Some(c);
+                    break;
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        let not_current = not_current.ok_or_else(|| format!("This PC's graphics do not offer OpenGL 3.3: {last_err}"))?;
         let surface_for = |srgb: bool| {
             let attrs = window.build_surface_attributes(SurfaceAttributesBuilder::new().with_srgb(Some(srgb))).map_err(|e| e.to_string())?;
             unsafe { display.create_window_surface(&config, &attrs) }.map_err(|e| format!("OpenGL cannot draw into the window: {e}"))
