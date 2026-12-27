@@ -40,7 +40,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 pub const LAYOUT_FILE: &str = "BoxLayout.txt";
 pub const MATRIX_FILE: &str = "ProjectorMatrix.dat";
 pub const SCREEN_FILE: &str = "projector-screen.txt";
-pub const WINDOW_FILE: &str = "projector-window.txt";
+pub use super::calibration::WINDOW_FILE;
 /// Frames averaged for the picture of the box: two seconds of a Kinect.
 pub const BOX_FRAMES: usize = 60;
 /// Holding the disc still this long records a point.
@@ -476,12 +476,9 @@ impl Setup {
         let Step::Projector(p) = &mut self.step else { return };
         let Some(cal) = &p.result else { return };
         let monitor = if self.monitor.is_empty() { self.chosen.clone().unwrap_or_default() } else { self.monitor.clone() };
-        let text = format!("window {} {}\nscreen {monitor}\n", p.window.0, p.window.1);
-        let saved = projector::write_matrix(&self.matrix_file, &cal.matrix)
-            .and_then(|()| dump::write_atomic(&self.settings_dir.join(WINDOW_FILE), text.as_bytes(), &[]));
-        match saved {
+        match super::calibration::save(&self.matrix_file, &self.settings_dir, &cal.matrix, p.window, &monitor) {
             Ok(()) => {
-                log::info(&format!("set-up: saved the projector calibration, RMS {:.2} px, {text}", cal.rms));
+                log::info(&format!("set-up: saved the projector calibration, RMS {:.2} px, window {} {} on {monitor}", cal.rms, p.window.0, p.window.1));
                 (p.saved, p.note) = (true, None);
             }
             Err(e) => p.note = Some(format!("The calibration could not be saved: {e}")),

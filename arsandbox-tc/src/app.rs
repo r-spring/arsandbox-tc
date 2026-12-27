@@ -6,23 +6,25 @@
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see the file COPYING for details.
 
 mod editor;
+mod feed;
+mod publisher;
+
+use feed::{Feed, Input, Update};
+use publisher::RemotePublisher;
 
 use crate::boxlayout::BoxLayout;
 use crate::colormap::{self, ColorMap, Stop};
 use crate::control::{self, Command, ControlPort, Request};
-use crate::depth::{self, file::DepthFile, file::FileSource, mark_no_reading, DepthSource, RawFrame};
-use crate::filter::{FilterSettings, FilterThread, FrameFilter};
+use crate::depth;
+use crate::filter::{FilterSettings, FrameFilter};
 use crate::geom::{self, Mat4, Plane, Vec3};
 use crate::gl::glow;
 use crate::pad::Pads;
 use crate::picture::Picture;
 use crate::sculpt::Sculpt;
 use crate::settings::{self, ColorMode, Settings};
-use crate::setup::{projector, ui::SCREEN_FILE, ui::WINDOW_FILE};
+use crate::setup::{calibration, ui::SCREEN_FILE};
 use crate::layers::{Layer, Layers, WaterGrids};
-use crate::remote::readback::{self, AsyncReadback};
-use crate::remote::server::{RawGridUpdate, RemoteServer};
-use crate::remote::{LookState, QuantRange};
 use crate::terrain::{Terrain, WaterLook};
 use crate::water::{self, Adders, Rain, Water, WaterSettings};
 use crate::world::{self, World};
@@ -129,20 +131,6 @@ fn is_camera(spec: &str) -> bool {
     !matches!(spec.split(':').next().unwrap_or("").to_ascii_lowercase().as_str(), "synthetic" | "file")
 }
 
-/// The warning when the window differs from the one the projector was set up in (`projector-window.txt`).
-fn window_mismatch(text: &str, viewport: (usize, usize)) -> Option<String> {
-    let line = text.lines().find_map(|l| l.strip_prefix("window "))?;
-    let (w, h) = line.trim().split_once(' ')?;
-    let set_up = (w.parse::<usize>().ok()?, h.trim().parse::<usize>().ok()?);
-    (set_up != viewport).then(|| {
-        format!(
-            "The projector was set up in a {}x{} window, but this one is {}x{}: the picture will not line up with \
-             the sand. Run the set-up again.",
-            set_up.0, set_up.1, viewport.0, viewport.1
-        )
-    })
-}
-
 /// What a key does, by the settings' key names (`keyQuit` and the others).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum KeyAction {
@@ -245,23 +233,11 @@ fn water_settings(s: &Settings) -> WaterSettings {
     }
 }
 
-enum Feed {
-    /// One depth frame read and filtered per drawn frame (`--fixed-step` with a recorded stream).
-    Lockstep { file: DepthFile, filter: Box<FrameFilter>, valid: (u16, u16) },
-    /// The same for a built-in landscape: the next generated frame per drawn frame, so test pictures repeat exactly.
-    SyntheticLockstep { generator: Box<depth::synth::SceneGenerator>, filter: Box<FrameFilter>, valid: (u16, u16) },
-    Live { filter: FilterThread, source: Box<dyn DepthSource> },
-}
-
 #[derive(Clone, Copy, Debug)]
 enum DumpKind {
     Screenshot,
     Filtered,
     Water,
-}
-
-fn same_bits(a: &[f32], b: &[f32]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
 struct Sandbox {
@@ -279,11 +255,7 @@ struct Sandbox {
     viewport: (usize, usize),
     feed: Feed,
     depth_size: (usize, usize),
-    last_depth: Vec<f32>,
-    raw_scratch: Vec<u16>,
-    depth_scratch: Vec<f32>,
     sculpt_scratch: Vec<f32>,
-    depth_uploaded: bool,
     frame: u64,
     started: Instant,
     script: BTreeMap<u64, Vec<String>>,
@@ -329,11 +301,8 @@ struct Sandbox {
     /// The elevation range of the view from above, when there is no projector calibration.
     top_down: Option<(f64, f64)>,
     /// `projector-window.txt`, the window the calibration was made in, when the calibration is the settings'.
-    window_text: Option<String>,
-    /// Optional 3D streaming server and GPU readback ring (`--remote` or `remoteEnabled = true`).
-    remote_server: Option<RemoteServer>,
-    remote_readback: Option<AsyncReadback>,
-    remote_look_key: Option<(u64, bool, u32, u32, [u64; 3], [u64; 3], u64, u64)>,
+    calibrated_window: Option<calibration::Window>,
+    remote: Option<RemotePublisher>,
 }
 
 fn load_script(path: &Path) -> Result<BTreeMap<u64, Vec<String>>, String> {
@@ -384,29 +353,18 @@ impl Sandbox {
         let dir = opts.settings_dir();
         let mut notices = Vec::new();
         let spec = opts.source.clone().unwrap_or_else(|| s.source.clone());
-        let lockstep_file = spec.strip_prefix("file:").filter(|_| opts.fixed_step.is_some());
-        let mut file_source = None;
-        let mut live_source: Option<Box<dyn DepthSource>> = None;
-        if let Some(prefix) = lockstep_file {
-            file_source = Some(FileSource::open(prefix).map_err(|e| format!("Cannot play the recording: {e}"))?);
-        } else {
-            live_source = Some(match depth::open(&spec, s.smooth_depth) {
-                Ok(src) => src,
-                Err(e) if is_camera(&spec) && !opts.test_run() => {
-                    let note = format!("{e} Showing a built-in landscape instead.");
-                    log::warn(&note);
-                    notices.push(note);
-                    depth::open(&format!("synthetic:{}", depth::synth::DEFAULT_SCENE), false)?
-                }
-                Err(e) => return Err(e),
-            });
-        }
-        let src: &dyn DepthSource = match (&file_source, &live_source) {
-            (Some(f), _) => f,
-            (_, Some(l)) => l.as_ref(),
-            _ => unreachable!("one of the two is opened"),
+        let input = match Input::open(&spec, s.smooth_depth, opts.fixed_step.is_some()) {
+            Ok(input) => input,
+            Err(e) if is_camera(&spec) && !opts.test_run() => {
+                let note = format!("{e} Showing a built-in landscape instead.");
+                log::warn(&note);
+                notices.push(note);
+                Input::open(&format!("synthetic:{}", depth::synth::DEFAULT_SCENE), false, false)?
+            }
+            Err(e) => return Err(e),
         };
-        let (depth_size, intrinsics, valid) = (src.size(), src.intrinsics(), src.valid_depth());
+        let src = input.source();
+        let (depth_size, intrinsics) = (src.size(), src.intrinsics());
         log::info(&format!("Depth source: {}", src.describe()));
 
         // A source that knows its own box (the built-in landscapes) is shown from above: the settings folder's box
@@ -436,24 +394,7 @@ impl Sandbox {
         };
         let correction = src.pixel_correction().unwrap_or_default();
         let filter = FrameFilter::for_sandbox(depth_size.0, depth_size.1, &filter_settings, correction, &intrinsics.depth_projection, &layout.base_plane, elevation);
-        let lockstep_scene = spec.strip_prefix("synthetic:").filter(|_| opts.fixed_step.is_some()).and_then(depth::synth::scene_from_name);
-        let feed = match (file_source, live_source) {
-            (Some(mut f), _) => Feed::Lockstep { file: f.take_reader().expect("fresh source"), filter: Box::new(filter), valid },
-            (_, Some(_)) if lockstep_scene.is_some() => {
-                let generator = Box::new(depth::synth::SceneGenerator::new(lockstep_scene.expect("checked")));
-                Feed::SyntheticLockstep { generator, filter: Box::new(filter), valid }
-            }
-            (_, Some(mut source)) => {
-                let thread = FilterThread::start(filter);
-                let mut sink = thread.sink();
-                source.start(Box::new(move |mut f: RawFrame| {
-                    mark_no_reading(&mut f.data, valid);
-                    sink(f)
-                }));
-                Feed::Live { filter: thread, source }
-            }
-            _ => unreachable!("one of the two is opened"),
-        };
+        let feed = input.start(filter);
 
         let mut terrain = Terrain::new(&gl, &opts.shaders, depth_size, &intrinsics, &layout.base_plane)?;
         terrain.set_color_map(&gl, &map, &color_plane(&s, &layout));
@@ -470,15 +411,15 @@ impl Sandbox {
             let p = in_dir(&dir, &s.projector_matrix_file);
             (own_layout.is_none() && p.exists()).then_some(p)
         });
-        let mut window_text = None;
+        let mut calibrated_window = None;
         let projection = match &matrix {
             Some(p) => {
-                if opts.projector_matrix.is_none() {
-                    let window = std::fs::read_to_string(dir.join(WINDOW_FILE)).unwrap_or_default();
-                    notices.extend(window_mismatch(&window, viewport));
-                    window_text = Some(window);
-                }
-                projector::read_matrix(p).map_err(|e| format!("Cannot read the projector calibration {}: {e}", p.display()))?
+                let settings_dir = opts.projector_matrix.is_none().then_some(dir.as_path());
+                let (projection, window) = calibration::load(p, settings_dir)
+                    .map_err(|e| format!("Cannot read the projector calibration {}: {e}", p.display()))?;
+                notices.extend(window.and_then(|w| w.warning(viewport)));
+                calibrated_window = window;
+                projection
             }
             None => {
                 if own_layout.is_none() && !opts.test_run() {
@@ -515,24 +456,9 @@ impl Sandbox {
         }
         let sculpt = Sculpt::new(depth_size, &intrinsics.depth_projection, &layout.base_plane, elevation);
         let remote_addr = opts.remote.or_else(|| s.remote_enabled.then(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), s.remote_port)));
-        let (remote_server, remote_readback) = match remote_addr {
-            Some(addr) => {
-                let grid_size = water.as_ref().map_or((s.water_table_size[0] as usize, s.water_table_size[1] as usize), Water::size);
-                let cell_size = match water.as_ref() {
-                    Some(w) => w.cell_size(),
-                    None => readback::box_geometry(&layout, grid_size, elevation)?.0,
-                };
-                let quant = QuantRange::with_margin(elevation.0 as f32, elevation.1 as f32);
-                let fps = opts.remote_fps.unwrap_or(s.remote_fps).clamp(1, 60) as f32;
-                let has_water = water.as_ref().is_some_and(Water::has_water);
-                let server = RemoteServer::start(addr, grid_size, cell_size, quant, fps, has_water)?;
-                let rb = AsyncReadback::new(&gl, grid_size, &layout, elevation, water.is_some())?;
-                say(&format!("REMOTEPORT {}", server.port()));
-                log::info(&format!("3D remote streaming listening on {} ({}x{} @ {:.0} fps)", server.addr(), grid_size.0, grid_size.1, fps));
-                (Some(server), Some(rb))
-            }
-            None => (None, None),
-        };
+        let remote = remote_addr.map(|addr| {
+            RemotePublisher::start(&gl, addr, opts.remote_fps.unwrap_or(s.remote_fps), &s, &layout, elevation, water.as_ref())
+        }).transpose()?;
         Ok(Sandbox {
             gl,
             terrain,
@@ -546,11 +472,7 @@ impl Sandbox {
             viewport,
             feed,
             depth_size,
-            last_depth: vec![0.0; depth_size.0 * depth_size.1],
-            raw_scratch: Vec::new(),
-            depth_scratch: Vec::new(),
             sculpt_scratch: Vec::new(),
-            depth_uploaded: false,
             frame: 0,
             started: Instant::now(),
             script,
@@ -581,10 +503,8 @@ impl Sandbox {
             world: None,
             preview_stops: None,
             top_down: matrix.is_none().then_some(elevation),
-            window_text,
-            remote_server,
-            remote_readback,
-            remote_look_key: None,
+            calibrated_window,
+            remote,
         })
     }
 
@@ -828,43 +748,12 @@ impl Sandbox {
     /// One frame, in the fixed order of the shell scope: new depth, commands, water, drawing.
     fn frame(&mut self, requests: &mut Vec<Request>) -> Result<bool, String> {
         self.frame += 1;
-        let fresh = match &mut self.feed {
-            Feed::Lockstep { file, filter, valid } => match file.reader.next_frame_into(&mut self.raw_scratch).map_err(|e| e.to_string())? {
-                Some(_) => {
-                    mark_no_reading(&mut self.raw_scratch, *valid);
-                    let processed = filter.process(&self.raw_scratch);
-                    if !self.depth_uploaded || !same_bits(processed, &self.last_depth) {
-                        self.last_depth.copy_from_slice(processed);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                None => {
-                    log::warn(&format!("Depth stream ended before frame {}; stopping", self.frame));
-                    return Ok(false);
-                }
-            },
-            Feed::SyntheticLockstep { generator, filter, valid } => {
-                generator.next_frame_into(&mut self.raw_scratch);
-                mark_no_reading(&mut self.raw_scratch, *valid);
-                let processed = filter.process(&self.raw_scratch);
-                if !self.depth_uploaded || !same_bits(processed, &self.last_depth) {
-                    self.last_depth.copy_from_slice(processed);
-                    true
-                } else {
-                    false
-                }
-            }
-            Feed::Live { filter, .. } => {
-                if filter.take_new_into(&mut self.depth_scratch)
-                    && (!self.depth_uploaded || !same_bits(&self.depth_scratch, &self.last_depth))
-                {
-                    std::mem::swap(&mut self.last_depth, &mut self.depth_scratch);
-                    true
-                } else {
-                    false
-                }
+        let fresh = match self.feed.advance()? {
+            Update::Changed => true,
+            Update::Unchanged => false,
+            Update::Ended => {
+                log::warn(&format!("Depth stream ended before frame {}; stopping", self.frame));
+                return Ok(false);
             }
         };
         let held = f64::from(u8::from(self.sculpt_buttons[0])) - f64::from(u8::from(self.sculpt_buttons[1]));
@@ -872,21 +761,20 @@ impl Sandbox {
         // At most a tenth of a second at once, so a stalled frame does not throw up a mountain.
         let dt = self.fixed_step.unwrap_or_else(|| self.last_frame.map_or(0.0, |t| t.elapsed().as_secs_f64())).min(0.1);
         if let (Some(s), Some(at)) = (self.sculpt.as_mut(), at) {
-            s.dab(at, held, dt, self.last_depth.len());
+            s.dab(at, held, dt, self.feed.current().len());
         }
         let sculpted = self.sculpt.as_mut().is_some_and(|s| std::mem::take(&mut s.changed));
         if fresh || sculpted {
             match self.sculpt.as_ref().filter(|s| s.active()) {
                 Some(s) => {
-                    s.apply_into(&self.last_depth, &mut self.sculpt_scratch);
+                    s.apply_into(self.feed.current(), &mut self.sculpt_scratch);
                     self.terrain.set_depth_image(&self.gl, &self.sculpt_scratch);
                 }
-                None => self.terrain.set_depth_image(&self.gl, &self.last_depth),
+                None => self.terrain.set_depth_image(&self.gl, self.feed.current()),
             }
-            self.depth_uploaded = true;
             self.sand_changed = true;
-            if let Some(rb) = self.remote_readback.as_mut() {
-                rb.mark_sand_changed();
+            if let Some(remote) = self.remote.as_mut() {
+                remote.mark_sand_changed();
             }
         }
         if let Some(lines) = self.script.remove(&self.frame) {
@@ -962,53 +850,16 @@ impl Sandbox {
             w.draw_marker(&self.gl, &self.projection, rain.center, rain.radius);
         }
         if self.settings.show_remote_viewers {
-            if let (Some(server), Some(w)) = (&self.remote_server, &self.water) {
-                for v in server.viewer_poses() {
+            if let (Some(remote), Some(w)) = (&self.remote, &self.water) {
+                for v in remote.viewer_poses() {
                     let center = w.grid_to_camera([v.pos[0], v.pos[1]]);
                     w.draw_marker(&self.gl, &self.projection, center, 4.0);
                 }
             }
         }
         let app_time_ms = (self.app_time() * 1000.0) as u64;
-        if let Some(server) = self.remote_server.as_mut() {
-            let (cmin, cmax) = self.terrain.color_range();
-            let look_key = (
-                self.terrain.color_map_version(),
-                s.use_contour_lines,
-                s.contour_line_spacing.to_bits() as u32,
-                s.water_opacity.to_bits() as u32,
-                s.water_color.map(f64::to_bits),
-                s.water_reflection_color.map(f64::to_bits),
-                cmin.to_bits(),
-                cmax.to_bits(),
-            );
-            if self.remote_look_key != Some(look_key) {
-                let rgb = |c: [f64; 3]| c.map(|x| x as f32);
-                server.update_look(&LookState {
-                    use_contour_lines: s.use_contour_lines,
-                    contour_spacing: s.contour_line_spacing as f32,
-                    water_opacity: s.water_opacity as f32,
-                    water_color: rgb(s.water_color),
-                    water_reflection_color: rgb(s.water_reflection_color),
-                    color_min: cmin as f32,
-                    color_max: cmax as f32,
-                    lut_rgb: self.terrain.color_lut_rgb().to_vec(),
-                });
-                self.remote_look_key = Some(look_key);
-            }
-            let force_sync = self.fixed_step.is_some();
-            if server.should_capture(force_sync) {
-                if let Some(rb) = self.remote_readback.as_mut() {
-                    if let Some(captured) = rb.capture(&self.gl, &self.terrain, self.water.as_ref(), force_sync) {
-                        server.submit_grids(RawGridUpdate {
-                            app_time_ms,
-                            bathymetry: captured.bathymetry,
-                            water_level: captured.water_level,
-                            has_water: captured.has_water,
-                        });
-                    }
-                }
-            }
+        if let Some(remote) = self.remote.as_mut() {
+            remote.publish(&self.gl, &self.terrain, self.water.as_ref(), s, app_time_ms, self.fixed_step.is_some());
         }
         self.write_dumps();
         Ok(!self.quit && self.frames.is_none_or(|n| self.frame < n))
@@ -1020,10 +871,10 @@ impl Sandbox {
             return;
         }
         log::info(&format!("Window {}x{}", viewport.0, viewport.1));
-        if let Some(text) = &self.window_text {
-            let old = window_mismatch(text, self.viewport);
+        if let Some(window) = self.calibrated_window {
+            let old = window.warning(self.viewport);
             self.notices.retain(|n| Some(n) != old.as_ref());
-            let new = window_mismatch(text, viewport);
+            let new = window.warning(viewport);
             new.iter().for_each(|n| log::warn(n));
             self.notices.extend(new);
         }
@@ -1060,7 +911,7 @@ impl Sandbox {
                 },
                 DumpKind::Filtered => {
                     let (w, h) = self.depth_size;
-                    dump::write(&path, "filtered", w, h, self.frame, &self.last_depth).map_err(|e| e.to_string())
+                    dump::write(&path, "filtered", w, h, self.frame, self.feed.current()).map_err(|e| e.to_string())
                 }
             };
             if let Err(e) = written {
@@ -1071,12 +922,9 @@ impl Sandbox {
 
     /// Stops the camera and frees GL objects owned by the sandbox (caller keeps the GL context current).
     fn stop(&mut self) {
-        if let Feed::Live { source, .. } = &mut self.feed {
-            source.stop();
-        }
-        self.remote_server.take();
-        if let Some(rb) = self.remote_readback.take() {
-            rb.delete(&self.gl);
+        self.feed.stop();
+        if let Some(remote) = self.remote.take() {
+            remote.shutdown(&self.gl);
         }
         if let Some(w) = self.water.take() {
             w.delete(&self.gl);
@@ -1491,8 +1339,8 @@ impl ApplicationHandler for App {
         if let Some(mut s) = self.sandbox.take() {
             if current {
                 s.stop();
-            } else if let Feed::Live { source, .. } = &mut s.feed {
-                source.stop();
+            } else {
+                s.feed.stop();
             }
         }
         if let Some(mut win) = self.win.take() {
@@ -1588,14 +1436,8 @@ mod tests {
     }
 
     #[test]
-    fn window_size_is_checked_against_the_set_up() {
-        assert_eq!(window_mismatch("window 1600 1200\nscreen DP-2\n", (1600, 1200)), None);
-        assert!(window_mismatch("window 1600 1200\n", (1920, 1080)).unwrap().contains("1600x1200 window, but this one is 1920x1080"));
-        assert_eq!(window_mismatch("", (1920, 1080)), None);
+    fn camera_source_detection() {
         assert!(is_camera("kinect:1") && !is_camera("synthetic:maui") && !is_camera("File:x"));
-        assert!(same_bits(&[1.0, 2.0, f32::NAN], &[1.0, 2.0, f32::NAN]));
-        assert!(!same_bits(&[0.0], &[-0.0]));
-        assert!(!same_bits(&[1.0], &[1.0, 2.0]));
     }
 
     #[test]
