@@ -7,7 +7,7 @@
 
 use arsandbox_tc::app::{self, Options};
 use arsandbox_tc::picture::{self, Picture};
-use arsandbox_tc::{boxlayout::BoxLayout, control, depth::file::DepthFile, dump, filter, log, platform, settings, setup};
+use arsandbox_tc::{boxlayout::BoxLayout, control, depth::file::DepthFile, dump, filter, log, platform, remote, settings, setup};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -46,6 +46,9 @@ const USAGE: &str = "Usage:
   arsandbox-tc [--source <source>] [--settings <sandbox.toml>] [--box-layout <file>] [--projector-matrix <file>]
                [--window <w>x<h>] [--display <name>] [--frames <n>] [--fixed-step <seconds>]
                [--script <file>] [--screenshot <frame>:<file.png>]... [--editor] [--cpp-edge-walls]
+               [--remote [port|ip:port]] [--remote-fps <1..60>]
+  arsandbox-tc --client <host[:port]> [--window <w>x<h>] [--color-map <file.cpt>]
+               [--frames <n>] [--screenshot <frame>:<file.png>]...
   arsandbox-tc --setup [--source <source>] [--window <w>x<h>] [--display <name>] [--settings-dir <folder>]
   arsandbox-tc --send '<command>' [--settings <sandbox.toml>]
   arsandbox-tc camera [--seconds <n>, default 10] [--out <folder for the pictures>]
@@ -109,10 +112,61 @@ fn parse_run(args: &[String]) -> Result<Options, String> {
             }
             "--cpp-edge-walls" => o.cpp_edge_walls = true,
             "--editor" => o.editor = true,
+            "--remote" => {
+                let addr = match it.clone().next() {
+                    Some(next) if remote::is_listen_arg(next) => {
+                        let spec = it.next().unwrap();
+                        remote::parse_listen_addr(spec)?
+                    }
+                    _ => remote::parse_listen_addr("")?,
+                };
+                o.remote = Some(addr);
+            }
+            "--remote-fps" => {
+                let v = val()?;
+                let fps: u32 = v.parse().ok().filter(|n| (1..=60).contains(n)).ok_or_else(|| bad(&v))?;
+                o.remote_fps = Some(fps);
+            }
             _ => return Err(format!("Unknown argument {a}.\n{USAGE}")),
         }
     }
     Ok(o)
+}
+
+/// `--client <host[:port]>` and its options: standalone 3D viewer for a remote sandbox server.
+fn parse_client(args: &[String]) -> Result<remote::viewer::ViewerOptions, String> {
+    let share = share_dir();
+    let mut target: Option<String> = None;
+    let mut color_map: Option<PathBuf> = None;
+    let mut window: Option<(u32, u32)> = None;
+    let mut frames: Option<u64> = None;
+    let mut screenshots: Vec<(u64, PathBuf)> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().ok_or_else(|| format!("{a} needs a value.\n{USAGE}"));
+        let bad = |v: &str| format!("{a} {v} is not understood.\n{USAGE}");
+        match a.as_str() {
+            "--client" => target = Some(val()?),
+            "--color-map" => color_map = Some(val()?.into()),
+            "--window" => {
+                let v = val()?;
+                let size = v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                window = Some(size.filter(|&(w, h)| w > 0 && h > 0).ok_or_else(|| bad(&v))?);
+            }
+            "--frames" => {
+                let v = val()?;
+                frames = Some(v.parse().ok().filter(|n| *n >= 1).ok_or_else(|| bad(&v))?);
+            }
+            "--screenshot" => {
+                let v = val()?;
+                let (f, p) = v.split_once(':').ok_or_else(|| bad(&v))?;
+                screenshots.push((f.parse().map_err(|_| bad(&v))?, p.into()));
+            }
+            _ => return Err(format!("Unknown argument {a}.\n{USAGE}")),
+        }
+    }
+    let target = target.ok_or_else(|| format!("--client needs a host or host:port.\n{USAGE}"))?;
+    Ok(remote::viewer::ViewerOptions { target, shaders: share.join("shaders"), color_map, window, frames, screenshots })
 }
 
 /// `--setup` and its options: the set-up screens (part 5).
@@ -228,6 +282,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             Ok(())
         }
+        _ if args.iter().any(|a| a == "--client") => parse_client(&args).and_then(remote::viewer::run),
         _ if args.iter().any(|a| a == "--setup") => parse_setup(&args).and_then(setup::ui::run),
         _ => parse_run(&args).and_then(app::run),
     };

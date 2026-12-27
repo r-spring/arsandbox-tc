@@ -128,6 +128,11 @@ pub const TABLE: &[Def] = &[
     // The set-up (part 5).
     d("discRadius", Float, 1.0, 50.0, "6", "cm", "Radius of the disc held up in the projector calibration."),
     d("gridSize", Size, 2.0, 16.0, "4 3", "points", "Crosshair positions across and down in the projector calibration."),
+    // Remote 3D streaming (server side; connects with `arsandbox-tc --client <host[:port]>`).
+    d("remoteEnabled", Bool, 0.0, 0.0, "false", "", "Stream the 3D sandbox grids over TCP when the sandbox starts."),
+    d("remotePort", Int, 1024.0, 65535.0, "26000", "", "TCP port for 3D remote streaming (matches original SARndbox -remote)."),
+    d("remoteFps", Int, 1.0, 60.0, "20", "frames/s", "Maximum rate at which 3D grid updates are captured and sent."),
+    d("showRemoteViewers", Bool, 0.0, 0.0, "false", "", "Show a faint blue disc on the sand beneath connected remote 3D viewers."),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -196,6 +201,10 @@ pub struct Settings {
     pub key_dig_sand: String,
     pub disc_radius: f64,
     pub grid_size: [u32; 2],
+    pub remote_enabled: bool,
+    pub remote_port: u16,
+    pub remote_fps: u32,
+    pub show_remote_viewers: bool,
 }
 
 impl Default for Settings {
@@ -559,6 +568,10 @@ mod tests {
             keyDigSand = "Pad button 2"
             discRadius = 7.5
             gridSize = [5, 4]
+            remoteEnabled = true
+            remotePort = 26010
+            remoteFps = 15
+            showRemoteViewers = true
             waterColour = [0.1, 0.2, 0.9]
         "#;
         for d in TABLE {
@@ -617,6 +630,10 @@ mod tests {
             key_dig_sand: "Pad button 2".into(),
             disc_radius: 7.5,
             grid_size: [5, 4],
+            remote_enabled: true,
+            remote_port: 26010,
+            remote_fps: 15,
+            show_remote_viewers: true,
         };
         assert_eq!(s, expected);
         assert_eq!(warnings.len(), 2, "{warnings:?}");

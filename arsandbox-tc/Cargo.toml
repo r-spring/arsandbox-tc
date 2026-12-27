@@ -19,6 +19,7 @@ egui_glow = { version = "0.38", features = ["winit"] }
 toml = "1"
 serde = { version = "1", features = ["derive"] }
 png = "0.18"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 # Keeping the screen on (platform.rs): the ScreenSaver Inhibit over D-Bus on Linux, SetThreadExecutionState on Windows.
 [target.'cfg(target_os = "linux")'.dependencies]

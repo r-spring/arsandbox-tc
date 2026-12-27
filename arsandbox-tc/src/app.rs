@@ -20,6 +20,9 @@ use crate::sculpt::Sculpt;
 use crate::settings::{self, ColorMode, Settings};
 use crate::setup::{projector, ui::SCREEN_FILE, ui::WINDOW_FILE};
 use crate::layers::{Layer, Layers, WaterGrids};
+use crate::remote::readback::{self, AsyncReadback};
+use crate::remote::server::{RawGridUpdate, RemoteServer};
+use crate::remote::{LookState, QuantRange};
 use crate::terrain::{Terrain, WaterLook};
 use crate::water::{self, Adders, Rain, Water, WaterSettings};
 use crate::world::{self, World};
@@ -32,6 +35,7 @@ use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval
 use glutin_winit::{DisplayBuilder, GlWindow};
 use raw_window_handle::HasWindowHandle;
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,6 +62,10 @@ pub struct Options {
     pub cpp_edge_walls: bool,
     /// `--editor`: the look editor opens with the sandbox.
     pub editor: bool,
+    /// `--remote [port|ip:port]`: serve live 3D sandbox grids over TCP.
+    pub remote: Option<SocketAddr>,
+    /// `--remote-fps <hz>`: override `remoteFps` for this run.
+    pub remote_fps: Option<u32>,
     pub screenshots: Vec<(u64, PathBuf)>,
     /// The settings file; `platform::settings_file()` when not given. A missing file means the defaults.
     pub settings: Option<PathBuf>,
@@ -327,6 +335,10 @@ struct Sandbox {
     top_down: Option<(f64, f64)>,
     /// `projector-window.txt`, the window the calibration was made in, when the calibration is the settings'.
     window_text: Option<String>,
+    /// Optional 3D streaming server and GPU readback ring (`--remote` or `remoteEnabled = true`).
+    remote_server: Option<RemoteServer>,
+    remote_readback: Option<AsyncReadback>,
+    remote_look_key: Option<(u64, bool, u32, u32, [u64; 3], [u64; 3], u64, u64)>,
 }
 
 fn load_script(path: &Path) -> Result<BTreeMap<u64, Vec<String>>, String> {
@@ -508,6 +520,26 @@ impl Sandbox {
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
         }
         let sculpt = Sculpt::new(depth_size, &intrinsics.depth_projection, &layout.base_plane, elevation);
+        let remote_addr = opts.remote.or_else(|| s.remote_enabled.then(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), s.remote_port)));
+        let (remote_server, remote_readback) = match remote_addr {
+            Some(addr) => {
+                let grid_size = water.as_ref().map_or((s.water_table_size[0] as usize, s.water_table_size[1] as usize), Water::size);
+                let cell_size = match water.as_ref() {
+                    Some(w) => w.cell_size(),
+                    None => readback::box_geometry(&layout, grid_size, elevation)?.0,
+                };
+                let quant = QuantRange::with_margin(elevation.0 as f32, elevation.1 as f32);
+                let fps = opts.remote_fps.unwrap_or(s.remote_fps).clamp(1, 60) as f32;
+                let has_water = water.as_ref().is_some_and(Water::has_water);
+                let has_snow = water.as_ref().is_some_and(Water::has_snow);
+                let server = RemoteServer::start(addr, grid_size, cell_size, quant, fps, has_water, has_snow)?;
+                let rb = AsyncReadback::new(&gl, grid_size, &layout, elevation, water.is_some())?;
+                say(&format!("REMOTEPORT {}", server.port()));
+                log::info(&format!("3D remote streaming listening on {} ({}x{} @ {:.0} fps)", server.addr(), grid_size.0, grid_size.1, fps));
+                (Some(server), Some(rb))
+            }
+            None => (None, None),
+        };
         Ok(Sandbox {
             gl,
             terrain,
@@ -559,6 +591,9 @@ impl Sandbox {
             preview_stops: None,
             top_down: matrix.is_none().then_some(elevation),
             window_text,
+            remote_server,
+            remote_readback,
+            remote_look_key: None,
         })
     }
 
@@ -692,7 +727,7 @@ impl Sandbox {
         let (s, ws) = (&self.settings, &mut self.water_settings);
         let applied = match name {
             // Read where they are used, each frame.
-            "useContourLines" | "contourLineSpacing" | "waterOpacity" | "waterColor" | "waterReflectionColor" => Ok(()),
+            "useContourLines" | "contourLineSpacing" | "waterOpacity" | "waterColor" | "waterReflectionColor" | "showRemoteViewers" => Ok(()),
             "heightColorMap" | "heightMapPlane" => self.load_color_map(),
             "waterSpeed" => Ok(ws.water_speed = s.water_speed),
             "waterMaxSteps" => Ok(ws.water_max_steps = s.water_max_steps),
@@ -860,6 +895,9 @@ impl Sandbox {
             }
             self.depth_uploaded = true;
             self.sand_changed = true;
+            if let Some(rb) = self.remote_readback.as_mut() {
+                rb.mark_sand_changed();
+            }
         }
         if let Some(lines) = self.script.remove(&self.frame) {
             for l in lines {
@@ -933,6 +971,57 @@ impl Sandbox {
         if let (Some(w), Some(rain)) = (&self.water, rain) {
             w.draw_marker(&self.gl, &self.projection, rain.center, rain.radius);
         }
+        if self.settings.show_remote_viewers {
+            if let (Some(server), Some(w)) = (&self.remote_server, &self.water) {
+                for v in server.viewer_poses() {
+                    let center = w.grid_to_camera([v.pos[0], v.pos[1]]);
+                    w.draw_marker(&self.gl, &self.projection, center, 4.0);
+                }
+            }
+        }
+        let app_time_ms = (self.app_time() * 1000.0) as u64;
+        if let Some(server) = self.remote_server.as_mut() {
+            let (cmin, cmax) = self.terrain.color_range();
+            let look_key = (
+                self.terrain.color_map_version(),
+                s.use_contour_lines,
+                s.contour_line_spacing.to_bits() as u32,
+                s.water_opacity.to_bits() as u32,
+                s.water_color.map(f64::to_bits),
+                s.water_reflection_color.map(f64::to_bits),
+                cmin.to_bits(),
+                cmax.to_bits(),
+            );
+            if self.remote_look_key != Some(look_key) {
+                let rgb = |c: [f64; 3]| c.map(|x| x as f32);
+                server.update_look(&LookState {
+                    use_contour_lines: s.use_contour_lines,
+                    contour_spacing: s.contour_line_spacing as f32,
+                    water_opacity: s.water_opacity as f32,
+                    water_color: rgb(s.water_color),
+                    water_reflection_color: rgb(s.water_reflection_color),
+                    color_min: cmin as f32,
+                    color_max: cmax as f32,
+                    lut_rgb: self.terrain.color_lut_rgb().to_vec(),
+                });
+                self.remote_look_key = Some(look_key);
+            }
+            let force_sync = self.fixed_step.is_some();
+            if server.should_capture(force_sync) {
+                if let Some(rb) = self.remote_readback.as_mut() {
+                    if let Some(captured) = rb.capture(&self.gl, &self.terrain, self.water.as_ref(), force_sync) {
+                        server.submit_grids(RawGridUpdate {
+                            app_time_ms,
+                            bathymetry: captured.bathymetry,
+                            water_level: captured.water_level,
+                            snow_height: captured.snow_height,
+                            has_water: captured.has_water,
+                            has_snow: captured.has_snow,
+                        });
+                    }
+                }
+            }
+        }
         self.write_dumps();
         Ok(!self.quit && self.frames.is_none_or(|n| self.frame < n))
     }
@@ -996,6 +1085,10 @@ impl Sandbox {
     fn stop(&mut self) {
         if let Feed::Live { source, .. } = &mut self.feed {
             source.stop();
+        }
+        self.remote_server.take();
+        if let Some(rb) = self.remote_readback.take() {
+            rb.delete(&self.gl);
         }
         if let Some(w) = self.water.take() {
             w.delete(&self.gl);

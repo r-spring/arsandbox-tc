@@ -19,6 +19,7 @@ pub mod log;
 pub mod pad;
 pub mod picture;
 pub mod platform;
+pub mod remote;
 pub mod sculpt;
 pub mod settings;
 pub mod setup;

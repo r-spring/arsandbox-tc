@@ -102,6 +102,7 @@ version = "0.1.0"
 dependencies = [
  "egui",
  "egui_glow",
+ "flate2",
  "glow 0.17.0",
  "glutin",
  "glutin-winit",

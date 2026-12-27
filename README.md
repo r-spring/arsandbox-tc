@@ -25,6 +25,7 @@ It runs natively on **Windows 10/11 & Linux** from a single Rust codebase with *
 - **Interactive mouse sand sculpting:** Hold left-click to raise sand and right-click to dig, with smooth undo in the editor.
 - **Built-in GUI setup & calibration wizard (`--setup`):** Three-step `egui` workflow for projector screen selection, box corner fitting (`BoxLayout.txt`), and two-height disc projector calibration (`ProjectorMatrix.dat`), with lens-distortion resampling.
 - **TCP control port, TOML config & diagnostics:** Localhost-only control port (`127.0.0.1:7263`, `--send`), validated `sandbox.toml` config, rotating `arsandbox-tc.log`, cross-platform screen keep-awake, single-instance lock, and `arsandbox-tc camera` diagnostics.
+- **3D server/client streaming (`--remote` / `--client`):** Adapts Kreylos's `RemoteServer` / `SandboxClient` methodology into an optimized OpenGL 3.3 core TCP stream (default port `26000`). Streams `u16`-quantized bathymetry, water surface, and snow grids using non-blocking double-buffered PBO GPU readback, serpentine Paeth + ZigZag byte-plane deflate keyframes, changed-row spatial-temporal deltas (skipping unchanged grids), dynamic elevation range widening, live look/color-map sync, and bidirectional viewer poses. Another machine connects with `--client <host[:port]>` for an interactive 3D orbit/fly viewer with Beer-Lambert/Fresnel water, anti-aliased contours, diorama base, viewer avatars, and auto-reconnect.
 
 ## Where it stands
 
@@ -41,6 +42,8 @@ It runs natively on **Windows 10/11 & Linux** from a single Rust codebase with *
 | `arsandbox-tc --send "<command>"` | Send one command to the running sandbox, such as `waterSpeed 2`, `world coral-lagoon`, or `get colorMode`. |
 | `arsandbox-tc camera` | Check the Kinect v1 and save a few diagnostic depth pictures. |
 | `arsandbox-tc --source synthetic:maui` | Run a built-in landscape without a camera. Add `--window 1280x800` for a window and `--editor` for the look editor. |
+| `arsandbox-tc --remote [port\|ip:port]` | Stream the live 3D sandbox (terrain, water, snow, look state) over TCP (default port `26000`; set `--remote-fps` or `remoteEnabled = true` in `sandbox.toml`). |
+| `arsandbox-tc --client <host[:port]>` | Connect from another computer (or the same PC) to render and explore the live sandbox in interactive 3D (Orbit/Fly camera, contours, Beer-Lambert water, snow, auto-reconnect). |
 | `arsandbox-tc --help` | Every command-line option. |
 
 **Keys:** `1` rain everywhere and `2` drain (held) · `R` rain and `F` dry under the mouse pointer (held) · `3` and `4` step through the 20 colour maps · `PageUp` and `PageDown` step through the 14 worlds · `E` or middle-click toggles the look editor · `Esc` quits.

@@ -151,6 +151,7 @@ pub struct Terrain {
     color_range: (f64, f64),
     colormap_tex: glow::Texture,
     color_map_version: u64,
+    color_lut_rgb: Vec<u8>,
     /// Shared LINEAR/CLAMP_TO_EDGE sampler so drawing water never mutates `water.rs`'s texture parameters.
     water_sampler: glow::Sampler,
     depth_projection: Mat4,
@@ -208,6 +209,7 @@ impl Terrain {
             color_range: (0.0, 1.0),
             colormap_tex,
             color_map_version: 1,
+            color_lut_rgb: vec![0u8; 256 * 3],
             water_sampler,
             depth_projection,
             height_plane_eq: [0.0; 4],
@@ -231,6 +233,13 @@ impl Terrain {
         self.height_plane_eq = map.texture_plane(plane);
         self.color_range = (map.min, map.max);
         self.color_map_version = self.color_map_version.wrapping_add(1).max(1);
+        self.color_lut_rgb.clear();
+        self.color_lut_rgb.reserve(map.entries.len() * 3);
+        for e in &map.entries {
+            self.color_lut_rgb.push((e[0].clamp(0.0, 1.0) * 255.0) as u8);
+            self.color_lut_rgb.push((e[1].clamp(0.0, 1.0) * 255.0) as u8);
+            self.color_lut_rgb.push((e[2].clamp(0.0, 1.0) * 255.0) as u8);
+        }
         let len = map.entries.len();
         let bytes = gl::bytes_of(map.entries.as_flattened());
         unsafe {
@@ -311,6 +320,14 @@ impl Terrain {
 
     pub fn color_range(&self) -> (f64, f64) {
         self.color_range
+    }
+
+    pub fn color_map_version(&self) -> u64 {
+        self.color_map_version
+    }
+
+    pub fn color_lut_rgb(&self) -> &[u8] {
+        &self.color_lut_rgb
     }
 
     fn surface_program(&mut self, gl: &glow::Context, contour: bool, water: bool, lava: bool, layers: bool) -> Result<usize, String> {

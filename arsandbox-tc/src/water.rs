@@ -991,6 +991,29 @@ impl Water {
         (self.quantity[self.current_quantity], self.bathymetry[self.current_bathymetry])
     }
 
+    /// Cell dimensions in cm, for remote 3D streaming metadata.
+    pub fn cell_size(&self) -> [f32; 2] {
+        self.cell_size
+    }
+
+    pub fn has_water(&self) -> bool {
+        self.has_water
+    }
+
+    pub fn has_snow(&self) -> bool {
+        self.has_snow
+    }
+
+    /// Current `(bathymetry, quantity, snow)` rectangle textures for remote 3D streaming readback.
+    pub fn textures(&self) -> (glow::Texture, glow::Texture, glow::Texture) {
+        (self.bathymetry[self.current_bathymetry], self.quantity[self.current_quantity], self.snow[self.current_snow])
+    }
+
+    /// Converts a grid-space `(x, y)` coordinate (cm from the domain's lower-left corner) onto the camera-space base plane.
+    pub fn grid_to_camera(&self, xy: [f32; 2]) -> Vec3 {
+        geom::transform_point(&self.base_inverse, [self.domain_min[0] + xy[0] as f64, self.domain_min[1] + xy[1] as f64, 0.0])
+    }
+
     /// What the surface shader needs to colour wet sand (SurfaceRenderer's water uniforms).
     pub fn look(&mut self, gl: &glow::Context, opacity: f32, animation_time: f32) -> WaterLook {
         self.apply_pending_clear(gl);
