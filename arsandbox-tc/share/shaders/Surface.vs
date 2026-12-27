@@ -21,6 +21,7 @@ uniform sampler2DRect depthSampler; // Sampler for the depth image-space elevati
 uniform mat4 depthProjection; // Transformation from depth image space to camera space
 uniform mat4 projectionModelviewDepthProjection; // Transformation from depth image space to clip space
 uniform vec4 heightColorMapPlaneEq; // Plane equation of the base plane in camera space, scaled for height map textures
+uniform vec4 boxClipPlanes[4]; // TC: inward half-space planes (cm) of the calibrated BoxLayout.txt quad
 #ifdef WATER
 uniform mat4 waterTransform; // Transformation from camera space to water level texture coordinate space
 out vec2 waterTexCoord; // Texture coordinate for water level texture
@@ -33,6 +34,7 @@ out vec2 layerTexCoord;
 in vec2 position; // Template vertex in depth image space
 
 out float heightColorMapTexCoord; // Texture coordinate for the height color map
+out vec4 boxClipDist; // TC: signed distance in cm inside each calibrated box edge (>= 0 inside)
 
 void main()
 	{
@@ -49,6 +51,12 @@ void main()
 	
 	/* Plug camera-space vertex into the scaled and offset base plane equation: */
 	heightColorMapTexCoord=dot(heightColorMapPlaneEq,vertexCc);
+	boxClipDist=vec4(
+		dot(boxClipPlanes[0],vertexCc),
+		dot(boxClipPlanes[1],vertexCc),
+		dot(boxClipPlanes[2],vertexCc),
+		dot(boxClipPlanes[3],vertexCc)
+	);
 	
 	#ifdef WATER
 	/* Transform the vertex from camera space to water level texture coordinate space: */

@@ -7,7 +7,7 @@
 
 use arsandbox_tc::app::{self, Options};
 use arsandbox_tc::picture::{self, Picture};
-use arsandbox_tc::{boxlayout::BoxLayout, control, depth::file::DepthFile, dump, filter, log, platform, settings, setup};
+use arsandbox_tc::{boxlayout::BoxLayout, control, depth::file::DepthFile, dump, filter, log, platform, settings, setup, stream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -45,7 +45,8 @@ fn filter_dump(args: &[String]) -> Result<(), String> {
 const USAGE: &str = "Usage:
   arsandbox-tc [--source <source>] [--settings <sandbox.toml>] [--box-layout <file>] [--projector-matrix <file>]
                [--window <w>x<h>] [--display <name>] [--frames <n>] [--fixed-step <seconds>]
-               [--script <file>] [--screenshot <frame>:<file.png>]... [--editor] [--cpp-edge-walls]
+               [--script <file>] [--screenshot <frame>:<file.png>]... [--editor] [--stream [<port|addr:port>]] [--cpp-edge-walls]
+  arsandbox-tc --view <host[:port]> [--window <w>x<h>] [--frames <n>] [--screenshot <frame>:<file.png>]...
   arsandbox-tc --setup [--source <source>] [--window <w>x<h>] [--display <name>] [--settings-dir <folder>]
   arsandbox-tc --send '<command>' [--settings <sandbox.toml>]
   arsandbox-tc camera [--seconds <n>, default 10] [--out <folder for the pictures>]
@@ -109,10 +110,50 @@ fn parse_run(args: &[String]) -> Result<Options, String> {
             }
             "--cpp-edge-walls" => o.cpp_edge_walls = true,
             "--editor" => o.editor = true,
+            "--stream" => {
+                let mut spec = format!("0.0.0.0:{}", stream::DEFAULT_PORT);
+                if let Some(next) = it.clone().next() {
+                    if stream::is_listen_arg(next) {
+                        spec = it.next().expect("peeked").clone();
+                    }
+                }
+                o.stream = Some(spec);
+            }
             _ => return Err(format!("Unknown argument {a}.\n{USAGE}")),
         }
     }
     Ok(o)
+}
+
+/// `--view <host[:port]>`: live-view streaming client window.
+fn parse_view(args: &[String]) -> Result<(String, stream::viewer::ViewerOptions), String> {
+    let mut addr = None;
+    let mut o = stream::viewer::ViewerOptions::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().ok_or_else(|| format!("{a} needs a value.\n{USAGE}"));
+        let bad = |v: &str| format!("{a} {v} is not understood.\n{USAGE}");
+        match a.as_str() {
+            "--view" => addr = Some(val()?),
+            "--window" => {
+                let v = val()?;
+                let (w, h) = v.split_once('x').ok_or_else(|| bad(&v))?;
+                o.window = Some((w.parse().map_err(|_| bad(&v))?, h.parse().map_err(|_| bad(&v))?));
+            }
+            "--frames" => {
+                let v = val()?;
+                o.frames = Some(v.parse().ok().filter(|n| *n >= 1).ok_or_else(|| bad(&v))?);
+            }
+            "--screenshot" => {
+                let v = val()?;
+                let (f, p) = v.split_once(':').ok_or_else(|| bad(&v))?;
+                o.screenshots.push((f.parse().map_err(|_| bad(&v))?, p.into()));
+            }
+            _ => return Err(format!("Unknown argument {a}.\n{USAGE}")),
+        }
+    }
+    let addr = addr.ok_or_else(|| format!("--view needs a host or host:port.\n{USAGE}"))?;
+    Ok((addr, o))
 }
 
 /// `--setup` and its options: the set-up screens (part 5).
@@ -228,6 +269,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             Ok(())
         }
+        _ if args.iter().any(|a| a == "--view") => parse_view(&args).and_then(|(addr, o)| stream::viewer::run(&addr, o)),
         _ if args.iter().any(|a| a == "--setup") => parse_setup(&args).and_then(setup::ui::run),
         _ => parse_run(&args).and_then(app::run),
     };

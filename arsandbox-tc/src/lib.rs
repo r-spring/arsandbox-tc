@@ -22,6 +22,7 @@ pub mod platform;
 pub mod sculpt;
 pub mod settings;
 pub mod setup;
+pub mod stream;
 pub mod terrain;
 pub mod water;
 pub mod world;

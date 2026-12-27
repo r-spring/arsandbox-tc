@@ -29,7 +29,7 @@ and no `main()`. It is compiled as GLSL 3.30; `texture2D` may be used for `textu
 - `iChannel2`: the water: its depth in red, its flow across and up the box in green and blue, around 0.5.
 - `iChannel3`: the layer's own previous picture, for trails and feedback.
 
-The picture covers the box, 640 by 480 pixels. Black is drawn as see-through, so draw on a black background.
+The picture covers the box, 1280 by 960 pixels. Black is drawn as see-through, so draw on a black background.
 
 Code taken from Shadertoy is under its author's licence (often CC BY-NC-SA), which does not allow it to be shipped
 with this program; keep such files on your own sandbox.

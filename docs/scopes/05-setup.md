@@ -32,8 +32,14 @@ shows a large number on each. The choice is saved. Asked on first start and avai
 
 **Step 3: the projector.** A port of what `CalibrateProjector` does, with instructions on screen:
 
-- The projector shows a crosshair. The person holds a flat round disc over the crosshair, level with the sand, then
-  at a different height. Kreylos's procedure uses a disc of 6 cm radius on a stick; the size is a setting.
+- Before recording the empty box, a fit-to-box step shows a crisp border on the projector so all four edges can be
+  pulled inside the sand walls (saved in `projector-area.txt`, leaving everything outside pure black).
+- The projector shows a bounded crosshair strictly clipped to that safe area. The person holds a flat round disc
+  over the crosshair, level with the sand, then at a different height. Kreylos's procedure uses a disc of 6 cm radius
+  on a stick; the size is a setting.
+- On dual-screen setups without `--window`, a second fullscreen borderless window drives the projector while the
+  main window stays on the control screen with instructions, edge sliders, progress, RMS errors, and Save/Redo.
+  Single-screen runs and `--window` keep compact controls strictly inside the safe area.
 - Before the first point, 120 frames of the scene without the disc are recorded as background
   (`CalibrateProjector.cpp:157`, `:701-702`). From then on only what is nearer than the background counts; that is
   how the disc is told from the sand. The camera's own smoothing is off for this step, as today (`:362`).
